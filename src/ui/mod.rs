@@ -1,6 +1,7 @@
 mod doc;
 mod drops;
 mod home;
+mod recover;
 mod soft;
 pub mod theme;
 
@@ -9,7 +10,7 @@ use crate::geom::*;
 use crate::structure::{self, Field};
 use crate::{cli, print, sign, speech, tools};
 use anyhow::Result;
-use doc::{Act, Armed, DocView, Fit, Mode, Paper, Pens, Sel, Side};
+use doc::{Act, Armed, DocView, Fit, Ghost, Mode, Paper, Pens, Sel, Side};
 use egui::{vec2, Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use egui_phosphor::regular as ic;
 use home::{short, ToolPage};
@@ -23,6 +24,8 @@ use std::sync::{mpsc, Arc};
 pub struct Config {
     pub recent: Vec<PathBuf>,
     pub dark: Option<bool>,
+    /// Name put on new comments; empty leaves them unsigned
+    pub author: String,
 }
 fn cfg_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pagewright")
@@ -48,6 +51,7 @@ pub enum Pick {
     Image,
     SignImage,
     InsertPdf,
+    ReplacePicture,
     SaveAs(u64),
     Extract(u64),
 }
@@ -58,7 +62,7 @@ enum SignTab {
     Photo,
 }
 enum Modal {
-    Password { path: PathBuf, buf: String, wrong: bool },
+    Password { path: PathBuf, buf: String, wrong: bool, lost: Option<recover::Lost> },
     Close(u64),
     Quit,
     Redact { id: u64, save_as: bool },
@@ -69,7 +73,12 @@ enum Modal {
     About,
     Link { page: usize, rect: Rect, url: String, to: usize, web: bool },
     Crop { page: usize, rect: Rect },
-    Field { page: usize, rect: Rect, kind: Field, name: String, options: String },
+    Field { page: usize, rect: Rect, kind: Field, name: String, options: String, required: bool, calc: usize, of: Vec<(String, bool)> },
+    Words { page: usize, index: Option<usize>, b: Box<structure::TextBox> },
+    Reply { page: usize, index: usize, to: String, text: String },
+    Signs(Vec<crate::cert::Checked>, &'static str),
+    Scan(Box<ToolPage>),
+    Recover(Vec<recover::Lost>),
     Bookmark { index: Option<usize>, title: String },
     Info { v: [String; 4], facts: String },
     Files(Vec<(String, usize)>),
@@ -89,7 +98,45 @@ struct Toast {
     until: f64,
 }
 
+const SUMS: [(&str, &str); 6] = [("", "Typed in by hand"), ("SUM", "Sum"), ("PRD", "Product"), ("AVG", "Average"), ("MIN", "Smallest"), ("MAX", "Largest")];
+
+/// Files on their way to becoming pages.
+enum Piece {
+    File(PathBuf),
+    Sheets(Vec<(PathBuf, f64)>),
+}
+#[derive(Clone)]
+enum Goal {
+    /// Into this document, before this page
+    Insert(u64, usize),
+    /// A new document per file
+    Open,
+}
+/// LibreOffice or a scanner at work.
+struct Work {
+    rx: mpsc::Receiver<Result<(Vec<(String, Piece)>, tools::Scratch)>>,
+    goal: Goal,
+    what: String,
+}
+/// Header, page numbers or watermark for the open document, shown live.
+struct Panel {
+    doc: u64,
+    t: ToolPage,
+    /// The document has one already
+    had: bool,
+    /// Document version and settings last shown
+    key: (usize, String),
+    problem: Option<String>,
+}
+
 pub struct App {
+    work: Vec<Work>,
+    panel: Option<Panel>,
+    recovery: recover::Recovery,
+    lost: Vec<recover::Lost>,
+    /// Pages being dragged to another PDF
+    carry: Option<(u64, Vec<usize>)>,
+    radio: String,
     ctx: egui::Context,
     cfg: Config,
     dark: bool,
@@ -113,6 +160,9 @@ pub struct App {
     drops: drops::Drops,
 }
 
+fn ext(p: &Path) -> String {
+    p.extension().unwrap_or_default().to_string_lossy().to_lowercase()
+}
 fn to_tex(ctx: &egui::Context, name: &str, img: &RgbaImage) -> egui::TextureHandle {
     let small = if img.width().max(img.height()) > 1500 { let z = 1500. / img.width().max(img.height()) as f32; image::imageops::thumbnail(img, ((img.width() as f32 * z) as u32).max(1), ((img.height() as f32 * z) as u32).max(1)) } else { img.clone() };
     ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()), egui::TextureOptions::LINEAR)
@@ -148,10 +198,14 @@ impl App {
             crate::fonts::load();
             c2.request_repaint();
         });
+        *AUTHOR.lock().unwrap() = cfg.author.clone();
+        let (recovery, lost) = recover::Recovery::start(&cfg_dir().join("recovery"));
+        let modal = (!lost.is_empty()).then_some(Modal::Recover(lost));
         let mut a = App {
+            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(),
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), image: None, signature },
-            modal: None, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
+            modal, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
         };
         if let Err(e) = crate::ffi::init() {
             a.fail(e);
@@ -186,9 +240,14 @@ impl App {
             d = d.set_directory(dir);
         }
         d = match &what {
-            Pick::Open | Pick::InsertPdf => d.add_filter("PDF", &["pdf", "PDF"]),
+            Pick::Open | Pick::InsertPdf => {
+                let all: Vec<&str> = ["pdf"].iter().chain(tools::OFFICE_EXT).chain(tools::IMG_EXT).copied().collect();
+                let both = |v: &[&str]| -> Vec<String> { v.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect() };
+                let d = if what == Pick::Open { d.add_filter("PDF", &both(&["pdf"])).add_filter("PDF, Office, pictures", &both(&all)) } else { d.add_filter("PDF, Office, pictures", &both(&all)).add_filter("PDF", &both(&["pdf"])) };
+                d.add_filter("Documents and spreadsheets", &both(tools::OFFICE_EXT)).add_filter("Pictures", &both(tools::IMG_EXT))
+            }
             Pick::ToolFiles => d.add_filter("Files", self.tool.as_ref().map(|t| t.exts()).unwrap_or(&["pdf"])),
-            Pick::Image | Pick::SignImage => d.add_filter("Pictures", tools::IMG_EXT),
+            Pick::Image | Pick::SignImage | Pick::ReplacePicture => d.add_filter("Pictures", tools::IMG_EXT),
             Pick::ToolDir | Pick::Attach => d,
             Pick::ToolOpt(_) => d.add_filter("Digital ID", &["p12", "pfx"]),
             Pick::SaveAttachment(id, n) => {
@@ -205,7 +264,7 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let r = match what {
-                Pick::Open | Pick::ToolFiles => d.pick_files(),
+                Pick::Open | Pick::ToolFiles | Pick::InsertPdf => d.pick_files(),
                 Pick::ToolDir => d.pick_folder().map(|p| vec![p]),
                 Pick::SaveAs(_) | Pick::Extract(_) => d.save_file().map(|p| vec![if p.extension().is_none() { p.with_extension("pdf") } else { p }]),
                 Pick::SaveAttachment(..) => d.save_file().map(|p| vec![p]),
@@ -251,6 +310,11 @@ impl App {
                     self.say("Click the page where the picture should go.");
                 }
             }
+            Pick::ReplacePicture => {
+                let new = self.check(tools::load_image(&files[0]));
+                let r = new.and_then(|(img, jpg)| self.doc().and_then(|d| d.change_picture(|p, i, it| p.replace_item(i, it, &img, jpg.as_deref()))));
+                if let Some(r) = r { self.check(r); }
+            }
             Pick::SignImage => {
                 if let Some((img, _)) = self.check(tools::load_image(&files[0])) {
                     let img = sign::from_photo(&img);
@@ -272,54 +336,243 @@ impl App {
                 let r = self.by_id(id).map(|d| {
                     d.settle();
                     if d.read_only { anyhow::bail!(ERR_RESTRICTED); }
-                    let copy = Pdf::load(Arc::new(d.pdf.save()?), None)?;
-                    copy.settle_form()?;
-                    tools::write_atomic(&files[0], &copy.extract(&d.target_pages())?)
+                    tools::write_atomic(&files[0], &d.pdf.extract(&d.target_pages())?)
                 });
                 if let Some(Some(())) = r.map(|r| self.check(r)) { self.say(format!("Saved {}", files[0].display())); }
             }
         }
     }
-    /// Put every page of these PDFs (or pictures, one page each) in front of page `at`.
     fn insert_files(&mut self, files: &[PathBuf], at: usize) {
-        let mut form = false;
-        let built = || -> Result<Pdf> {
-            let all = Pdf::new()?;
-            for f in files {
-                let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let ext = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-                let n = all.page_count();
-                if tools::IMG_EXT.contains(&ext.as_str()) {
+        if let Some(id) = self.active { self.bring(files.to_vec(), Goal::Insert(id, at)); }
+    }
+    /// Turn files into pages, going through LibreOffice in the background where needed.
+    fn bring(&mut self, files: Vec<PathBuf>, goal: Goal) {
+        let name = |f: &Path| f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let office: Vec<String> = files.iter().filter(|f| tools::OFFICE_EXT.contains(&ext(f).as_str())).map(|f| name(f)).collect();
+        if office.is_empty() {
+            return self.arrived(goal, files.into_iter().map(|f| (name(&f), Piece::File(f))).collect());
+        }
+        if let Some(m) = tools::missing("office2pdf") { return self.fail(m); }
+        self.background(format!("Converting {}", if office.len() == 1 { short(&office[0], 40) } else { format!("{} documents", office.len()) }), goal, move |dir| {
+            files.into_iter().enumerate().map(|(n, f)| {
+                if !tools::OFFICE_EXT.contains(&ext(&f).as_str()) { return Ok((name(&f), Piece::File(f))); }
+                let d = dir.join(n.to_string());
+                std::fs::create_dir(&d)?;
+                Ok((name(&f), Piece::File(tools::office(&f, &d)?)))
+            }).collect()
+        });
+    }
+    fn background(&mut self, what: String, goal: Goal, f: impl FnOnce(&Path) -> Result<Vec<(String, Piece)>> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(tools::Scratch::new().and_then(|t| Ok((f(&t.0)?, t))));
+            ctx.request_repaint();
+        });
+        self.work.push(Work { rx, goal, what });
+    }
+    fn finish_work(&mut self) {
+        let mut k = 0;
+        while k < self.work.len() {
+            match self.work[k].rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => k += 1,
+                r => {
+                    let w = self.work.remove(k);
+                    let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("{} stopped unexpectedly.", w.what)));
+                    if let Some((v, _keep)) = self.check(r) { self.arrived(w.goal, v); }
+                }
+            }
+        }
+    }
+    fn arrived(&mut self, goal: Goal, pieces: Vec<(String, Piece)>) {
+        let read = |name: &str, p: &Piece| -> Result<Pdf> {
+            match p {
+                Piece::Sheets(v) => tools::bind(v),
+                Piece::File(f) if tools::IMG_EXT.contains(&ext(f).as_str()) => {
                     let (img, jpg) = tools::load_image(f)?;
                     let z = 0.75f64.min(1000. / img.width().max(img.height()) as f64);
                     let (w, h) = (img.width() as f64 * z, img.height() as f64 * z);
-                    all.insert_blank(n, w, h)?;
-                    all.add_image_new_page(n, &img, jpg.as_deref(), &Rect::new(0., 0., w, h))?;
-                    all.close_pages();
-                } else {
-                    let src = Pdf::open_rw(f, None).map_err(|e| anyhow::anyhow!("{name}: {}{}", cli::explain(&e), if e.to_string() == ERR_PASSWORD { " Use Unlock PDF first." } else { "" }))?;
-                    form |= src.settle_form()?;
-                    all.import(&src, &(0..src.page_count()).collect::<Vec<_>>(), n)?;
+                    let d = Pdf::new()?;
+                    d.insert_blank(0, w, h)?;
+                    d.add_image_new_page(0, &img, jpg.as_deref(), &Rect::new(0., 0., w, h))?;
+                    d.close_pages();
+                    Ok(d)
                 }
+                Piece::File(f) => Pdf::open_rw(f, None).map_err(|e| anyhow::anyhow!("{name}: {}{}", cli::explain(&e), if e.to_string() == ERR_PASSWORD { " Use Unlock PDF first." } else { "" })),
             }
-            Ok(all)
         };
-        let mut built = built;
-        let r = built();
-        let Some(src) = self.check(r) else { return };
+        match goal {
+            Goal::Open => for (name, p) in pieces {
+                let r = read(&name, &p).and_then(|p| DocView::new(self.next_id, Arc::new(p.save()?), None, None));
+                if let Some(mut d) = self.check(r) {
+                    d.title = format!("{}.pdf", Path::new(&name).file_stem().unwrap_or_default().to_string_lossy());
+                    d.dirty = true;
+                    self.next_id += 1;
+                    self.active = Some(d.id);
+                    self.docs.push(d);
+                    self.say(format!("Opened {} as a new PDF. Save to keep it; the original file stays as it is.", short(&name, 50)));
+                }
+            },
+            Goal::Insert(id, at) => {
+                let built = || -> Result<Pdf> {
+                    if let [(n, p)] = &pieces[..] { return read(n, p); }
+                    let mut all = lopdf::Document::load_mem(&Pdf::new()?.save()?)?;
+                    for (n, p) in &pieces { crate::merge::graft_pages(&mut all, lopdf::Document::load_mem(&read(n, p)?.save()?)?, usize::MAX, None)?; }
+                    let mut v = vec![];
+                    all.save_to(&mut v)?;
+                    Pdf::load(Arc::new(v), None)
+                };
+                let r = built();
+                let Some(src) = self.check(r) else { return };
+                self.put_pages(id, &src, at, "Inserted");
+            }
+        }
+    }
+    fn put_pages(&mut self, id: u64, src: &Pdf, at: usize, did: &str) {
         let n = src.page_count();
-        let Some(d) = self.doc() else { return };
-        let r = d.pages_op(|p| p.import(&src, &(0..n).collect::<Vec<_>>(), at));
+        let Some(d) = self.by_id(id) else { return };
+        let at = at.min(d.sizes.len());
+        let r = d.pages_op(|p| { p.join(src, at, None)?; p.enable_form(); Ok(()) });
         if r.is_ok() {
             d.picked = (at..at + n).collect();
             if !d.grid { d.go(at); }
         }
-        if self.check(r).is_some() {
-            self.say(format!("Inserted {n} page{} as page {}.{}", if n == 1 { "" } else { "s" }, at + 1, if form { " It was a form: its answers were kept, but the fields can’t be filled here." } else { "" }));
+        if self.check(r).is_some() { self.say(format!("{did} {n} page{} as page {}.", if n == 1 { "" } else { "s" }, at + 1)); }
+    }
+    /// Pages dragged from one PDF: rest on another tab to switch to it, then drop on its thumbnails.
+    fn carry_step(&mut self) {
+        let Some((from, pages)) = self.carry.clone() else { return };
+        let (at, up) = self.ctx.input(|i| (i.pointer.interact_pos(), i.pointer.any_released() || !i.pointer.any_down()));
+        let n = pages.len();
+        self.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let Some(d) = self.doc() else { self.carry = None; return };
+        let id = d.id;
+        (d.file_over, d.guests) = (at, n);
+        if !up { return self.ctx.request_repaint(); }
+        let slot = at.and_then(|a| d.drop_slot(a));
+        (d.file_over, d.guests) = (None, 0);
+        let locked = d.read_only;
+        self.carry = None;
+        let Some(slot) = slot else { if locked { self.fail(ERR_RESTRICTED); } return };
+        let r = self.by_id(from).map(|s| { s.settle(); if s.read_only { anyhow::bail!(ERR_RESTRICTED); } Pdf::load(Arc::new(s.pdf.extract(&pages)?), None) });
+        if let Some(src) = r.and_then(|r| self.check(r)) { self.put_pages(id, &src, slot, "Copied"); }
+    }
+    /// Bring back what an earlier session could not save.
+    fn rescue(&mut self, l: recover::Lost, password: Option<String>) {
+        let r = std::fs::read(&l.copy).map_err(anyhow::Error::from).and_then(|b| DocView::new(self.next_id, Arc::new(b), l.path.clone(), password.clone()));
+        match r {
+            Ok(mut d) => {
+                (d.title, d.dirty) = (l.title.clone(), true);
+                self.next_id += 1;
+                self.active = Some(d.id);
+                self.docs.push(d);
+                // The new session keeps its own copy before the old one goes.
+                self.recovery.hurry();
+                self.recovery.sync(&self.docs, 0.);
+                l.forget();
+            }
+            Err(e) if e.to_string() == ERR_PASSWORD => self.modal = Some(Modal::Password { path: l.title.clone().into(), buf: String::new(), wrong: password.is_some(), lost: Some(l) }),
+            Err(e) => self.fail(format!("{}: {}", l.title, cli::explain(&e))),
         }
+    }
+    fn open_panel(&mut self, id: &str) {
+        let Some(d) = self.doc() else { return };
+        let typed = d.finish_typing();
+        d.settle();
+        d.grid = false;
+        let (doc, count, data) = (d.id, d.sizes.len(), d.data().clone());
+        self.check(typed);
+        let mut t = ToolPage::new(tools::find(id).unwrap());
+        t.count = Some(count);
+        let old = tools::recall_layer(&data, id);
+        if let Some(o) = &old { t.opts.extend(o.clone()); }
+        if self.tab == Tab::Pages { self.tab = Tab::Edit; }
+        self.close_panel();
+        self.mode = Mode::Select;
+        self.panel = Some(Panel { doc, t, had: old.is_some(), key: (0, String::new()), problem: None });
+    }
+    fn close_panel(&mut self) {
+        if let Some(p) = self.panel.take() { if let Some(d) = self.by_id(p.doc) { d.set_ghost(None); } }
+    }
+    fn panel_ui(&mut self, ctx: &egui::Context) {
+        if self.panel.as_ref().is_some_and(|p| Some(p.doc) != self.active) { self.close_panel(); }
+        let Some(mut p) = self.panel.take() else { return };
+        let id = p.t.tool.id;
+        let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
+        egui::SidePanel::right("layer").resizable(false).exact_width(390.).show(ctx, |ui| {
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(p.t.tool.name).font(theme::semibold(17.)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
+            });
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| { if let Err(e) = p.t.profile_row(ui) { fail = Some(e); } });
+                ui.add_space(4.);
+                if id == "header" { ui.label(RichText::new("Codes: {n} page, {t} last page, {date}, {file}, {bates}. Acrobat’s <<1>> and <<mm/dd/yyyy>> work too.").size(12.5).color(theme::muted(ui))); }
+                p.t.options(ui, true, &mut None, |_, _, _| {});
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had { "Update" } else { "Add to this PDF" })).clicked();
+                    off = ui.add_enabled(p.had, egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
+                    close |= ui.button("Cancel").clicked();
+                });
+                ui.add_space(6.);
+                if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); }
+                ui.label(RichText::new(if p.had { "This PDF already has one from Pagewright. Update replaces it." } else { "The page shows how it will look. Undo takes it off again." }).size(12.5).color(theme::muted(ui)));
+            });
+        });
+        p.t.range_box(ctx);
+        let opts = p.t.opts.clone();
+        if let Some(d) = self.by_id(p.doc) {
+            let v = Arc::as_ptr(d.data()) as usize;
+            let key = (v, format!("{opts:?}{}", crate::fonts::ready().len()));
+            if key != p.key {
+                let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let fresh = v != p.key.0;
+                let mut g = d.ghost.take().unwrap_or_default();
+                if fresh {
+                    g.base = None;
+                    p.had = tools::recall_layer(d.data(), id).is_some();
+                    if p.had {
+                        g.base = Pdf::load(d.data().clone(), None).ok().and_then(|mut b| { b.remove_layer(id).ok()?; b.enable_form(); Some(b) });
+                    }
+                }
+                g.tex.clear();
+                let r = tools::labels(id, &d.pdf, &opts, &name, &mut (opts.get("start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.) as u64));
+                (g.labels, p.problem) = match r { Ok(l) => (l, None), Err(e) => (vec![], Some(cli::explain(&e))) };
+                // Show problems with letters or fonts before Add is pressed.
+                if let Some((k, l)) = g.labels.first() { if let Err(e) = Pdf::preview_labels(d.sizes[*k], &[l], 0.2) { p.problem = Some(cli::explain(&e)); } }
+                if fresh { d.ghost = Some(Ghost { base: None, ..Default::default() }); }
+                let stale = fresh;
+                if stale { d.set_ghost(Some(g)); d.repaint_all(); } else { d.ghost = Some(g); }
+                p.key = key;
+                ctx.request_repaint();
+            }
+            if go || off {
+                let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let r = d.op(None, |x| tools::set_layer(x, id, &name, if off { None } else { Some(&opts) }));
+                close = r.is_ok();
+                let word = p.t.tool.name;
+                if self.check(r).is_some() { self.say(if off { format!("{word} removed.") } else { format!("{word} {}. Save when you’re ready.", if p.had { "updated" } else { "added" }) }); }
+            }
+        }
+        if let Some(f) = fail { self.fail(f); }
+        self.panel = Some(p);
+        if close { self.close_panel(); }
+    }
+    fn check_signs(&mut self) {
+        let Some(d) = self.doc() else { return };
+        let Some(p) = d.path.clone() else { return self.say("This PDF hasn’t been saved yet, so it has no signatures.") };
+        let note = if d.dirty { "This checks the file as last saved, not your unsaved changes." } else { "" };
+        let r = std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| crate::cert::verify(&b));
+        if let Some(v) = self.check(r) { if v.is_empty() { self.say("This PDF has no digital signatures."); } else { self.modal = Some(Modal::Signs(v, note)); } }
     }
     pub fn open_path(&mut self, path: PathBuf, password: Option<String>) {
         let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_file() && (tools::OFFICE_EXT.contains(&ext(&path).as_str()) || tools::IMG_EXT.contains(&ext(&path).as_str())) {
+            self.after_open = None;
+            return self.bring(vec![path], Goal::Open);
+        }
         if let Some(d) = self.docs.iter().find(|d| d.path.as_ref() == Some(&path)) {
             self.active = Some(d.id);
         } else {
@@ -333,7 +586,7 @@ impl App {
                     self.docs.push(d);
                 }
                 Err(e) if e.to_string() == ERR_PASSWORD => {
-                    self.modal = Some(Modal::Password { path, buf: String::new(), wrong: password.is_some() });
+                    self.modal = Some(Modal::Password { path, buf: String::new(), wrong: password.is_some(), lost: None });
                     return;
                 }
                 Err(e) => return self.fail(format!("{}: {}", path.file_name().unwrap_or_default().to_string_lossy(), cli::explain(&e))),
@@ -359,8 +612,10 @@ impl App {
             d.path = Some(path.clone());
             d.dirty = false;
         }
+        let empty = self.by_id(id).filter(|d| d.pdf.has_form()).and_then(|d| d.read_struct(structure::unanswered).ok()).unwrap_or_default();
         self.remember(&path);
         self.say(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()));
+        if !empty.is_empty() { self.say(format!("Still to fill in (required): {}", short(&empty.join(", "), 160))); }
         if self.after_save.take() == Some(id) { self.drop_doc(id); }
         if std::mem::take(&mut self.quitting) { self.ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
     }
@@ -437,13 +692,12 @@ impl App {
     fn take_drop(&mut self, now: drops::Now) {
         if let Some(d) = self.doc() { d.file_over = now.hover; }
         if now.dropped.is_empty() { return; }
-        let ext = |p: &Path| p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let pages = |p: &Path| ext(p) == "pdf" || tools::IMG_EXT.contains(&ext(p).as_str());
+        let pages = |p: &Path| ext(p) == "pdf" || tools::IMG_EXT.contains(&ext(p).as_str()) || tools::OFFICE_EXT.contains(&ext(p).as_str());
         // Onto the page thumbnails: insert there.
         let slot = now.at.and_then(|at| self.doc().and_then(|d| d.drop_slot(at)));
         if let Some(slot) = slot {
             let files: Vec<PathBuf> = now.dropped.into_iter().filter(|p| pages(p)).collect();
-            if files.is_empty() { return self.fail("Drop PDFs or pictures here to insert them as pages."); }
+            if files.is_empty() { return self.fail("Drop PDFs, Office files, spreadsheets or pictures here to insert them as pages."); }
             return self.insert_files(&files, slot);
         }
         if let (Some(t), None) = (&mut self.tool, self.active) { return t.add(now.dropped); }
@@ -456,7 +710,7 @@ impl App {
         let s = c | Modifiers::SHIFT;
         let hit = |m: Modifiers, k: Key| self.ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
         let (save_as, redo2) = (hit(s, Key::S), hit(s, Key::Z));
-        let (open, save, undo, redo, find, prn, close) = (hit(c, Key::O), hit(c, Key::S), self.ctx.memory(|m| m.focused().is_none()) && hit(c, Key::Z), hit(c, Key::Y), hit(c, Key::F), hit(c, Key::P), hit(c, Key::W));
+        let (open, save, undo, redo, find, prn, close) = (hit(c, Key::O), hit(c, Key::S), self.ctx.memory(|m| m.focused().is_none_or(|f| f == doc::form_keys())) && hit(c, Key::Z), hit(c, Key::Y), hit(c, Key::F), hit(c, Key::P), hit(c, Key::W));
         let z = if hit(c, Key::Plus) || hit(c, Key::Equals) { 1.2 } else if hit(c, Key::Minus) { 1. / 1.2 } else { 1. };
         let (reset, f5) = (hit(c, Key::Num0), hit(Modifiers::NONE, Key::F5));
         if open { self.pick(Pick::Open); }
@@ -481,16 +735,32 @@ impl App {
             if tab(ui, &format!("{}  Home", ic::HOUSE), self.active.is_none()).clicked() { self.active = None; }
             let mut close = None;
             let mut go = None;
+            let mut carry = None;
+            let dragging = self.carry.is_some() || self.active.is_some_and(|a| self.docs.iter().any(|d| d.id == a && d.page_drag.is_some()));
             egui::ScrollArea::horizontal().max_width(ui.available_width() - 90.).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for d in &self.docs {
                         let r = tab(ui, &format!("{}{}", short(&d.title, 30), if d.dirty { " •" } else { "" }), self.active == Some(d.id)).on_hover_text(d.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
                         if r.clicked() { go = Some(d.id); }
+                        if dragging && Some(d.id) != self.active && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))) { carry = Some(d.id); }
                         if r.middle_clicked() || ui.add(egui::Button::new(RichText::new(ic::X).size(12.)).frame(false).min_size(vec2(20., 24.))).on_hover_text("Close").clicked() { close = Some(d.id); }
                     }
                 });
             });
             if let Some(i) = go { self.active = Some(i); }
+            if let Some(i) = carry {
+                if let Some(d) = self.doc() {
+                    (d.file_over, d.guests) = (None, 0);
+                    if let Some(p) = d.page_drag.take() { let v = (d.id, if d.picked.is_empty() { vec![p] } else { d.picked.iter().copied().collect() }); self.carry = Some(v); }
+                }
+                self.active = Some(i);
+                let back = self.carry.as_ref().is_some_and(|c| c.0 == i);
+                if let Some(d) = self.doc() {
+                    if !d.grid { d.side = Side::Pages; }
+                    if back { d.page_drag = d.picked.first().copied(); }
+                }
+                if back { self.carry = None; }
+            }
             if let Some(i) = close { self.close(i); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(ic::LIST).frame(false)).on_hover_text("About and shortcuts").clicked() { self.modal = Some(Modal::About); }
@@ -589,26 +859,33 @@ impl App {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
-                    for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::SCAN, "OCR", "ocr")] { if big(ui, g, n, false, !ro) { self.open_tool(t); } }
+                    for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark")] {
+                        let on = self.panel.as_ref().is_some_and(|p| p.t.tool.id == t);
+                        if big(ui, g, n, on, !ro) { if on { self.close_panel(); } else { self.open_panel(t); } }
+                    }
+                    if big(ui, ic::SCAN, "OCR", false, !ro) { self.open_tool("ocr"); }
                 }
                 Tab::Comment => {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::HIGHLIGHTER, "Highlight", Mode::Highlight), (ic::TEXT_UNDERLINE, "Underline", Mode::Underline), (ic::TEXT_STRIKETHROUGH, "Strike out", Mode::Strike)]);
                     let draw = mode.draws() && !grid;
                     if big(ui, ic::SCRIBBLE, "Draw", draw, !ro) && !draw { set = Some(Mode::Pen); }
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro || *x == Mode::Measure) { set = Some(*x); } };
-                    m(ui, &[(ic::CHAT_TEXT, "Note", Mode::Note), (ic::STAMP, "Stamp", Mode::Stamp), (ic::RULER, "Measure", Mode::Measure)]);
+                    m(ui, &[(ic::CHAT_TEXT, "Note", Mode::Note), (ic::TEXTBOX, "Text box", Mode::TextBox), (ic::CHAT_CENTERED_TEXT, "Callout", Mode::Callout), (ic::STAMP, "Stamp", Mode::Stamp), (ic::RULER, "Measure", Mode::Measure)]);
                     ui.separator();
                     if big(ui, ic::CHATS, "All comments", side == Side::Comments, true) { let d = self.doc().unwrap(); d.side = if side == Side::Comments { Side::None } else { Side::Comments }; }
                 }
                 Tab::Forms => {
                     m(ui, &[(ic::CURSOR, "Fill in", Mode::Select), (ic::SIGNATURE, "Sign", Mode::Sign)]);
                     if big(ui, ic::SEAL_CHECK, "Certificate", false, true) { self.open_tool("certsign"); }
+                    if big(ui, ic::SEAL_QUESTION, "Check", false, true) { self.check_signs(); }
                     ui.separator();
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro) { set = Some(*x); } };
-                    m(ui, &[(ic::TEXTBOX, "Text field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice))]);
+                    m(ui, &[(ic::TEXTBOX, "Text field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::RADIO_BUTTON, "Radio", Mode::Field(Field::Radio)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice))]);
                 }
                 Tab::Pages => {
                     if big(ui, ic::SQUARES_FOUR, "Organize", grid, true) { let d = self.doc().unwrap(); d.grid = !grid; }
+                    if big(ui, ic::FILE_PLUS, "Insert file", false, !ro) { self.pick(Pick::InsertPdf); }
+                    if big(ui, ic::SCAN, "From scanner", false, !ro) { self.modal = Some(Modal::Scan(Box::new(ToolPage::new(tools::find("scan").unwrap())))); }
                     ui.separator();
                     for (g, n, t) in [(ic::SCISSORS, "Split", "split"), (ic::GRID_FOUR, "Per sheet", "nup"), (ic::FRAME_CORNERS, "Resize", "resize"), (ic::ARROWS_IN, "Compress", "compress")] { if big(ui, g, n, false, !ro) { self.open_tool(t); } }
                 }
@@ -647,6 +924,8 @@ impl App {
         let mut sign = false;
         let mut redact = false;
         let mut new_mode = None;
+        let mut acts = vec![];
+        let mut reply = None;
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(30.);
             let hint = |ui: &mut Ui, s: &str| { ui.label(RichText::new(s).color(theme::muted(ui))); };
@@ -660,8 +939,8 @@ impl App {
                 if b(ui, ic::TRASH, "Delete") { msg = Some(d.delete_pages(&t)); }
                 if b(ui, ic::EXPORT, "Extract to new PDF") { want = Some(Pick::Extract(d.id)); }
                 if b(ui, ic::PLUS, "Blank page") { let s = d.sizes[t[n - 1]]; let at = t[n - 1] + 1; msg = Some(d.pages_op(|p| p.insert_blank(at, s.0, s.1))); }
-                if b(ui, ic::FILE_PLUS, "Insert PDF") { want = Some(Pick::InsertPdf); }
-                hint(ui, &format!("{n} selected. Drag to reorder; Ctrl or Shift click for several."));
+                if b(ui, ic::FILE_PLUS, "Insert file") { want = Some(Pick::InsertPdf); }
+                hint(ui, &format!("{n} selected. Drag to reorder, or onto another PDF’s tab to copy there."));
                 return;
             }
             let text_style = |ui: &mut Ui, s: &mut Style| {
@@ -681,6 +960,16 @@ impl App {
             if d.sel.is_some() {
                 let what = match d.sel.as_ref().unwrap() { Sel::Item(_, i) if i.kind == ItemKind::Image => "Picture selected", Sel::Item(..) => "Text selected", Sel::Annot(_, a) if a.subtype == AN_WIDGET => "Field selected", Sel::Annot(..) => "Markup selected" };
                 ui.label(what);
+                if let Some(Sel::Item(p, i)) = d.sel.clone().filter(|s| matches!(s, Sel::Item(_, i) if i.kind == ItemKind::Image)) {
+                    if ui.button(ic::ARROW_COUNTER_CLOCKWISE).on_hover_text("Turn left").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, -1)); }
+                    if ui.button(ic::ARROW_CLOCKWISE).on_hover_text("Turn right").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, 1)); }
+                    if ui.button(format!("{}  Crop", ic::CROP)).clicked() { d.pic = Some((p, i)); d.sel = None; new_mode = Some(Mode::PicCrop); }
+                    if ui.button(format!("{}  Replace", ic::IMAGE)).clicked() { want = Some(Pick::ReplacePicture); }
+                }
+                if let Some(Sel::Annot(p, a)) = d.sel.clone().filter(|s| matches!(s, Sel::Annot(_, a) if a.subtype != AN_WIDGET)) {
+                    if a.subtype == AN_FREETEXT && ui.button(format!("{}  Edit", ic::PENCIL_SIMPLE)).clicked() { let mut v = vec![]; d.edit_box(p, a.index, &mut v); acts = v; }
+                    if ui.button(format!("{}  Reply", ic::ARROW_BEND_UP_LEFT)).clicked() { reply = Some(Modal::Reply { page: p, index: a.index, to: a.contents.clone(), text: String::new() }); }
+                }
                 if ui.button(format!("{}  Delete", ic::TRASH)).clicked() { msg = Some(d.delete_selected()); }
                 hint(ui, "Drag to move. Pull a corner to resize (Shift stretches).");
                 return;
@@ -703,9 +992,13 @@ impl App {
                     hint(ui, "Click text to change it. Drag text or pictures to move them.");
                 }
                 Mode::Link => hint(ui, "Drag a box over what should be clickable."),
+                Mode::TextBox => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Click the page, or drag out a box."); }
+                Mode::Callout => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Drag from the thing you mean to where the words should go."); }
+                Mode::PicCrop => hint(ui, "Drag a box around the part of the picture to keep. The rest is removed from the file."),
                 Mode::Crop => hint(ui, "Drag a box around the part to keep."),
                 Mode::Measure => hint(ui, "Drag between two points. Shows real size on paper."),
                 Mode::Snapshot => hint(ui, "Drag a box to copy that part as a picture."),
+                Mode::Field(Field::Radio) => hint(ui, "Drag a small box for each choice. Choices with the same group name belong together."),
                 Mode::Field(_) => hint(ui, "Drag a box where the field should go. Click a field to move or delete it. Choose Fill in to try it."),
                 Mode::AddText => { text_style(ui, &mut self.pens.text); hint(ui, "Click the page where the text should start."); }
                 Mode::Image => { if ui.button("Choose picture").clicked() { want = Some(Pick::Image); } hint(ui, "Click the page to place it."); }
@@ -746,6 +1039,8 @@ impl App {
             }
         });
         if let Some(r) = msg { self.check(r); }
+        self.act(acts);
+        if reply.is_some() { self.modal = reply; }
         if let Some(w) = want { self.pick(w); }
         if sign { self.open_sign(); }
         if let Some(m) = new_mode { self.set_mode(m); }
@@ -823,7 +1118,7 @@ impl App {
         let r = egui::Modal::new("modal".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(if matches!(m, Modal::Sign { .. }) { 520. } else { 400. });
             match &mut m {
-                Modal::Password { path, buf, wrong } => {
+                Modal::Password { path, buf, wrong, lost } => {
                     ui.heading("Password needed");
                     ui.label(format!("{} is locked.", path.file_name().unwrap_or_default().to_string_lossy()));
                     let r = ui.add(egui::TextEdit::singleline(buf).password(true).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
@@ -831,7 +1126,7 @@ impl App {
                     if *wrong { ui.label(RichText::new("That password didn’t work.").color(theme::GROUP[0])); }
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Open")).clicked() || enter { keep = false; self.open_path(path.clone(), Some(buf.clone())); }
+                        if ui.add(theme::primary("Open")).clicked() || enter { keep = false; match lost.take() { Some(l) => self.rescue(l, Some(buf.clone())), None => self.open_path(path.clone(), Some(buf.clone())) } }
                         if ui.button("Cancel").clicked() { keep = false; self.after_open = None; }
                     });
                 }
@@ -851,7 +1146,7 @@ impl App {
                     ui.label(format!("Not saved: {}", v.join(", ")));
                     ui.horizontal(|ui| {
                         if ui.add(theme::primary("Go back")).clicked() { keep = false; }
-                        if ui.button("Quit anyway").clicked() { keep = false; self.docs.clear(); self.active = None; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                        if ui.button("Quit anyway").clicked() { keep = false; self.docs.clear(); self.active = None; self.recovery.sync(&[], 0.); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     });
                 }
                 Modal::Redact { id, save_as } => {
@@ -977,18 +1272,113 @@ impl App {
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
-                Modal::Field { page, rect, kind, name, options } => {
-                    ui.heading("New field");
-                    ui.add(egui::TextEdit::singleline(name).hint_text("Name (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                Modal::Field { page, rect, kind, name, options, required, calc, of } => {
+                    ui.heading(if *kind == Field::Radio { "New choice" } else { "New field" });
+                    let radio = *kind == Field::Radio;
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text(if radio { "Group name, e.g. Payment" } else { "Name (optional)" }).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
+                    if radio { ui.add(egui::TextEdit::singleline(options).hint_text("This choice, e.g. Card").desired_width(f32::INFINITY).margin(vec2(8., 8.))); }
                     if *kind == Field::Choice { ui.add(egui::TextEdit::multiline(options).hint_text("Choices, one per line").desired_rows(4).desired_width(f32::INFINITY).margin(vec2(8., 8.))); }
+                    if *kind == Field::Text && !of.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label("Value");
+                            egui::ComboBox::from_id_salt("calc").selected_text(SUMS[*calc].1).width(160.).show_ui(ui, |ui| for (n, s) in SUMS.iter().enumerate() { ui.selectable_value(calc, n, s.1); });
+                        });
+                        if *calc > 0 {
+                            ui.label(RichText::new("Of these fields:").color(theme::muted(ui)));
+                            egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| for (n, on) in of.iter_mut() { ui.checkbox(on, short(n, 44)); });
+                        }
+                    }
+                    if *calc == 0 { ui.checkbox(required, "Required").on_hover_text("Other PDF apps mark it, and Pagewright reminds you when saving"); }
                     let list: Vec<String> = options.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+                    let sum: Vec<String> = of.iter().filter(|o| o.1).map(|o| o.0.clone()).collect();
+                    let ready = match kind { Field::Choice => !list.is_empty(), Field::Radio => !name.trim().is_empty(), _ => *calc == 0 || !sum.is_empty() };
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(*kind != Field::Choice || !list.is_empty(), theme::primary("Add field")).clicked() {
+                        if ui.add_enabled(ready, theme::primary(if radio { "Add choice" } else { "Add field" })).clicked() {
                             keep = false;
+                            if radio { self.radio = name.trim().into(); }
                             let (p, r, k, n) = (*page, *rect, *kind, name.clone());
-                            if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list, structure::Rules::default()))?; x.enable_form(); Ok(()) })) { self.check(r); }
+                            let rules = structure::Rules { required: *required && *calc == 0, calc: (*calc > 0).then(|| (SUMS[*calc].0, &sum[..])) };
+                            if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list, rules))?; x.enable_form(); x.form_recalc()?; Ok(()) })) { self.check(r); }
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Words { page, index, b } => {
+                    ui.heading(if b.tip.is_some() { "Callout" } else { "Text box" });
+                    let r = ui.add(egui::TextEdit::multiline(&mut b.text).desired_rows(4).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
+                    ui.horizontal(|ui| {
+                        ui.label("Size");
+                        ui.add(egui::DragValue::new(&mut b.size).range(5.0..=96.0).speed(0.25).max_decimals(1).suffix(" pt"));
+                        ui.color_edit_button_srgb(&mut b.color);
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!b.text.trim().is_empty(), theme::primary("Save")).clicked() {
+                            let (p, i) = (*page, *index);
+                            let t = structure::TextBox { area: b.area, tip: b.tip, text: b.text.trim_end().into(), lines: vec![], size: b.size, color: b.color };
+                            let r = self.doc().map(|d| d.op(Some(p), |x| x.write_box(p, i, t)));
+                            if r.and_then(|r| self.check(r)).is_some() { keep = false; self.mode = Mode::Select; }
+                        }
+                        if let Some(i) = *index { if ui.button("Delete").clicked() { keep = false; let p = *page; if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| x.delete_annot(p, i))) { self.check(r); } } }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Reply { page, index, to, text } => {
+                    ui.heading("Reply");
+                    if !to.trim().is_empty() { ui.label(RichText::new(short(to.trim(), 200)).color(theme::muted(ui))); }
+                    let r = ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Add reply")).clicked() {
+                            keep = false;
+                            let (p, i, t) = (*page, *index, text.trim().to_string());
+                            let r = self.doc().map(|d| { d.side = Side::Comments; d.op(Some(p), |x| x.add_reply(p, i, &t)) });
+                            if let Some(r) = r { self.check(r); }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Signs(list, note) => {
+                    ui.heading("Digital signatures");
+                    egui::ScrollArea::vertical().max_height(380.).show(ui, |ui| for s in list.iter() {
+                        let (head, more) = s.explain();
+                        use crate::cert::Verdict::*;
+                        let (g, c) = match s.verdict { Good if !s.later => (ic::SEAL_CHECK, theme::GROUP[1]), Broken => (ic::SEAL_WARNING, theme::GROUP[0]), _ => (ic::SEAL_QUESTION, theme::GROUP[2]) };
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new(g).size(24.).color(c));
+                            ui.vertical(|ui| { ui.add(egui::Label::new(RichText::new(head).font(theme::semibold(14.))).wrap()); ui.add(egui::Label::new(RichText::new(more).color(theme::muted(ui))).wrap()); });
+                        });
+                        ui.add_space(8.);
+                    });
+                    if !note.is_empty() { ui.label(RichText::new(*note).color(theme::muted(ui))); }
+                    if ui.button("Close").clicked() { keep = false; }
+                }
+                Modal::Scan(t) => {
+                    ui.heading("Insert from scanner");
+                    if let Some(m) = tools::missing("scan") { ui.add(egui::Label::new(m).selectable(true).wrap()); } else if cfg!(windows) { ui.label("Windows will show its scanning window."); } else {
+                        t.options(ui, true, &mut None, |_, _, _| {});
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(tools::missing("scan").is_none(), theme::primary("Scan")).clicked() {
+                            keep = false;
+                            let o = t.opts.clone();
+                            if let Some((id, at)) = self.doc().map(|d| (d.id, d.target_pages().last().map(|p| p + 1).unwrap_or(0))) {
+                                self.background("Scanning".into(), Goal::Insert(id, at), move |dir| Ok(vec![("Scan".into(), Piece::Sheets(tools::scan(dir, &|k: &str| o.get(k).map(String::as_str).unwrap_or(""))?))]));
+                            }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Recover(list) => {
+                    ui.heading("Recover unsaved work?");
+                    ui.label("Pagewright closed unexpectedly. These had changes that weren’t saved:");
+                    for l in list.iter() { ui.label(RichText::new(short(&l.title, 50)).font(theme::semibold(14.))).on_hover_text(l.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()); }
+                    ui.label(RichText::new("Recovering opens them here. Your files change only when you save.").color(theme::muted(ui)));
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Recover")).clicked() { keep = false; self.lost = std::mem::take(list); }
+                        if ui.button("Discard").clicked() { keep = false; list.iter().for_each(|l| l.forget()); }
+                        if ui.button("Later").clicked() { keep = false; }
                     });
                 }
                 Modal::Bookmark { index, title } => {
@@ -1050,7 +1440,7 @@ impl App {
             }
         });
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. })) { keep = false; self.after_save = None; }
+        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_))) { keep = false; self.after_save = None; }
         // A step inside may have opened the next dialog.
         if keep { self.modal = Some(m); }
     }
@@ -1068,6 +1458,11 @@ impl App {
             });
         }
         if let Some(n) = close { self.toasts.remove(n); }
+        if let Some(w) = self.work.first() {
+            egui::Area::new("work".into()).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16., -44.)).order(egui::Order::Tooltip).show(&self.ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(12).show(ui, |ui| ui.horizontal(|ui| { ui.spinner(); ui.label(format!("{}…", w.what)); }));
+            });
+        }
         if !self.toasts.is_empty() { self.ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
     }
 }
@@ -1094,10 +1489,37 @@ impl eframe::App for App {
     }
 }
 impl App {
+    /// What the page view asked for
+    fn act(&mut self, acts: Vec<Act>) {
+        for x in acts {
+            match x {
+                Act::Link(page, rect) => self.modal = Some(Modal::Link { page, rect, url: String::new(), to: 1, web: true }),
+                Act::Crop(page, rect) => self.modal = Some(Modal::Crop { page, rect }),
+                Act::Field(page, rect, kind) => {
+                    let of = if kind == Field::Text { self.doc().and_then(|d| d.read_struct(structure::fields).ok()).unwrap_or_default().into_iter().filter(|f| f.kind == b"Tx").map(|f| (f.name, false)).collect() } else { vec![] };
+                    self.modal = Some(Modal::Field { page, rect, kind, name: if kind == Field::Radio { self.radio.clone() } else { String::new() }, options: String::new(), required: false, calc: 0, of });
+                }
+                Act::Words(page, index, b) => self.modal = Some(Modal::Words { page, index, b }),
+                Act::Say(s) => self.say(s),
+                Act::Fail(s) => self.fail(s),
+                Act::Note { page, index, at, text } => self.modal = Some(Modal::Note { page, index, at, text }),
+                Act::NeedSignature => self.open_sign(),
+                Act::NeedImage => self.pick(Pick::Image),
+                Act::Url(u) => { let _ = open::that_detached(u); }
+                Act::Done => self.mode = Mode::Select,
+            }
+        }
+    }
     fn frame(&mut self, ctx: &egui::Context) {
         while let Ok((w, f)) = self.rx.try_recv() { self.picked(w, f); }
+        self.finish_work();
+        if self.modal.is_none() { if let Some(l) = self.lost.pop() { self.rescue(l, None); } }
+        let t = ctx.input(|i| i.time);
+        self.recovery.sync(&self.docs, t);
+        if self.docs.iter().any(|d| d.dirty) { ctx.request_repaint_after(std::time::Duration::from_secs(10)); }
         let now = self.drops.poll(ctx);
         if self.modal.is_none() { self.take_drop(now); }
+        self.carry_step();
         if let Some(d) = self.doc() { d.thumb_area = None; }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.docs.iter_mut().for_each(|d| d.settle());
@@ -1127,29 +1549,55 @@ impl App {
             egui::TopBottomPanel::top("context").frame(bar(4)).show(ctx, |ui| self.context_bar(ui));
             if self.doc().is_some_and(|d| d.search.open) { egui::TopBottomPanel::top("find").frame(bar(5)).show(ctx, |ui| self.find_bar(ui)); }
             egui::TopBottomPanel::bottom("status").frame(bar(3)).show(ctx, |ui| self.status(ui));
+            self.panel_ui(ctx);
+            let roomy = self.panel.is_none() || ctx.screen_rect().width() > 1000.;
+            let mut name = self.cfg.author.clone();
             let mut acts = vec![];
             let dark = self.dark;
             let a = self.active;
             let keys_on = self.modal.is_none();
             let mut mark = None;
+            let mut drop = None;
             if let Some(d) = self.docs.iter_mut().find(|d| Some(d.id) == a) {
                 d.keys_on = keys_on;
-                if !d.grid && d.side != Side::None {
+                if !d.grid && d.side != Side::None && roomy {
                     egui::SidePanel::left("side").frame(bar(6)).resizable(false).exact_width(if d.side == Side::Pages { 184. } else { 260. }).show(ctx, |ui| {
                         match d.side {
                             Side::Pages => d.thumbnails(ui, false, &mut acts),
                             Side::Comments => {
                                 d.comments_step(ctx);
                                 ui.label(RichText::new("Comments and markups").font(theme::semibold(14.)));
+                                ui.horizontal(|ui| { ui.label("Your name"); ui.add(egui::TextEdit::singleline(&mut name).hint_text("On new comments").desired_width(f32::INFINITY)); });
+                                ui.add_space(4.);
                                 let mut go = None;
                                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                                     if d.comments.is_empty() { ui.label(RichText::new("None yet.").color(theme::muted(ui))); }
-                                    for (p, a) in &d.comments {
-                                        let kind = match a.subtype { AN_TEXT => "Note", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or stamp", _ => "Markup" };
-                                        let t = format!("Page {}  ·  {kind}{}{}", p + 1, if a.contents.is_empty() { "" } else { "\n" }, short(a.contents.trim(), 120));
-                                        if ui.add(egui::Button::new(t).wrap().min_size(vec2(ui.available_width(), 0.))).clicked() { go = Some((*p, a.rect.y0)); }
+                                    // A comment, then its replies, then replies to those
+                                    let mut order: Vec<(usize, usize)> = vec![];
+                                    fn add(all: &[(usize, Annot)], n: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
+                                        if out.iter().any(|o| o.0 == n) { return; }
+                                        out.push((n, depth));
+                                        for (k, c) in all.iter().enumerate() { if c.0 == all[n].0 && c.1.reply_to == Some(all[n].1.index) { add(all, k, depth + 1, out); } }
+                                    }
+                                    for (n, c) in d.comments.iter().enumerate() { if c.1.reply_to.is_none_or(|r| !d.comments.iter().any(|x| x.0 == c.0 && x.1.index == r)) { add(&d.comments, n, 0, &mut order); } }
+                                    for (n, depth) in order {
+                                        let (p, a) = &d.comments[n];
+                                        let kind = match a.subtype { _ if depth > 0 => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or stamp", _ => "Markup" };
+                                        let first = if depth > 0 { kind.to_string() } else { format!("Page {}  ·  {kind}", p + 1) };
+                                        let who: Vec<&str> = [a.author.as_str(), a.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+                                        let t = format!("{first}{}{}{}", if a.contents.is_empty() { "" } else { "\n" }, short(a.contents.trim(), 300), if who.is_empty() { String::new() } else { format!("\n{}", who.join(", ")) });
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(depth.min(4) as f32 * 14.);
+                                            let b = ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(egui::Button::new(t).wrap())).inner;
+                                            if b.clicked() { go = Some((*p, a.rect.y0)); }
+                                            if !d.read_only { b.on_hover_text("Right-click to reply or delete").context_menu(|ui| {
+                                                if ui.button("Reply").clicked() { mark = Some(Modal::Reply { page: *p, index: a.index, to: a.contents.clone(), text: String::new() }); ui.close_menu(); }
+                                                if ui.button("Delete").clicked() { drop = Some((*p, a.index)); ui.close_menu(); }
+                                            }); }
+                                        });
                                     }
                                 });
+                                if let Some((p, i)) = drop { if let Err(e) = d.op(Some(p), |x| x.delete_annot(p, i)) { acts.push(Act::Fail(cli::explain(&e))); } }
                                 if let Some((p, y)) = go { d.show(p, y); }
                             }
                             _ => {
@@ -1178,20 +1626,12 @@ impl App {
                 });
             }
             if mark.is_some() { self.modal = mark; }
-            for x in acts {
-                match x {
-                    Act::Link(page, rect) => self.modal = Some(Modal::Link { page, rect, url: String::new(), to: 1, web: true }),
-                    Act::Crop(page, rect) => self.modal = Some(Modal::Crop { page, rect }),
-                    Act::Field(page, rect, kind) => self.modal = Some(Modal::Field { page, rect, kind, name: String::new(), options: String::new() }),
-                    Act::Say(s) => self.say(s),
-                    Act::Fail(s) => self.fail(s),
-                    Act::Note { page, index, at, text } => self.modal = Some(Modal::Note { page, index, at, text }),
-                    Act::NeedSignature => self.open_sign(),
-                    Act::NeedImage => self.pick(Pick::Image),
-                    Act::Url(u) => { let _ = open::that_detached(u); }
-                    Act::Done => self.mode = Mode::Select,
-                }
+            if name != self.cfg.author {
+                *AUTHOR.lock().unwrap() = name.trim().into();
+                self.cfg.author = name;
+                self.cfg.save();
             }
+            self.act(acts);
         }
         self.modals();
         self.show_toasts();

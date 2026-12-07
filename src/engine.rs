@@ -1331,6 +1331,13 @@ impl Pdf {
             return crate::surgery::purge_deleted(&d.save()?);
         }
         let d = Pdf::new()?;
+        if self.has_form() {
+            // The same page twice: keep the answers as plain text.
+            let c = Pdf::load(Arc::new(self.save()?), None)?;
+            c.settle_form()?;
+            d.import(&c, pages, 0)?;
+            return d.save();
+        }
         d.import(self, pages, 0)?;
         unsafe { FPDF_CopyViewerPreferences(d.doc, self.doc) };
         d.save()

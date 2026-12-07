@@ -216,9 +216,9 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     r.with_context(|| format!("Could not save {}", path.display()))
 }
 
-struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 impl Scratch {
-    fn new() -> Result<Scratch> {
+    pub fn new() -> Result<Scratch> {
         let d = std::env::temp_dir().join(format!("pagewright-{}-{:08x}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir(&d)?;
         Ok(Scratch(d))
@@ -295,15 +295,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         emit(Event::Progress(0.1, "Scanning".into()));
         let t = Scratch::new()?;
         let sheets = scan(&t.0, &get)?;
-        let d = Pdf::new()?;
-        for (n, (f, dpi)) in sheets.iter().enumerate() {
-            let img = image::open(f)?.to_rgb8();
-            let (w, h) = (img.width() as f64 * 72. / dpi, img.height() as f64 * 72. / dpi);
-            let jpg = surgery::jpeg(&DynamicImage::ImageRgb8(img.clone()), 85)?;
-            d.insert_blank(n, w, h)?;
-            d.add_image_new_page(n, &DynamicImage::ImageRgb8(img).to_rgba8(), Some(&jpg), &Rect::new(0., 0., w, h))?;
-            d.close_pages();
-        }
+        let d = bind(&sheets)?;
         let dir = out.map(Path::to_path_buf).or_else(dirs::document_dir).or_else(dirs::home_dir).unwrap_or_default();
         std::fs::create_dir_all(&dir)?;
         let name = file_name(get("title"));
@@ -690,7 +682,7 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
         }
         _ => {
             let first = num("first")? as usize;
-            let (y, mo, da, ..) = crate::cert::civil(crate::cert::now());
+            let (y, mo, da, ..) = crate::cert::local();
             for (j, i) in list {
                 let b = format!("{bates:0w$}", w = num("digits")? as usize);
                 for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
@@ -774,9 +766,22 @@ fn archive(pdf: &[u8], title: &str) -> Result<Vec<u8>> {
     }
     Ok(v)
 }
+/// Scanned sheets as a PDF in their real size
+pub fn bind(sheets: &[(PathBuf, f64)]) -> Result<Pdf> {
+    let d = Pdf::new()?;
+    for (n, (f, dpi)) in sheets.iter().enumerate() {
+        let img = image::open(f)?.to_rgb8();
+        let (w, h) = (img.width() as f64 * 72. / dpi, img.height() as f64 * 72. / dpi);
+        let jpg = surgery::jpeg(&DynamicImage::ImageRgb8(img.clone()), 85)?;
+        d.insert_blank(n, w, h)?;
+        d.add_image_new_page(n, &DynamicImage::ImageRgb8(img).to_rgba8(), Some(&jpg), &Rect::new(0., 0., w, h))?;
+        d.close_pages();
+    }
+    Ok(d)
+}
 /// Scan into `dir`. Returns each sheet's picture and its resolution.
 #[cfg(not(windows))]
-fn scan<'a>(dir: &Path, get: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, f64)>> {
+pub fn scan<'a>(dir: &Path, get: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, f64)>> {
     let tool = || Command::new("scanimage");
     let mut dev = std::env::var("SANE_DEFAULT_DEVICE").unwrap_or_default();
     if dev.is_empty() || !get("device").is_empty() {
@@ -839,7 +844,7 @@ fn scan<'a>(dir: &Path, get: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, 
 }
 /// Windows shows its own scanning window, with the scanner's settings.
 #[cfg(windows)]
-fn scan<'a>(dir: &Path, _: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, f64)>> {
+pub fn scan<'a>(dir: &Path, _: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, f64)>> {
     let file = dir.join("0001.png");
     let script = "$ErrorActionPreference='Stop'; try { $i = (New-Object -ComObject WIA.CommonDialog).ShowAcquireImage(1, 1, 131072, '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}', $false, $true, $false) } catch { Write-Output ('E ' + $_.Exception.Message); exit 1 }; if (!$i) { Write-Output 'E Cancelled.'; exit 1 }; if ($i.FormatID -ne '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}') { $p = New-Object -ComObject WIA.ImageProcess; $p.Filters.Add($p.FilterInfos.Item('Convert').FilterID); $p.Filters.Item(1).Properties.Item('FormatID').Value = '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}'; $i = $p.Apply($i) }; $i.SaveFile($env:PAGEWRIGHT_SCAN); Write-Output ('D ' + [int]$i.HorizontalResolution)";
     let r = quiet(Command::new("powershell").args(["-NoProfile", "-STA", "-Command", script]).env("PAGEWRIGHT_SCAN", &file)).output()?;

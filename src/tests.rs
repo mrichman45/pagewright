@@ -579,7 +579,7 @@ fn radio_required_and_sums() {
     }).unwrap();
     p.enable_form();
     assert_eq!(unanswered(&doc(&p)), ["color"]);
-    let mut tap = |p: &mut Pdf, x: f64, y: f64, t: &str| {
+    let tap = |p: &mut Pdf, x: f64, y: f64, t: &str| {
         for k in [0, 1, 2] { p.form_mouse(0, pt(x, 792. - y), k); }
         p.form_text(0, t);
     };

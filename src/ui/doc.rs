@@ -2,7 +2,7 @@
 use super::theme;
 use crate::engine::*;
 use crate::geom::*;
-use crate::structure::Field;
+use crate::structure::{Field, TextBox};
 use crate::surgery;
 use anyhow::Result;
 use egui::{pos2, vec2, Color32, CursorIcon, Event, Key, Pos2, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
@@ -36,11 +36,16 @@ pub enum Mode {
     Measure,
     Snapshot,
     Field(Field),
+    TextBox,
+    /// Drag from what it points at to where the words go
+    Callout,
+    /// Crop the picture held in `DocView::pic`
+    PicCrop,
 }
 impl Mode {
     /// Drags out a box (or a line, for Measure) that is not itself drawn on the page.
     pub fn marks(self) -> bool {
-        matches!(self, Mode::Redact | Mode::Link | Mode::Crop | Mode::Measure | Mode::Snapshot | Mode::Field(_))
+        matches!(self, Mode::Redact | Mode::Link | Mode::Crop | Mode::Measure | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::Callout | Mode::PicCrop)
     }
     pub fn markup(self) -> Option<i32> {
         match self {
@@ -83,6 +88,8 @@ pub enum Act {
     Link(usize, Rect),
     Crop(usize, Rect),
     Field(usize, Rect, Field),
+    /// Page, number when it exists already, area, what it points at, words
+    Words(usize, Option<usize>, Box<TextBox>),
     Done,
 }
 
@@ -161,6 +168,14 @@ pub struct Search {
     pub hits: Vec<(usize, usize, usize)>,
     pub at: usize,
 }
+/// A header, page numbers or a watermark being tried out.
+#[derive(Default)]
+pub struct Ghost {
+    pub labels: Vec<(usize, Label)>,
+    /// The document without the layer that is about to be replaced
+    pub base: Option<Pdf>,
+    pub tex: HashMap<usize, (f64, TextureHandle)>,
+}
 struct Tex {
     t: TextureHandle,
     scale: f64,
@@ -200,7 +215,14 @@ pub struct DocView {
     pub redactions: BTreeMap<usize, Vec<Rect>>,
     pub search: Search,
     pub picked: BTreeSet<usize>,
-    page_drag: Option<usize>,
+    pub page_drag: Option<usize>,
+    /// Number of pages from another PDF being dragged in
+    pub guests: usize,
+    pub ghost: Option<Ghost>,
+    /// The picture being cropped
+    pub pic: Option<(usize, Item)>,
+    /// Whether answers need adding up; None until looked at
+    calc: Option<bool>,
     /// Where files from another program are being held over the window
     pub file_over: Option<Pos2>,
     /// The thumbnail area, and each visible thumbnail's box, from the last frame
@@ -242,7 +264,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -294,6 +316,7 @@ impl DocView {
         let (c, _) = self.pdf.form_poll();
         if c || self.form_changed {
             self.form_changed = false;
+            self.add_up();
             if let Ok(v) = self.pdf.save() {
                 self.push(Arc::new(v));
             }
@@ -303,12 +326,41 @@ impl DocView {
             self.thumbs.remove(&p);
         }
     }
+    /// Bring calculated form fields up to date.
+    fn add_up(&mut self) {
+        let has = match self.calc {
+            Some(c) => c,
+            None => {
+                let c = self.pdf.save().ok().and_then(|v| lopdf::Document::load_mem(&v).ok()).is_some_and(|d| crate::structure::calculates(&d));
+                self.calc = Some(c);
+                c
+            }
+        };
+        if has && self.pdf.form_recalc().unwrap_or(false) {
+            self.stale.extend(self.tex.keys());
+            self.thumbs.clear();
+        }
+    }
+    pub fn data(&self) -> &Arc<Vec<u8>> {
+        &self.cur
+    }
+    pub fn purges(&self) -> bool {
+        self.purge
+    }
+    /// Show a trial header or watermark; None goes back to the real pages.
+    pub fn set_ghost(&mut self, g: Option<Ghost>) {
+        if self.ghost.as_ref().is_some_and(|g| g.base.is_some()) || g.as_ref().is_some_and(|g| g.base.is_some()) {
+            self.stale.extend(self.tex.keys());
+        }
+        self.ghost = g;
+    }
     /// Run an edit as one undoable step. If it fails halfway, the document is put back.
     pub fn op<T>(&mut self, page: Option<usize>, f: impl FnOnce(&mut Pdf) -> Result<T>) -> Result<T> {
         if self.read_only {
             anyhow::bail!(ERR_RESTRICTED);
         }
         self.settle();
+        self.calc = None;
         let marks = self.outline.len();
         let r = f(&mut self.pdf).and_then(|t| Ok((t, self.pdf.save()?)));
         match r {
@@ -331,6 +383,7 @@ impl DocView {
         let mut p = Pdf::load(data.clone(), None)?;
         p.enable_form();
         self.form_page = None;
+        self.calc = None;
         self.pdf = p;
         self.cur = data;
         self.refresh(None);
@@ -619,7 +672,8 @@ impl DocView {
         *budget -= 1;
         let (w, h) = self.sizes[i];
         let s = scale.min(6000. / w.max(h));
-        if let Ok(mut img) = self.pdf.render(i, s, true, !self.read_only && !self.present) {
+        let pdf = self.ghost.as_ref().and_then(|g| g.base.as_ref()).unwrap_or(&self.pdf);
+        if let Ok(mut img) = pdf.render(i, s, true, !self.read_only && !self.present) {
             if self.paper != Paper::White {
                 for p in img.pixels_mut() {
                     let [a, b, c] = self.paper.tint([p[0], p[1], p[2]]);
@@ -700,6 +754,9 @@ impl DocView {
                 self.texture(ui.ctx(), i, k as f64 * ppp, settled, &mut budget);
             }
             self.tex.retain(|i, _| *i + 2 >= first && *i <= last + 1);
+            if let Some(g) = &mut self.ghost {
+                g.tex.retain(|i, _| *i + 2 >= first && *i <= last + 1);
+            }
             let paint = ui.painter_at(ui.clip_rect());
             for i in first..last {
                 let r = place(i, &self.sizes);
@@ -708,6 +765,21 @@ impl DocView {
                 paint.rect_filled(r, 0., Color32::from_rgb(a, b, c));
                 if let Some(t) = self.tex.get(&i) {
                     paint.image(t.t.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                }
+                if let Some(g) = &mut self.ghost {
+                    let want = (k as f64 * ppp).min(4000. / self.sizes[i].0.max(self.sizes[i].1));
+                    if g.tex.get(&i).is_none_or(|t| (t.0 - want).abs() > 1e-3 && settled) {
+                        let l: Vec<&Label> = g.labels.iter().filter(|l| l.0 == i).map(|l| &l.1).collect();
+                        if l.is_empty() {
+                            g.tex.remove(&i);
+                        } else if let Ok(img) = Pdf::preview_labels(self.sizes[i], &l, want) {
+                            let c = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                            g.tex.insert(i, (want, ui.ctx().load_texture(format!("g{}-{i}", self.id), c, egui::TextureOptions::LINEAR)));
+                        }
+                    }
+                    if let Some(t) = g.tex.get(&i) {
+                        paint.image(t.1.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                    }
                 }
                 if !self.present {
                     self.overlays(&paint, i, r, k, *mode, pens.paragraphs);
@@ -779,7 +851,7 @@ impl DocView {
     fn can_size(&self) -> bool {
         match &self.sel {
             Some(Sel::Item(_, i)) => i.kind == ItemKind::Image,
-            Some(Sel::Annot(_, a)) => matches!(a.subtype, AN_STAMP | AN_WIDGET),
+            Some(Sel::Annot(_, a)) => matches!(a.subtype, AN_STAMP | AN_WIDGET | AN_FREETEXT),
             None => false,
         }
     }
@@ -795,7 +867,12 @@ impl DocView {
                 paint.rect_stroke(screen(f, &a.rect, k), 0., Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
             }
         }
-        for a in self.get_annots(i).iter().filter(|a| a.subtype == AN_TEXT) {
+        if let (Mode::PicCrop, Some((p, it))) = (mode, &self.pic) {
+            if *p == i {
+                paint.rect_stroke(screen(f, &it.rect, k), 0., Stroke::new(2.0_f32, theme::ACCENT), StrokeKind::Outside);
+            }
+        }
+        for a in self.get_annots(i).iter().filter(|a| a.subtype == AN_TEXT && a.reply_to.is_none()) {
             let c = f.min + vec2(a.rect.x0 as f32 * k + 10., a.rect.y0 as f32 * k + 10.);
             let r = egui::Rect::from_center_size(c, vec2(20., 20.));
             paint.rect(r, 4., Color32::from_rgb(a.color[0], a.color[1], a.color[2]), Stroke::new(1.0_f32, Color32::from_black_alpha(110)), StrokeKind::Inside);
@@ -865,7 +942,7 @@ impl DocView {
                         }
                     }
                 }
-                let movable = !matches!(&s, Sel::Annot(_, a) if !matches!(a.subtype, AN_STAMP | AN_TEXT | AN_WIDGET));
+                let movable = !matches!(&s, Sel::Annot(_, a) if !matches!(a.subtype, AN_STAMP | AN_TEXT | AN_WIDGET | AN_FREETEXT));
                 if movable && e.contains(press) {
                     self.drag = Some(Drag::Move(conv(press, i), at));
                     return;
@@ -883,7 +960,8 @@ impl DocView {
                     // Keep proportions unless Shift is held.
                     let r = self.sel.as_ref().map(|s| s.rect()).unwrap_or_default();
                     *b = at;
-                    if !ui.input(|x| x.modifiers.shift) && r.w() > 0. && r.h() > 0. {
+                    let free = matches!(&self.sel, Some(Sel::Annot(_, a)) if a.subtype == AN_FREETEXT);
+                    if !free && !ui.input(|x| x.modifiers.shift) && r.w() > 0. && r.h() > 0. {
                         let z = ((at.x - a.x).abs() / r.w()).max((at.y - a.y).abs() / r.h()).max(0.02);
                         *b = pt(a.x + (at.x - a.x).signum() * r.w() * z, a.y + (at.y - a.y).signum() * r.h() * z);
                     }
@@ -954,11 +1032,26 @@ impl DocView {
                 } else if m.marks() {
                     let (w, h) = self.sizes[pg];
                     let r = Rect::new(a.x.clamp(0., w), a.y.clamp(0., h), b.x.clamp(0., w), b.y.clamp(0., h));
-                    if r.w() > 4. && r.h() > 4. {
+                    if (r.w() > 4. && r.h() > 4.) || (m == Mode::Callout && r.w().max(r.h()) > 8.) {
                         match m {
                             Mode::Link => out.push(Act::Link(pg, r)),
                             Mode::Crop => out.push(Act::Crop(pg, r)),
                             Mode::Field(f) => out.push(Act::Field(pg, r, f)),
+                            Mode::TextBox => out.push(new_box(pg, r, None, pens)),
+                            Mode::Callout => {
+                                let w = 170f64.min(self.sizes[pg].0);
+                                let x = (if b.x >= a.x { b.x } else { b.x - w }).clamp(0., w0(self.sizes[pg].0 - w));
+                                let y = (b.y - 12.).clamp(0., w0(self.sizes[pg].1 - 24.));
+                                out.push(new_box(pg, Rect::new(x, y, x + w, y + 24.), Some(a), pens));
+                            }
+                            Mode::PicCrop => {
+                                if let Some((p, it)) = self.pic.take().filter(|x| x.0 == pg) {
+                                    let done = self.op(Some(p), |d| d.crop_item(p, &it, &r));
+                                    report(out, done);
+                                    self.sel = self.get_items(p).iter().find(|x| x.objs == it.objs).cloned().map(|x| Sel::Item(p, x));
+                                }
+                                *mode = Mode::Edit;
+                            }
                             _ if !self.pdf.allows(16) => out.push(Act::Fail("The author of this PDF doesn’t allow copying.".into())),
                             _ => match self.pdf.render(pg, 200. / 72., true, false) {
                                 Ok(img) => {
@@ -1008,7 +1101,7 @@ impl DocView {
                 self.pdf.form_mouse(i, from, 0);
                 self.pdf.form_mouse(i, from, 1);
                 self.drag = Some(Drag::Form(i));
-            } else if let (Mode::Select, Some(a)) = (m, self.annot_at(i, from).filter(|a| !self.read_only && matches!(a.subtype, AN_STAMP | AN_TEXT))) {
+            } else if let (Mode::Select, Some(a)) = (m, self.annot_at(i, from).filter(|a| !self.read_only && matches!(a.subtype, AN_STAMP | AN_TEXT | AN_FREETEXT))) {
                 self.sel = Some(Sel::Annot(i, a));
                 self.drag = Some(Drag::Move(from, at));
             } else if m == Mode::Select || m.markup().is_some() {
@@ -1054,7 +1147,9 @@ impl DocView {
         }
         // ---- clicks
         if resp.double_clicked() && m == Mode::Select {
-            if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_TEXT && !self.read_only) {
+            if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_FREETEXT && !self.read_only) {
+                self.edit_box(i, a.index, out);
+            } else if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_TEXT && !self.read_only) {
                 out.push(Act::Note { page: i, index: Some(a.index), at, text: a.contents });
             } else if let Some(c) = self.char_near(i, at, true) {
                 let ch = self.get_chars(i);
@@ -1109,6 +1204,7 @@ impl DocView {
                 Mode::Field(_) => {
                     self.sel = self.get_annots(i).iter().rev().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).cloned().map(|a| Sel::Annot(i, a));
                 }
+                Mode::TextBox => out.push(new_box(i, Rect::new(at.x, at.y - 12., at.x + 170., at.y + 12.), None, pens)),
                 Mode::Note => out.push(Act::Note { page: i, index: None, at, text: String::new() }),
                 Mode::Stamp => {
                     let r = self.op(Some(i), |d| d.add_stamp_text(i, at, &pens.stamp, pens.ink));
@@ -1134,8 +1230,28 @@ impl DocView {
             }
         }
     }
+    /// Change the selected picture and keep it selected.
+    pub fn change_picture(&mut self, f: impl FnOnce(&mut Pdf, usize, &Item) -> Result<()>) -> Option<Result<()>> {
+        let Some(Sel::Item(p, it)) = self.sel.clone() else { return None };
+        let r = self.op(Some(p), |d| f(d, p, &it));
+        self.sel = self.get_items(p).iter().find(|x| x.objs == it.objs && x.kind == ItemKind::Image).cloned().map(|x| Sel::Item(p, x));
+        Some(r)
+    }
+    pub fn repaint_all(&mut self) {
+        self.stale.extend(self.tex.keys());
+    }
+    pub fn edit_box(&mut self, i: usize, index: usize, out: &mut Vec<Act>) {
+        self.settle();
+        match self.pdf.read_box(i, index) {
+            Ok(b) => out.push(Act::Words(i, Some(index), Box::new(b))),
+            Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+        }
+    }
     fn after_form(&mut self, p: usize) {
         let (c, d) = self.pdf.form_poll();
+        if c {
+            self.add_up();
+        }
         self.form_changed |= c;
         self.dirty |= c;
         if c || d {
@@ -1143,7 +1259,7 @@ impl DocView {
         }
     }
     fn annot_at(&mut self, i: usize, at: Pt) -> Option<Annot> {
-        self.get_annots(i).iter().rev().find(|a| !matches!(a.subtype, AN_LINK | AN_POPUP | AN_WIDGET) && a.rect.grow(1.).contains(at)).cloned()
+        self.get_annots(i).iter().rev().find(|a| !matches!(a.subtype, AN_LINK | AN_POPUP | AN_WIDGET) && a.reply_to.is_none() && a.rect.grow(1.).contains(at)).cloned()
     }
     fn put_selected(&mut self, f: impl FnOnce(&Rect) -> Rect, out: &mut Vec<Act>) {
         let Some(s) = self.sel.clone() else { return };
@@ -1207,7 +1323,21 @@ impl DocView {
         }
     }
     fn keys(&mut self, ui: &mut Ui, out: &mut Vec<Act>) {
-        if !self.keys_on || ui.ctx().memory(|m| m.focused().is_some()) || self.typing.is_some() {
+        // While a form field has the keyboard, a stand-in holds the focus; otherwise Tab would
+        // jump to a toolbar button instead of the next field.
+        let id = form_keys();
+        if self.form_page.is_some() && self.keys_on {
+            ui.interact(egui::Rect::from_min_size(ui.min_rect().min, vec2(1., 1.)), id, Sense::focusable_noninteractive());
+            ui.memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(id);
+                }
+                m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
+            });
+        } else {
+            ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        if !self.keys_on || ui.ctx().memory(|m| m.focused().is_some_and(|f| f != id)) || self.typing.is_some() {
             return;
         }
         let ev = ui.input(|i| i.events.clone());
@@ -1368,7 +1498,8 @@ impl DocView {
                 if big { paint.vline(if end { r.max.x } else { r.min.x }, r.y_range(), st); } else { paint.hline(r.x_range(), if end { r.max.y } else { r.min.y }, st); }
             }
             if self.file_over.is_some() {
-                let t = if s == 0 { "Insert before page 1".to_string() } else { format!("Insert after page {s}") };
+                let what = match self.guests { 0 => "Insert".to_string(), 1 => "Copy 1 page".into(), n => format!("Copy {n} pages") };
+                let t = if s == 0 { format!("{what} before page 1") } else { format!("{what} after page {s}") };
                 let g = paint.layout_no_wrap(t, egui::FontId::proportional(13.), Color32::WHITE);
                 let at = pos2((area.center().x - g.size().x / 2.).max(area.min.x + 6.), area.min.y + 8.);
                 paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand(6.), 5., theme::ACCENT);
@@ -1394,6 +1525,9 @@ impl DocView {
     }
 }
 
+pub fn form_keys() -> egui::Id {
+    egui::Id::new("form keys")
+}
 trait ScrollFix {
     fn scroll_source_fix(self) -> Self;
 }
@@ -1404,6 +1538,12 @@ impl ScrollFix for egui::ScrollArea {
     }
 }
 
+fn w0(v: f64) -> f64 {
+    v.max(0.)
+}
+fn new_box(page: usize, area: Rect, tip: Option<Pt>, pens: &Pens) -> Act {
+    Act::Words(page, None, Box::new(TextBox { area, tip, text: String::new(), lines: vec![], size: 12., color: pens.ink }))
+}
 fn screen(f: egui::Rect, r: &Rect, k: f32) -> egui::Rect {
     egui::Rect::from_min_max(f.min + vec2(r.x0 as f32 * k, r.y0 as f32 * k), f.min + vec2(r.x1 as f32 * k, r.y1 as f32 * k))
 }
@@ -1432,8 +1572,9 @@ fn preview(paint: &egui::Painter, f: egui::Rect, k: f32, v: &[Pt], m: Mode, pens
         Mode::Ellipse => { paint.add(egui::epaint::EllipseShape { center: r.center(), radius: r.size() / 2., fill, stroke: st }); }
         Mode::Line => { paint.line_segment([a, b], st); }
         Mode::Arrow => { paint.arrow(a, b - a, st); }
+        Mode::Callout => { paint.arrow(b, a - b, Stroke::new(1.5_f32, col(pens.ink))); }
         Mode::Measure => measure(paint, f, k, &v[0], &v[v.len() - 1]),
-        Mode::Link | Mode::Crop | Mode::Snapshot | Mode::Field(_) => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(14, 124, 116, 40), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Inside); }
+        Mode::Link | Mode::Crop | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::PicCrop => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(14, 124, 116, 40), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Inside); }
         Mode::Redact => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside); }
         _ => {}
     }

@@ -247,6 +247,9 @@ pub fn fields(doc: &Document) -> Vec<FieldInfo> {
 pub fn unanswered(doc: &Document) -> Vec<String> {
     fields(doc).into_iter().filter(|f| f.flags & 2 != 0 && f.flags & 1 == 0 && f.kind != b"Sig" && (f.value.trim().is_empty() || (f.kind == b"Btn" && f.value == "Off"))).map(|f| f.name).collect()
 }
+pub fn calculates(doc: &Document) -> bool {
+    doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).is_some_and(|f| f.has(b"CO"))
+}
 /// Work out calculated fields (the standard sum, product, average, smallest, largest).
 /// Returns true if any answer changed.
 pub fn recalc(doc: &mut Document) -> Result<bool> {
@@ -363,8 +366,8 @@ fn winansi(s: &str) -> Result<String> {
     }).collect()
 }
 pub fn stamp() -> String {
-    let c = crate::cert::civil(crate::cert::now());
-    format!("D:{:04}{:02}{:02}{:02}{:02}{:02}Z", c.0, c.1, c.2, c.3, c.4, c.5)
+    let (c, o) = (crate::cert::local(), crate::cert::offset());
+    format!("D:{:04}{:02}{:02}{:02}{:02}{:02}{}{:02}'{:02}'", c.0, c.1, c.2, c.3, c.4, c.5, if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60)
 }
 /// Ids of a page's comments and fields, in order; each gets an object of its own.
 fn annot_ids(doc: &mut Document, i: usize) -> Result<Vec<ObjectId>> {
@@ -384,7 +387,7 @@ fn annot_ids(doc: &mut Document, i: usize) -> Result<Vec<ObjectId>> {
 pub fn reply(doc: &mut Document, i: usize, index: usize, said: &str, author: &str) -> Result<()> {
     let to = *annot_ids(doc, i)?.get(index).ok_or_else(|| anyhow!("That comment is gone."))?;
     let r = doc.get_dictionary(to)?.get(b"Rect")?.clone();
-    let mut a = dictionary! { "Type" => "Annot", "Subtype" => "Text", "Rect" => r, "F" => 28, "Contents" => text(said), "IRT" => to, "RT" => "R", "M" => text(&stamp()), "CreationDate" => text(&stamp()) };
+    let mut a = dictionary! { "Type" => "Annot", "Subtype" => "Text", "Rect" => r, "F" => 30, "Contents" => text(said), "IRT" => to, "RT" => "R", "M" => text(&stamp()), "CreationDate" => text(&stamp()) };
     if !author.is_empty() {
         a.set("T", text(author));
     }

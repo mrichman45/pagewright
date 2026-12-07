@@ -74,6 +74,32 @@ pub fn civil(t: u64) -> (i64, u64, u64, u64, u64, u64) {
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
+/// Minutes between UTC and this computer's clock
+pub fn offset() -> i64 {
+    static O: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    #[cfg(windows)]
+    fn find() -> Option<i64> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTimeZoneInformation(t: *mut i32) -> u32;
+        }
+        // TIME_ZONE_INFORMATION: Bias, name and date, StandardBias, name and date, DaylightBias
+        let mut t = [0i32; 43];
+        let k = unsafe { GetTimeZoneInformation(t.as_mut_ptr()) };
+        Some(-(t[0] + match k { 1 => t[21], 2 => t[42], _ => 0 }) as i64)
+    }
+    #[cfg(not(windows))]
+    fn find() -> Option<i64> {
+        let o = std::process::Command::new("date").arg("+%z").output().ok()?;
+        let n: i64 = String::from_utf8(o.stdout).ok()?.trim().parse().ok()?;
+        Some(n / 100 * 60 + n % 100)
+    }
+    *O.get_or_init(|| find().unwrap_or(0))
+}
+/// The date and time on this computer's clock
+pub fn local() -> (i64, u64, u64, u64, u64, u64) {
+    civil(now().saturating_add_signed(offset() * 60))
+}
 fn time(t: u64) -> Vec<u8> {
     let c = civil(t);
     if c.0 < 2050 { der(0x17, format!("{:02}{:02}{:02}{:02}{:02}{:02}Z", c.0 % 100, c.1, c.2, c.3, c.4, c.5).as_bytes()) } else { der(0x18, format!("{:04}{:02}{:02}{:02}{:02}{:02}Z", c.0, c.1, c.2, c.3, c.4, c.5).as_bytes()) }

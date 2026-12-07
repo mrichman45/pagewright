@@ -94,11 +94,13 @@ pub struct ToolPage {
     /// Name being typed for a new profile
     naming: Option<String>,
     range: Option<RangeBox>,
+    /// Pages of the open document, when used beside one
+    pub count: Option<usize>,
     pub run: Option<Run>,
 }
 impl ToolPage {
     pub fn new(tool: &'static Tool) -> Self {
-        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, run: None }
+        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, count: None, run: None }
     }
     pub fn accepts(&self, p: &std::path::Path) -> bool {
         let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -119,7 +121,7 @@ impl ToolPage {
         }
     }
     /// Pick, save, update or delete a named set of this tool's settings.
-    fn profile_row(&mut self, ui: &mut Ui) -> Result<(), String> {
+    pub fn profile_row(&mut self, ui: &mut Ui) -> Result<(), String> {
         let now = profiles::keep(self.tool, &self.opts);
         if now.is_empty() {
             return Ok(());
@@ -192,7 +194,88 @@ impl ToolPage {
         });
         result
     }
-    fn range_box(&mut self, ctx: &egui::Context) {
+    /// Every setting of this tool, then whatever `tail` adds to the table.
+    pub fn options(&mut self, ui: &mut Ui, narrow: bool, want: &mut Option<Pick>, tail: impl FnOnce(&mut ToolPage, &mut Ui, &mut Option<Pick>)) {
+        let t = self;
+        let wide = if narrow { 212. } else { 250. };
+        let password = t.opts.get("password").filter(|p| !p.is_empty()).cloned();
+        let split_by = t.opts.get("mode").cloned();
+        egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
+            for o in t.tool.opts {
+                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Font(k, l) | Opt::Color(k, l, _) => (*k, *l) };
+                // Bates settings matter only once the code is used.
+                if t.tool.id == "header" && matches!(k, "start" | "digits") && !t.opts.values().any(|v| v.contains("{bates}") || v.to_lowercase().contains("<<bates")) { continue; }
+                if k == "owner" && t.opts.get("limit").is_some_and(|l| l == "none") { continue; }
+                if t.tool.id == "split" && k != "mode" && split_by.as_deref() != Some(if k == "mb" { "size" } else { k }) { continue; }
+                if narrow && k == "title" { continue; }
+                // Shown on the font's own row
+                if matches!(k, "look" | "size" | "color") && t.tool.opts.iter().any(|o| matches!(o, Opt::Font(..))) { continue; }
+                ui.label(label);
+                if let Opt::Font(..) = o {
+                    let row = |ui: &mut Ui, f: &mut dyn FnMut(&mut Ui)| if narrow { ui.vertical(|ui| { ui.set_max_width(236.); ui.horizontal_wrapped(|ui| f(ui)); }); } else { ui.horizontal(|ui| f(ui)); };
+                    row(ui, &mut |ui| {
+                        let cur = t.opts.get(k).cloned().unwrap_or_default();
+                        if let Some(f) = theme::font_picker(ui, "toolfont", &cur, if narrow { 126. } else { 190. }) { t.opts.insert(k.into(), f); }
+                        for o in t.tool.opts {
+                            match o {
+                                Opt::Choice("look", _, c) => {
+                                    let v = t.opts.entry("look".into()).or_default();
+                                    let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
+                                    egui::ComboBox::from_id_salt("look").selected_text(cur).width(if narrow { 84. } else { 100. }).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
+                                }
+                                Opt::Num("size", _, _, lo, hi) => {
+                                    ui.label("Size");
+                                    let v = t.opts.entry("size".into()).or_default();
+                                    let mut x: f64 = v.parse().unwrap_or(*lo);
+                                    if ui.add_sized([64., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.25).max_decimals(1).suffix(" pt")).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
+                                }
+                                Opt::Color("color", _, _) => {
+                                    ui.label("Color");
+                                    let v = t.opts.entry("color".into()).or_default();
+                                    let mut c = tools::parse_color(v);
+                                    if ui.color_edit_button_srgb(&mut c).changed() { *v = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]); }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    continue;
+                }
+                let v = t.opts.entry(k.into()).or_default();
+                match o {
+                    Opt::Choice(_, _, c) => {
+                        let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
+                        egui::ComboBox::from_id_salt(k).selected_text(cur).width(wide).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
+                    }
+                    _ if *o == tools::PAGES => {
+                        if ui.add(egui::Button::new(range_words(v)).min_size(vec2(wide, 0.))).on_hover_text("Choose which pages").clicked() {
+                            let pw = password.as_deref();
+                            t.range = Some(RangeBox::new(v, t.count.or_else(|| t.files.first().and_then(|f| crate::engine::Pdf::open(f, pw).ok()).map(|p| p.page_count()))));
+                        }
+                    }
+                    Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(wide).margin(vec2(8., 6.))); }
+                    Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(wide).margin(vec2(8., 6.))); }
+                    Opt::Font(..) => {}
+                    Opt::File(..) => {
+                        let s = if v.is_empty() { "Choose file".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
+                        if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { *want = Some(Pick::ToolOpt(k)); }
+                    }
+                    Opt::Num(_, _, _, lo, hi) => {
+                        let mut x: f64 = v.parse().unwrap_or(*lo);
+                        if ui.add_sized([72., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.5).max_decimals(0)).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
+                    }
+                    Opt::Color(..) => {
+                        let mut c = tools::parse_color(v);
+                        if ui.color_edit_button_srgb(&mut c).changed() { *v = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]); }
+                    }
+                }
+                ui.end_row();
+            }
+                tail(t, ui, want);
+            });
+    }
+    pub fn range_box(&mut self, ctx: &egui::Context) {
         let Some(b) = &mut self.range else { return };
         let (mut ok, mut close) = (false, false);
         let r = egui::Modal::new("range".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
@@ -294,6 +377,9 @@ pub fn icon(id: &str) -> &'static str {
         "makeid" => ic::IDENTIFICATION_CARD,
         "pdf2html" => ic::FILE_HTML,
         "pdf2csv" => ic::FILE_CSV,
+        "scan" => ic::SCAN,
+        "pdfa" => ic::ARCHIVE,
+        "checksign" => ic::SEAL_QUESTION,
         _ => ic::BROOM,
     }
 }
@@ -467,87 +553,17 @@ impl App {
                         ui.add_space(6.);
                         if let Err(e) = t.profile_row(ui) { fail = Some(e); }
                         if t.tool.id == "header" { ui.label(RichText::new("Type text in any position. Codes: {n} page number, {t} last page number, {date}, {file} file name, {bates} running number across files. Acrobat codes like <<1>> and <<mm/dd/yyyy>> work too.").color(theme::muted(ui))); }
-                        let password = t.opts.get("password").filter(|p| !p.is_empty()).cloned();
-                        let split_by = t.opts.get("mode").cloned();
-                        egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
-                            for o in t.tool.opts {
-                                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Font(k, l) | Opt::Color(k, l, _) => (*k, *l) };
-                                // Bates settings matter only once the code is used.
-                                if t.tool.id == "header" && matches!(k, "start" | "digits") && !t.opts.values().any(|v| v.contains("{bates}") || v.to_lowercase().contains("<<bates")) { continue; }
-                                if k == "owner" && t.opts.get("limit").is_some_and(|l| l == "none") { continue; }
-                                if (k == "every" && split_by.as_deref() == Some("ranges")) || (k == "ranges" && split_by.as_deref() == Some("every")) { continue; }
-                                // Shown on the font's own row
-                                if matches!(k, "look" | "size" | "color") && t.tool.opts.iter().any(|o| matches!(o, Opt::Font(..))) { continue; }
-                                ui.label(label);
-                                if let Opt::Font(..) = o {
-                                    ui.horizontal(|ui| {
-                                        let cur = t.opts.get(k).cloned().unwrap_or_default();
-                                        if let Some(f) = theme::font_picker(ui, "toolfont", &cur, 190.) { t.opts.insert(k.into(), f); }
-                                        for o in t.tool.opts {
-                                            match o {
-                                                Opt::Choice("look", _, c) => {
-                                                    let v = t.opts.entry("look".into()).or_default();
-                                                    let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
-                                                    egui::ComboBox::from_id_salt("look").selected_text(cur).width(100.).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
-                                                }
-                                                Opt::Num("size", _, _, lo, hi) => {
-                                                    ui.label("Size");
-                                                    let v = t.opts.entry("size".into()).or_default();
-                                                    let mut x: f64 = v.parse().unwrap_or(*lo);
-                                                    if ui.add_sized([64., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.25).max_decimals(1).suffix(" pt")).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
-                                                }
-                                                Opt::Color("color", _, _) => {
-                                                    ui.label("Color");
-                                                    let v = t.opts.entry("color".into()).or_default();
-                                                    let mut c = tools::parse_color(v);
-                                                    if ui.color_edit_button_srgb(&mut c).changed() { *v = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]); }
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    });
-                                    ui.end_row();
-                                    continue;
-                                }
-                                let v = t.opts.entry(k.into()).or_default();
-                                match o {
-                                    Opt::Choice(_, _, c) => {
-                                        let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
-                                        egui::ComboBox::from_id_salt(k).selected_text(cur).width(250.).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
-                                    }
-                                    _ if *o == tools::PAGES => {
-                                        if ui.add(egui::Button::new(range_words(v)).min_size(vec2(250., 0.))).on_hover_text("Choose which pages").clicked() {
-                                            let pw = password.as_deref();
-                                            t.range = Some(RangeBox::new(v, t.files.first().and_then(|f| crate::engine::Pdf::open(f, pw).ok()).map(|p| p.page_count())));
-                                        }
-                                    }
-                                    Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(250.).margin(vec2(8., 6.))); }
-                                    Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(250.).margin(vec2(8., 6.))); }
-                                    Opt::Font(..) => {}
-                                    Opt::File(..) => {
-                                        let s = if v.is_empty() { "Choose file".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
-                                        if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { want = Some(Pick::ToolOpt(k)); }
-                                    }
-                                    Opt::Num(_, _, _, lo, hi) => {
-                                        let mut x: f64 = v.parse().unwrap_or(*lo);
-                                        if ui.add_sized([72., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.5).max_decimals(0)).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
-                                    }
-                                    Opt::Color(..) => {
-                                        let mut c = tools::parse_color(v);
-                                        if ui.color_edit_button_srgb(&mut c).changed() { *v = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]); }
-                                    }
-                                }
-                                ui.end_row();
-                            }
+                        t.options(ui, false, &mut want, |t, ui, want| {
                             if t.need_password {
                                 ui.label("Current password");
                                 ui.add(egui::TextEdit::singleline(t.opts.entry("password".into()).or_default()).password(true).desired_width(250.).margin(vec2(8., 6.)));
                                 ui.end_row();
                             }
+                            if t.tool.id == "checksign" { return; }
                             ui.label("Save in");
                             ui.horizontal(|ui| {
                                 let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or(if t.tool.takes == Takes::Nothing { "Documents" } else { "Same folder as the original" }.into());
-                                if ui.button(format!("{}  {s}", ic::FOLDER)).clicked() { want = Some(Pick::ToolDir); }
+                                if ui.button(format!("{}  {s}", ic::FOLDER)).clicked() { *want = Some(Pick::ToolDir); }
                                 if t.out.is_some() && ui.button(ic::X).clicked() { t.out = None; }
                             });
                             ui.end_row();
