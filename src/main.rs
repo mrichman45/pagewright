@@ -8,6 +8,7 @@ mod ffi;
 mod fonts;
 mod geom;
 mod print;
+mod profiles;
 mod sign;
 mod structure;
 mod speech;

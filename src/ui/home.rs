@@ -1,6 +1,7 @@
 //! Start screen and the page for running a batch tool.
 use super::{doc::Mode, theme, App, Pick};
 use crate::cli::{Job, Msg};
+use crate::profiles;
 use crate::tools::{self, Opt, Takes, Tool, GROUPS, TOOLS};
 use egui::{vec2, Color32, RichText, Sense, Ui};
 use egui_phosphor::regular as ic;
@@ -32,11 +33,15 @@ pub struct ToolPage {
     pub out: Option<PathBuf>,
     need_password: bool,
     missing: Option<&'static str>,
+    profiles: Vec<profiles::Profile>,
+    profile: Option<String>,
+    /// Name being typed for a new profile
+    naming: Option<String>,
     pub run: Option<Run>,
 }
 impl ToolPage {
     pub fn new(tool: &'static Tool) -> Self {
-        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), run: None }
+        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, run: None }
     }
     pub fn accepts(&self, p: &std::path::Path) -> bool {
         let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -55,6 +60,80 @@ impl ToolPage {
         if self.run.as_ref().is_some_and(|r| !r.busy) {
             self.run = None;
         }
+    }
+    /// Pick, save, update or delete a named set of this tool's settings.
+    fn profile_row(&mut self, ui: &mut Ui) -> Result<(), String> {
+        let now = profiles::keep(self.tool, &self.opts);
+        if now.is_empty() {
+            return Ok(());
+        }
+        let id = self.tool.id;
+        let mut result = Ok(());
+        ui.horizontal(|ui| {
+            ui.label("Profile");
+            if let Some(n) = &mut self.naming {
+                let r = ui.add(egui::TextEdit::singleline(n).desired_width(200.).margin(vec2(8., 6.)));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !enter && ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let name = n.trim().to_string();
+                let taken = self.profiles.iter().any(|p| p.0.eq_ignore_ascii_case(&name));
+                if (ui.add_enabled(!name.is_empty() && !taken, theme::primary("Save")).clicked() || enter) && !name.is_empty() && !taken {
+                    match profiles::change(id, |l| l.push((name.clone(), now.clone()))) {
+                        Ok(l) => (self.profiles, self.profile, self.naming) = (l, Some(name.clone()), None),
+                        Err(e) => result = Err(e),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.naming = None;
+                }
+                if taken {
+                    ui.label("That name is taken.");
+                }
+                return;
+            }
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("profile").selected_text(self.profile.as_deref().unwrap_or(if self.profiles.is_empty() { "None saved yet" } else { "Choose a profile" })).width(200.).show_ui(ui, |ui| {
+                if ui.selectable_label(self.profile.is_none(), "Start fresh").clicked() {
+                    pick = Some(None);
+                }
+                for p in &self.profiles {
+                    if ui.selectable_label(self.profile.as_ref() == Some(&p.0), &p.0).clicked() {
+                        pick = Some(Some(p.clone()));
+                    }
+                }
+            });
+            if let Some(p) = pick {
+                // Passwords already typed stay; everything else follows the profile.
+                for (k, v) in profiles::keep(self.tool, &tools::defaults(self.tool)) {
+                    self.opts.insert(k, v);
+                }
+                self.profile = p.map(|(n, o)| {
+                    self.opts.extend(o);
+                    n
+                });
+            }
+            let saved = self.profile.as_ref().and_then(|n| self.profiles.iter().find(|p| p.0 == *n)).cloned();
+            if let Some((name, old)) = saved {
+                if ui.add_enabled(old != now, egui::Button::new("Update")).on_hover_text("Save the settings below into this profile").clicked() {
+                    match profiles::change(id, |l| match l.iter_mut().find(|p| p.0 == name) { Some(p) => p.1 = now.clone(), None => l.push((name.clone(), now.clone())) }) {
+                        Ok(l) => self.profiles = l,
+                        Err(e) => result = Err(e),
+                    }
+                }
+                if ui.button(ic::TRASH).on_hover_text("Delete this profile").clicked() {
+                    match profiles::change(id, |l| l.retain(|p| p.0 != name)) {
+                        Ok(l) => (self.profiles, self.profile) = (l, None),
+                        Err(e) => result = Err(e),
+                    }
+                }
+            }
+            if ui.button(format!("{}  New profile", ic::PLUS)).on_hover_text("Save the settings below under a name").clicked() {
+                self.naming = Some(profiles::next_name(&self.profiles));
+            }
+        });
+        result
     }
     fn start(&mut self, ctx: &egui::Context) -> std::io::Result<()> {
         let mut c = Command::new(std::env::current_exe()?);
@@ -289,13 +368,14 @@ impl App {
                             });
                         }); }
                         ui.add_space(6.);
-                        if t.tool.id == "header" { ui.label(RichText::new("Type text in any position. Codes: {n} page number, {t} last page number, {date}, {file} file name, {bates} running number across files.").color(theme::muted(ui))); }
+                        if let Err(e) = t.profile_row(ui) { fail = Some(e); }
+                        if t.tool.id == "header" { ui.label(RichText::new("Type text in any position. Codes: {n} page number, {t} last page number, {date}, {file} file name, {bates} running number across files. Acrobat codes like <<1>> and <<mm/dd/yyyy>> work too.").color(theme::muted(ui))); }
                         let split_by = t.opts.get("mode").cloned();
                         egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
                             for o in t.tool.opts {
                                 let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Font(k, l) | Opt::Color(k, l, _) => (*k, *l) };
                                 // Bates settings matter only once the code is used.
-                                if t.tool.id == "header" && matches!(k, "start" | "digits") && !t.opts.values().any(|v| v.contains("{bates}")) { continue; }
+                                if t.tool.id == "header" && matches!(k, "start" | "digits") && !t.opts.values().any(|v| v.contains("{bates}") || v.to_lowercase().contains("<<bates")) { continue; }
                                 if k == "owner" && t.opts.get("limit").is_some_and(|l| l == "none") { continue; }
                                 if (k == "every" && split_by.as_deref() == Some("ranges")) || (k == "ranges" && split_by.as_deref() == Some("every")) { continue; }
                                 // Shown on the font's own row

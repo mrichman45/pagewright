@@ -539,7 +539,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     for (j, i) in list.iter().enumerate() {
                         let (w, h) = d.page_size(*i);
                         for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
-                            let text = get(pos).replace("{n}", &(first + j).to_string()).replace("{t}", &(first + list.len() - 1).to_string()).replace("{date}", &format!("{y}-{mo:02}-{da:02}")).replace("{file}", &name).replace("{bates}", &format!("{bates:0w$}", w = num("digits")? as usize));
+                            let text = fill_codes(get(pos), first + j, first + list.len() - 1, (y, mo, da), &name, &format!("{bates:0w$}", w = num("digits")? as usize));
                             if text.trim().is_empty() { continue; }
                             let half = d.text_width(&text, &st) / 2.;
                             let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
@@ -605,6 +605,66 @@ fn catalog_ref(d: &[u8]) -> Option<u32> {
     let mut w = head[..obj].split_whitespace().rev();
     w.next()?;
     w.next()?.parse().ok()
+}
+/// Replace {n}-style codes and Acrobat's <<1>>, <<Page 1 of n>>, <<mm/dd/yyyy>>.
+pub fn fill_codes(t: &str, n: usize, last: usize, (y, m, d): (i64, u64, u64), file: &str, bates: &str) -> String {
+    let words = |s: &str, f: &dyn Fn(&str) -> Option<String>| {
+        let (mut out, mut w) = (String::new(), String::new());
+        for c in s.chars().chain(['\0']) {
+            if c.is_alphanumeric() {
+                w.push(c);
+            } else {
+                out += &f(&w).unwrap_or_else(|| w.clone());
+                w.clear();
+                if c != '\0' {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    };
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let month = MONTHS[(m as usize).clamp(1, 12) - 1];
+    let date = |w: &str| Some(match w {
+        "d" => d.to_string(),
+        "dd" => format!("{d:02}"),
+        "m" => m.to_string(),
+        "mm" => format!("{m:02}"),
+        "mmm" => month[..3].to_string(),
+        "mmmm" => month.to_string(),
+        "yy" => format!("{:02}", y % 100),
+        "yyyy" => y.to_string(),
+        _ => return None,
+    });
+    let one = |code: &str| -> Option<String> {
+        if code.to_lowercase().starts_with("bates number") {
+            return Some(bates.into());
+        }
+        let parts: Vec<&str> = code.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if parts.iter().any(|w| *w == "1" || *w == "n") {
+            return Some(words(code, &|w| match w { "1" => Some(n.to_string()), "n" => Some(last.to_string()), _ => None }));
+        }
+        (!parts.is_empty() && parts.iter().all(|w| date(&w.to_lowercase()).is_some())).then(|| words(&code.to_lowercase(), &date))
+    };
+    let (mut out, mut rest) = (String::new(), t);
+    while let Some(c) = rest.chars().next() {
+        if let Some(inner) = rest.strip_prefix("<<") {
+            if let Some((code, v)) = inner.find(">>").and_then(|e| one(&inner[..e]).map(|v| (e, v))) {
+                out += &v;
+                rest = &inner[code + 2..];
+                continue;
+            }
+        }
+        let simple = [("{n}", n.to_string()), ("{t}", last.to_string()), ("{date}", format!("{y}-{m:02}-{d:02}")), ("{file}", file.to_string()), ("{bates}", bates.to_string())];
+        if let Some((k, v)) = simple.iter().find(|s| rest.starts_with(s.0)) {
+            out += v;
+            rest = &rest[k.len()..];
+            continue;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 /// The most recent name `fresh` would have produced.
 fn fresh_last(dir: &Path, stem: &str, ext: &str) -> PathBuf {

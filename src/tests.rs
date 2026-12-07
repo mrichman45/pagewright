@@ -466,3 +466,24 @@ fn corpus_paragraphs() {
         if !paras.is_empty() { println!("{:<16} paras {:<3} multi {:<3} {ms}ms ok {ok} sub {sub} {errs:.1?}", f.file_name().unwrap().to_string_lossy(), paras.len(), paras.iter().filter(|q| q.line_count() > 1).count()); }
     }
 }
+#[test]
+fn header_codes() {
+    let f = |t: &str| tools::fill_codes(t, 3, 12, (2026, 12, 7), "Report {n}", "000042");
+    assert_eq!(f("A - <<1>>"), "A - 3");
+    assert_eq!(f("<<Page 1 of n>> <<1/n>>"), "Page 3 of 12 3/12");
+    assert_eq!(f("<<mm/dd/yyyy>> <<d mmm yy>>"), "12/07/2026 7 Dec 26");
+    assert_eq!(f("<<Bates Number#6#1>> {bates}"), "000042 000042");
+    assert_eq!(f("{n}/{t} {file} {date}"), "3/12 Report {n} 2026-12-07");
+    assert_eq!(f("a << b >> c <<draft>> é<<"), "a << b >> c <<draft>> é<<");
+}
+#[test]
+fn profiles_leave_out_passwords() {
+    let t = tools::find("protect").unwrap();
+    let mut o = tools::defaults(t);
+    o.insert("new_password".into(), "secret".into());
+    o.insert("owner".into(), "boss".into());
+    o.insert("password".into(), "old".into());
+    let k = crate::profiles::keep(t, &o);
+    assert_eq!(k.keys().collect::<Vec<_>>(), ["limit"]);
+    assert_eq!(crate::profiles::next_name(&[("Profile 1".into(), k)]), "Profile 2");
+}
