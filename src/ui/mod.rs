@@ -141,6 +141,11 @@ impl App {
         theme::apply(ctx, dark);
         let (tx, rx) = mpsc::channel();
         let signature = image::open(cfg_dir().join("signature.png")).ok().map(|i| { let img = i.to_rgba8(); Armed { tex: to_tex(ctx, "sig", &img), img, jpeg: None } });
+        let c2 = ctx.clone();
+        std::thread::spawn(move || {
+            crate::fonts::load();
+            c2.request_repaint();
+        });
         let mut a = App {
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), image: None, signature },
@@ -613,8 +618,7 @@ impl App {
                 return;
             }
             let text_style = |ui: &mut Ui, s: &mut Style| {
-                let name = |f| match f { Family::Sans => "Sans (Helvetica)", Family::Serif => "Serif (Times)", Family::Mono => "Mono (Courier)" };
-                egui::ComboBox::from_id_salt("fam").selected_text(name(s.family)).width(140.).show_ui(ui, |ui| for f in [Family::Sans, Family::Serif, Family::Mono] { ui.selectable_value(&mut s.family, f, name(f)); });
+                if let Some(f) = theme::font_picker(ui, "editfont", crate::fonts::name(s.family), 160.) { s.family = crate::fonts::by_name(&f).unwrap_or(s.family); }
                 ui.add(egui::DragValue::new(&mut s.size).range(4.0..=300.0).speed(0.25).max_decimals(1).suffix(" pt"));
                 ui.toggle_value(&mut s.bold, ic::TEXT_B);
                 ui.toggle_value(&mut s.italic, ic::TEXT_ITALIC);

@@ -17,6 +17,7 @@ pub enum Opt {
     Pass(&'static str, &'static str),
     /// key, label, extension
     File(&'static str, &'static str, &'static [&'static str]),
+    Font(&'static str, &'static str),
     Color(&'static str, &'static str, &'static str),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -43,7 +44,10 @@ pub const GROUPS: [&str; 5] = ["Organize", "Optimize", "Convert to PDF", "Conver
 pub const IMG_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
 pub const OFFICE_EXT: &[&str] = &["doc", "docx", "odt", "rtf", "txt", "ppt", "pptx", "odp", "xls", "xlsx", "ods", "csv", "html", "htm"];
 
-const PAGES: Opt = Opt::Text("pages", "Pages", "", "All pages, or e.g. 1-3, 7, 10-");
+const FONT: Opt = Opt::Font("font", "Font");
+const LOOK: Opt = Opt::Choice("look", "Font style", &[("regular", "Regular"), ("bold", "Bold"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
+const LOOK_BOLD: Opt = Opt::Choice("look", "Font style", &[("bold", "Bold"), ("regular", "Regular"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
+const PAGES: Opt = Opt::Text("pages", "Page range", "", "All pages, or e.g. 1-3, 7, 10-");
 const SHEET: Opt = Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("a4", "A4"), ("legal", "Legal"), ("a3", "A3"), ("a5", "A5")]);
 pub const TOOLS: &[Tool] = &[
     Tool { id: "merge", name: "Merge PDF", about: "Join files in any order", group: 0, takes: Takes::Pdfs, opts: &[] },
@@ -88,18 +92,19 @@ pub const TOOLS: &[Tool] = &[
         Opt::Text("name", "Your name", "", ""), Opt::Text("email", "Email", "", "Optional"), Opt::Pass("new_password", "New password"), Opt::Pass("confirm", "Type it again")] },
     Tool { id: "unlock", name: "Unlock PDF", about: "Remove its password", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "watermark", name: "Watermark", about: "Text across every page", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Text("text", "Text", "CONFIDENTIAL", ""), Opt::Color("color", "Color", "#B03030"),
+        Opt::Text("text", "Text", "CONFIDENTIAL", ""), FONT, LOOK_BOLD, Opt::Color("color", "Font color", "#B03030"),
         Opt::Num("opacity", "Opacity (%)", 20., 5., 100.),
         Opt::Choice("angle", "Direction", &[("45", "Diagonal"), ("0", "Straight")]),
         Opt::Choice("layer", "Place", &[("over", "Over the page"), ("under", "Behind the page")]), PAGES] },
     Tool { id: "number", name: "Page numbers", about: "Numbers on every page", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Choice("pos", "Position", &[("bc", "Bottom center"), ("br", "Bottom right"), ("bl", "Bottom left"), ("tc", "Top center"), ("tr", "Top right"), ("tl", "Top left")]),
         Opt::Choice("format", "Format", &[("{n}", "1"), ("{n} / {t}", "1 / 10"), ("Page {n} of {t}", "Page 1 of 10")]),
-        Opt::Num("start", "Start at", 1., 0., 99999.), Opt::Num("size", "Text size", 11., 6., 40.), PAGES] },
+        FONT, LOOK, Opt::Num("size", "Font size", 11., 4., 144.), Opt::Color("color", "Font color", "#141414"), PAGES, Opt::Num("start", "First number", 1., 0., 99999.)] },
     Tool { id: "header", name: "Header and footer", about: "Also Bates numbering", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Text("tl", "Top left", "", "{n} page  {t} total  {date}"), Opt::Text("tc", "Top center", "", "{file} file name"), Opt::Text("tr", "Top right", "", "{bates} number across files"),
+        PAGES, FONT, LOOK, Opt::Num("size", "Font size", 10., 4., 144.), Opt::Color("color", "Font color", "#141414"),
+        Opt::Text("tl", "Top left", "", ""), Opt::Text("tc", "Top center", "", ""), Opt::Text("tr", "Top right", "", ""),
         Opt::Text("bl", "Bottom left", "", ""), Opt::Text("bc", "Bottom center", "", ""), Opt::Text("br", "Bottom right", "", ""),
-        Opt::Num("start", "Bates start", 1., 0., 99999999.), Opt::Num("digits", "Bates digits", 6., 1., 12.), Opt::Num("size", "Text size", 10., 5., 40.), PAGES] },
+        Opt::Num("first", "First page number", 1., 0., 99999.), Opt::Num("start", "Bates start", 1., 0., 99999999.), Opt::Num("digits", "Bates digits", 6., 1., 12.)] },
     Tool { id: "crop", name: "Crop PDF", about: "Trim the page margins", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Num("left", "Left (points)", 36., 0., 2000.), Opt::Num("top", "Top (points)", 36., 0., 2000.),
         Opt::Num("right", "Right (points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (points)", 36., 0., 2000.), PAGES] },
@@ -117,6 +122,7 @@ pub fn defaults(t: &Tool) -> BTreeMap<String, String> {
         Opt::Text(k, _, d, _) | Opt::Color(k, _, d) => (k.to_string(), d.to_string()),
         Opt::Num(k, _, d, _, _) => (k.to_string(), d.to_string()),
         Opt::Pass(k, _) | Opt::File(k, ..) => (k.to_string(), String::new()),
+        Opt::Font(k, _) => (k.to_string(), "Helvetica".into()),
     }).collect()
 }
 
@@ -264,6 +270,9 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     }
     let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let count = inputs.len() as f64;
+    let face = || -> Result<Style> {
+        Ok(Style { family: crate::fonts::by_name(get("font"))?, bold: get("look").starts_with("bold"), italic: get("look").ends_with("italic"), size: get("size").parse().unwrap_or(100.), color: parse_color(get("color")) })
+    };
     let mut bates = get("start").parse::<f64>().unwrap_or(1.) as u64;
     let sheet = match get("sheet") { "a4" => (595.28, 841.89), "legal" => (612., 1008.), "a3" => (841.89, 1190.55), "a5" => (419.53, 595.28), _ => (612., 792.) };
 
@@ -489,7 +498,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     for i in pages()? {
                         let (w, h) = d.page_size(i);
                         let deg = if deg == 0. { 0. } else { h.atan2(w).to_degrees() };
-                        let mut st = Style { bold: true, size: 100., color: parse_color(get("color")), ..Default::default() };
+                        let mut st = Style { size: 100., ..face()? };
                         let span = if deg == 0. { w * 0.8 } else { w.hypot(h) * 0.68 };
                         st.size = (100. * span / d.text_width(&t, &st).max(1.)).min(w.min(h) / 4.);
                         labels.push((i, Label { at: pt(w / 2., h / 2.), text: t.clone(), style: st, deg, alpha: (num("opacity")? * 2.55) as u8 }));
@@ -499,16 +508,15 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "number" => {
                     let list = pages()?;
-                    let (start, size, pos) = (num("start")? as usize, num("size")?, get("pos"));
+                    let (start, st, pos) = (num("start")? as usize, face()?, get("pos"));
                     let last = start + list.len() - 1;
                     let mut labels = vec![];
                     for (j, i) in list.iter().enumerate() {
                         let t = get("format").replace("{n}", &(start + j).to_string()).replace("{t}", &last.to_string());
-                        let st = Style { size, ..Default::default() };
                         let (w, h) = d.page_size(*i);
                         let half = d.text_width(&t, &st) / 2.;
                         let x = match pos.chars().nth(1) { Some('l') => 36. + half, Some('r') => w - 36. - half, _ => w / 2. };
-                        let y = if pos.starts_with('t') { 28. } else { h - 28. };
+                        let y = if pos.starts_with('t') { 22.5 + st.size / 2. } else { h - 22.5 - st.size / 2. };
                         labels.push((*i, Label { at: pt(x, y), text: t, style: st, deg: 0., alpha: 255 }));
                     }
                     d.add_labels(&labels, false)?;
@@ -525,18 +533,17 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "header" => {
                     let list = pages()?;
-                    let size = num("size")?;
+                    let (st, first) = (face()?, num("first")? as usize);
                     let (y, mo, da, ..) = crate::cert::civil(crate::cert::now());
                     let mut labels = vec![];
                     for (j, i) in list.iter().enumerate() {
                         let (w, h) = d.page_size(*i);
                         for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
-                            let text = get(pos).replace("{n}", &(j + 1).to_string()).replace("{t}", &list.len().to_string()).replace("{date}", &format!("{y}-{mo:02}-{da:02}")).replace("{file}", &name).replace("{bates}", &format!("{bates:0w$}", w = num("digits")? as usize));
+                            let text = get(pos).replace("{n}", &(first + j).to_string()).replace("{t}", &(first + list.len() - 1).to_string()).replace("{date}", &format!("{y}-{mo:02}-{da:02}")).replace("{file}", &name).replace("{bates}", &format!("{bates:0w$}", w = num("digits")? as usize));
                             if text.trim().is_empty() { continue; }
-                            let st = Style { size, ..Default::default() };
                             let half = d.text_width(&text, &st) / 2.;
                             let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
-                            labels.push((*i, Label { at: pt(x, if pos.starts_with('t') { 26. } else { h - 26. }), text, style: st, deg: 0., alpha: 255 }));
+                            labels.push((*i, Label { at: pt(x, if pos.starts_with('t') { 21. + st.size / 2. } else { h - 21. - st.size / 2. }), text, style: st, deg: 0., alpha: 255 }));
                         }
                         bates += 1;
                     }

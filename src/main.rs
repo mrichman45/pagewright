@@ -5,6 +5,7 @@ mod content;
 mod engine;
 mod export;
 mod ffi;
+mod fonts;
 mod geom;
 mod print;
 mod sign;

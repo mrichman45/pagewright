@@ -174,6 +174,7 @@ pub fn docx(pdf: &Pdf, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
                             Family::Sans => "Arial",
                             Family::Serif => "Times New Roman",
                             Family::Mono => "Courier New",
+                            f => crate::fonts::name(f),
                         };
                         let _ = write!(body, r#"<w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}"/>{}{}<w:color w:val="{:02X}{:02X}{:02X}"/><w:sz w:val="{}"/></w:rPr>"#,
                             if s.bold { "<w:b/>" } else { "" }, if s.italic { "<w:i/>" } else { "" }, s.color[0], s.color[1], s.color[2], ((s.size * 2.).round() as i64).clamp(2, 400));

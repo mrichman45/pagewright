@@ -289,13 +289,48 @@ impl App {
                             });
                         }); }
                         ui.add_space(6.);
+                        if t.tool.id == "header" { ui.label(RichText::new("Type text in any position. Codes: {n} page number, {t} last page number, {date}, {file} file name, {bates} running number across files.").color(theme::muted(ui))); }
                         let split_by = t.opts.get("mode").cloned();
                         egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
                             for o in t.tool.opts {
-                                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Color(k, l, _) => (*k, *l) };
+                                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Font(k, l) | Opt::Color(k, l, _) => (*k, *l) };
+                                // Bates settings matter only once the code is used.
+                                if t.tool.id == "header" && matches!(k, "start" | "digits") && !t.opts.values().any(|v| v.contains("{bates}")) { continue; }
                                 if k == "owner" && t.opts.get("limit").is_some_and(|l| l == "none") { continue; }
                                 if (k == "every" && split_by.as_deref() == Some("ranges")) || (k == "ranges" && split_by.as_deref() == Some("every")) { continue; }
+                                // Shown on the font's own row
+                                if matches!(k, "look" | "size" | "color") && t.tool.opts.iter().any(|o| matches!(o, Opt::Font(..))) { continue; }
                                 ui.label(label);
+                                if let Opt::Font(..) = o {
+                                    ui.horizontal(|ui| {
+                                        let cur = t.opts.get(k).cloned().unwrap_or_default();
+                                        if let Some(f) = theme::font_picker(ui, "toolfont", &cur, 190.) { t.opts.insert(k.into(), f); }
+                                        for o in t.tool.opts {
+                                            match o {
+                                                Opt::Choice("look", _, c) => {
+                                                    let v = t.opts.entry("look".into()).or_default();
+                                                    let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
+                                                    egui::ComboBox::from_id_salt("look").selected_text(cur).width(100.).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
+                                                }
+                                                Opt::Num("size", _, _, lo, hi) => {
+                                                    ui.label("Size");
+                                                    let v = t.opts.entry("size".into()).or_default();
+                                                    let mut x: f64 = v.parse().unwrap_or(*lo);
+                                                    if ui.add_sized([64., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.25).max_decimals(1).suffix(" pt")).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
+                                                }
+                                                Opt::Color("color", _, _) => {
+                                                    ui.label("Color");
+                                                    let v = t.opts.entry("color".into()).or_default();
+                                                    let mut c = tools::parse_color(v);
+                                                    if ui.color_edit_button_srgb(&mut c).changed() { *v = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]); }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                    continue;
+                                }
                                 let v = t.opts.entry(k.into()).or_default();
                                 match o {
                                     Opt::Choice(_, _, c) => {
@@ -304,13 +339,14 @@ impl App {
                                     }
                                     Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(250.).margin(vec2(8., 6.))); }
                                     Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(250.).margin(vec2(8., 6.))); }
+                                    Opt::Font(..) => {}
                                     Opt::File(..) => {
                                         let s = if v.is_empty() { "Choose file".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
                                         if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { want = Some(Pick::ToolOpt(k)); }
                                     }
                                     Opt::Num(_, _, _, lo, hi) => {
                                         let mut x: f64 = v.parse().unwrap_or(*lo);
-                                        if ui.add(egui::DragValue::new(&mut x).range(*lo..=*hi).speed(1.).max_decimals(0)).changed() { *v = x.to_string(); }
+                                        if ui.add_sized([72., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.5).max_decimals(0)).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
                                     }
                                     Opt::Color(..) => {
                                         let mut c = tools::parse_color(v);

@@ -22,6 +22,8 @@ pub enum Family {
     Sans,
     Serif,
     Mono,
+    /// Installed on this computer; see `fonts`
+    System(u16),
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Style {
@@ -154,7 +156,7 @@ const STD_FONTS: [&str; 12] = [
 ];
 fn font_index(f: Family, b: bool, i: bool) -> usize {
     (match f {
-        Family::Sans => 0,
+        Family::Sans | Family::System(_) => 0,
         Family::Serif => 4,
         Family::Mono => 8,
     }) + b as usize
@@ -443,7 +445,10 @@ impl Pdf {
         }
         let n = font_index(st.family, st.bold, st.italic);
         let f = unsafe {
-            if embed {
+            if let Family::System(_) = st.family {
+                let d = crate::fonts::data(st)?;
+                FPDFText_LoadFont(self.doc, d.as_ptr(), d.len() as _, 2, 1)
+            } else if embed {
                 FPDFText_LoadFont(self.doc, FONT_DATA[n].as_ptr(), FONT_DATA[n].len() as _, 2, 1)
             } else {
                 let c = CString::new(STD_FONTS[n]).unwrap();
@@ -457,6 +462,9 @@ impl Pdf {
         Ok(f)
     }
     fn new_text(&self, text: &str, st: &Style, m: &Mat) -> Result<H> {
+        if let Some(c) = crate::fonts::lacks(st, text) {
+            bail!("The font {} has no “{c}”. Choose another font.", crate::fonts::name(st.family));
+        }
         let f = self.font(st, !is_winansi(text))?;
         unsafe {
             let o = FPDFPageObj_CreateTextObj(self.doc, f, 1.0);
@@ -1486,6 +1494,8 @@ fn obj_style(o: H, m: &Mat) -> (Style, String) {
         } else {
             Family::Sans
         };
+        // If the same font is installed, new letters can match exactly.
+        let family = if FPDFFont_GetIsEmbedded(f) == 1 { crate::fonts::matching(&name).unwrap_or(family) } else { family };
         let mut size = 0f32;
         FPDFTextObj_GetFontSize(o, &mut size);
         let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);

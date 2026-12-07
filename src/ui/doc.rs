@@ -1160,7 +1160,7 @@ impl DocView {
     fn typing_box(&mut self, ui: &mut Ui, f: egui::Rect, k: f32, out: &mut Vec<Act>) {
         let Some(t) = &mut self.typing else { return };
         let px = t.style.size as f32 * k;
-        let font = theme::page_font(&t.style, px.max(4.));
+        let font = theme::page_font(ui.ctx(), &t.style, px.max(4.));
         let color = Color32::from_rgb(t.style.color[0], t.style.color[1], t.style.color[2]);
         let at = f.min + vec2(t.at.x as f32 * k, t.at.y as f32 * k);
         let one_line = t.item.is_some() && t.para.as_ref().is_none_or(|q| q.line_count() == 1);

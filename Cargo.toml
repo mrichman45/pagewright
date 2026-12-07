@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -26,6 +26,8 @@ ab_glyph = "0.2"
 rand = "0.9"
 flate2 = "1"
 regex-lite = "0.1"
+fontdb = "0.23"
+ttf-parser = "0.25"
 rsa = "0.9"
 sha2 = { version = "0.10", features = ["oid"] }
 p12-keystore = "0.1"

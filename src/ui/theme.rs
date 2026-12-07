@@ -27,14 +27,55 @@ const PDF_FONTS: [&[u8]; 12] = [
     include_bytes!("../../assets/fonts/LiberationMono-BoldItalic.ttf"),
 ];
 /// Screen font matching what will be written into the PDF.
-pub fn page_font(s: &Style, px: f32) -> FontId {
+pub fn page_font(ctx: &egui::Context, s: &Style, px: f32) -> FontId {
+    if let Family::System(n) = s.family {
+        let name = format!("sys{n}-{}{}", s.bold as u8, s.italic as u8);
+        let fam = FontFamily::Name(name.as_str().into());
+        if ctx.fonts(|f| f.families().contains(&fam)) {
+            return FontId::new(px, fam);
+        }
+        // Usable from the next frame on.
+        if let Ok(d) = crate::fonts::data(s) {
+            ctx.add_font(egui::epaint::text::FontInsert::new(&name, FontData::from_static(d), vec![egui::epaint::text::InsertFontFamily { family: fam, priority: egui::epaint::text::FontPriority::Highest }]));
+            ctx.request_repaint();
+        }
+    }
     let n = match s.family {
-        Family::Sans => 0,
+        Family::Sans | Family::System(_) => 0,
         Family::Serif => 4,
         Family::Mono => 8,
     } + s.bold as usize
         + 2 * s.italic as usize;
     FontId::new(px, FontFamily::Name(format!("pdf{n}").into()))
+}
+/// Searchable list of the built-in and installed fonts. Returns a newly chosen name.
+pub fn font_picker(ui: &mut egui::Ui, id: &str, current: &str, width: f32) -> Option<String> {
+    let mut out = None;
+    let fid = ui.id().with((id, "filter"));
+    egui::ComboBox::from_id_salt(id).selected_text(current).width(width).height(340.).truncate().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+        let mut q: String = ui.data_mut(|d| d.get_temp(fid).unwrap_or_default());
+        let box_ = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search fonts").desired_width(width.max(220.)).margin(egui::vec2(8., 6.)));
+        if ui.memory(|m| m.focused().is_none()) {
+            box_.request_focus();
+        }
+        let low = q.to_lowercase();
+        let names: Vec<&str> = crate::fonts::BUILT_IN.iter().map(|b| b.1).chain(crate::fonts::ready().iter().map(|f| f.name.as_str())).filter(|n| n.to_lowercase().contains(&low)).collect();
+        if names.is_empty() {
+            ui.label("No font by that name");
+        }
+        egui::ScrollArea::vertical().max_height(260.).show_rows(ui, 28., names.len(), |ui, r| {
+            for n in &names[r] {
+                let fill = if *n == current { ui.visuals().selection.bg_fill } else { Color32::TRANSPARENT };
+                if ui.add(egui::Button::new(*n).fill(fill).stroke(Stroke::NONE).truncate()).clicked() {
+                    out = Some(n.to_string());
+                    q.clear();
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(fid, q));
+    });
+    out
 }
 pub fn semibold(px: f32) -> FontId {
     FontId::new(px, FontFamily::Name("semi".into()))
