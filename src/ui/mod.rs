@@ -435,6 +435,7 @@ impl App {
         let r = d.pages_op(|p| { p.join(src, at, None)?; p.enable_form(); Ok(()) });
         if r.is_ok() {
             d.picked = (at..at + n).collect();
+            d.on_thumbs = true;
             if !d.grid { d.go(at); }
         }
         if self.check(r).is_some() { self.say(format!("{did} {n} page{} as page {}.", if n == 1 { "" } else { "s" }, at + 1)); }

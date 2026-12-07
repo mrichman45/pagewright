@@ -216,6 +216,8 @@ pub struct DocView {
     pub search: Search,
     pub picked: BTreeSet<usize>,
     pub page_drag: Option<usize>,
+    /// The thumbnails were used last, so Delete means the picked pages
+    pub on_thumbs: bool,
     /// Number of pages from another PDF being dragged in
     pub guests: usize,
     pub ghost: Option<Ghost>,
@@ -264,7 +266,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -798,6 +800,9 @@ impl DocView {
                 pt(q.x as f64, q.y as f64)
             };
             let sizes = self.sizes.clone();
+            if resp.clicked() || resp.drag_started() {
+                self.on_thumbs = false;
+            }
             if let Some((i, p)) = hit {
                 let frame = place(i, &sizes);
                 self.gestures(ui, &resp, i, p, frame, to_view(i, p, &sizes), k, mode, pens, out, &paint, &|q, pg| to_view(pg, q, &sizes));
@@ -1417,6 +1422,7 @@ impl DocView {
         self.thumb_boxes.clear();
         let held = self.file_over.or(ui.input(|x| x.pointer.hover_pos()).filter(|_| self.page_drag.is_some())).filter(|p| area.contains(*p));
         let mut budget = 2;
+        let mut menu = None;
         let current = self.page;
         egui::ScrollArea::vertical().id_salt((self.id, big)).auto_shrink(false).show_rows(ui, cell.y, rows, |ui, range| {
             // Holding near an edge scrolls, to reach pages out of view.
@@ -1460,6 +1466,25 @@ impl DocView {
                         let here = i == current && !big;
                         ui.painter().rect_stroke(pr, 0., Stroke::new(if here { 2.0_f32 } else { 1.0 }, if here { theme::ACCENT } else { Color32::from_black_alpha(50) }), StrokeKind::Outside);
                         ui.painter().text(pos2(r.center().x, r.max.y - 13.), egui::Align2::CENTER_CENTER, i + 1, egui::FontId::proportional(12.), ui.visuals().text_color());
+                        if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
+                            self.on_thumbs = true;
+                            self.sel = None;
+                        }
+                        if resp.secondary_clicked() && !self.picked.contains(&i) {
+                            self.picked = [i].into();
+                        }
+                        if !self.read_only {
+                            resp.context_menu(|ui| {
+                                let n = self.picked.len();
+                                let what = if n > 1 { format!("{n} pages") } else { "page".into() };
+                                for (t, k) in [(format!("Delete {what}"), 0), (format!("Turn {what} left"), -1), (format!("Turn {what} right"), 1)] {
+                                    if ui.button(t).clicked() {
+                                        menu = Some(k);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
                         if resp.clicked() {
                             let m = ui.input(|x| x.modifiers);
                             if m.shift && !self.picked.is_empty() {
@@ -1485,6 +1510,24 @@ impl DocView {
                 });
             }
         });
+        let free = self.keys_on && self.sel.is_none() && self.typing.is_none() && self.form_page.is_none() && ui.memory(|m| m.focused().is_none());
+        if free && (self.on_thumbs || big) && !self.picked.is_empty() && ui.input(|x| x.key_pressed(Key::Delete) || x.key_pressed(Key::Backspace)) {
+            menu = Some(0);
+        }
+        if let Some(k) = menu {
+            let pages: Vec<usize> = self.picked.iter().copied().collect();
+            let n = pages.len();
+            let done = if k == 0 { self.delete_pages(&pages) } else { self.op(None, |p| p.rotate(&pages, k)) };
+            match done {
+                Ok(()) if k == 0 => out.push(Act::Say(format!("Deleted {n} page{}. Ctrl+Z brings {} back.", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }))),
+                Ok(()) => {}
+                Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+            }
+            // The boxes above belong to the old pages.
+            self.page_drag = None;
+            ui.ctx().request_repaint();
+            return;
+        }
         let drop_at = held.and_then(|p| self.drop_slot(p));
         if let Some(s) = drop_at {
             let st = Stroke::new(3.0_f32, theme::ACCENT);
