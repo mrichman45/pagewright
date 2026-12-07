@@ -93,13 +93,45 @@ fn to_tex(ctx: &egui::Context, name: &str, img: &RgbaImage) -> egui::TextureHand
     ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()), egui::TextureOptions::LINEAR)
 }
 
+#[cfg(windows)]
+const RENDERER: &str = "PAGEWRIGHT_RENDERER";
+#[cfg(windows)]
+const DX_ERROR: &str = "PAGEWRIGHT_DX_ERROR";
+
 pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon-256.png")).map_err(|e| e.to_string())?;
-    let opts = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Pagewright").with_app_id("pagewright").with_inner_size([1240., 840.]).with_min_inner_size([760., 520.]).with_icon(icon).with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("pagewright", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, files))))).map_err(|e| format!("Could not open a window: {e}"))
+    #[cfg(windows)]
+    let (gl, args) = (std::env::var(RENDERER).is_ok_and(|r| r == "opengl"), files.clone());
+    #[cfg(windows)]
+    {
+        opts.renderer = if gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(s) = &mut opts.wgpu_options.wgpu_setup {
+            s.instance_descriptor.backends = wgpu::Backends::DX12;
+            // Skips a startup self-test for GPU features this app never uses.
+            s.instance_descriptor.flags = wgpu::InstanceFlags::empty();
+            s.power_preference = wgpu::PowerPreference::LowPower;
+        }
+    }
+    let r = eframe::run_native("pagewright", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, files)))));
+    // No usable DirectX 12: start over with OpenGL, in a fresh process.
+    #[cfg(windows)]
+    if let (Err(e), false) = (&r, gl) {
+        eprintln!("DirectX 12 is not usable ({e}); trying OpenGL");
+        return match std::env::current_exe().and_then(|x| std::process::Command::new(x).args(args).env(RENDERER, "opengl").env(DX_ERROR, e.to_string().replace('\0', "")).spawn()) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!("Could not open a window: {e}")),
+        };
+    }
+    #[cfg(windows)]
+    if let (Err(e), Ok(dx)) = (&r, std::env::var(DX_ERROR)) {
+        return Err(format!("Could not open a window.\n\nDirectX 12: {dx}\n\nOpenGL: {e}"));
+    }
+    r.map_err(|e| format!("Could not open a window: {e}"))
 }
 
 impl App {

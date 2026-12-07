@@ -24,6 +24,9 @@ rand = "0.9"
 flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
+# DirectX 12 falls back to Windows' own software renderer, so virtual machines and remote desktops work.
+eframe = { version = "0.31", default-features = false, features = ["wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_Memory"] }
 
 [build-dependencies]
