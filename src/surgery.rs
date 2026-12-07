@@ -413,3 +413,28 @@ pub fn flate(d: &[u8]) -> Result<Vec<u8>> {
     e.write_all(d)?;
     Ok(e.finish()?)
 }
+
+/// Store a picture in the file, choosing JPEG for photographs that would be huge otherwise.
+pub fn picture(doc: &mut Document, img: &image::RgbaImage, jpg: Option<&[u8]>) -> Result<ObjectId> {
+    let base = |w: u32, h: u32, cs: &str, filter: &str| lopdf::dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => cs, "BitsPerComponent" => 8, "Filter" => filter };
+    let (w, h) = img.dimensions();
+    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    if jpg.is_some() {
+        // Re-encoding keeps odd colour models and camera rotation out of the file.
+        return Ok(doc.add_object(Stream::new(base(w, h, "DeviceRGB", "DCTDecode"), jpeg(&DynamicImage::ImageRgb8(rgb), 93)?)));
+    }
+    let flat = flate(rgb.as_raw())?;
+    let mut s = Stream::new(base(w, h, "DeviceRGB", "FlateDecode"), flat);
+    if s.content.len() > 1_000_000 {
+        let j = jpeg(&DynamicImage::ImageRgb8(rgb), 93)?;
+        if j.len() * 3 < s.content.len() {
+            s = Stream::new(base(w, h, "DeviceRGB", "DCTDecode"), j);
+        }
+    }
+    if img.pixels().any(|p| p[3] < 255) {
+        let a: Vec<u8> = img.pixels().map(|p| p[3]).collect();
+        let m = doc.add_object(Stream::new(base(w, h, "DeviceGray", "FlateDecode"), flate(&a)?));
+        s.dict.set("SMask", m);
+    }
+    Ok(doc.add_object(s))
+}

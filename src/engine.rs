@@ -76,7 +76,17 @@ pub struct Annot {
     pub rect: Rect,
     pub contents: String,
     pub color: Rgb,
+    pub author: String,
+    pub date: String,
+    /// Index of the comment this one answers
+    pub reply_to: Option<usize>,
 }
+/// Name put on new comments
+pub static AUTHOR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn author() -> String {
+    AUTHOR.lock().map(|a| a.clone()).unwrap_or_default()
+}
+pub const AN_FREETEXT: i32 = 3;
 pub const AN_TEXT: i32 = 1;
 pub const AN_LINK: i32 = 2;
 pub const AN_HIGHLIGHT: i32 = 9;
@@ -324,6 +334,9 @@ impl Pdf {
     }
 
     pub fn render(&self, i: usize, scale: f64, annots: bool, form_hint: bool) -> Result<RgbaImage> {
+        self.render_on(i, scale, annots, form_hint, 0xFFFF_FFFF)
+    }
+    fn render_on(&self, i: usize, scale: f64, annots: bool, form_hint: bool, paper: u32) -> Result<RgbaImage> {
         let p = self.page(i)?;
         let (w, h) = self.page_size(i);
         let (pw, ph) = (((w * scale).round() as i32).max(1), ((h * scale).round() as i32).max(1));
@@ -336,7 +349,7 @@ impl Pdf {
             if b.is_null() {
                 bail!("Not enough memory to render page {}.", i + 1);
             }
-            FPDFBitmap_FillRect(b, 0, 0, pw, ph, 0xFFFF_FFFF);
+            FPDFBitmap_FillRect(b, 0, 0, pw, ph, paper as _);
             let flags = if annots { 0x01 } else { 0 };
             FPDF_RenderPageBitmap(b, p, 0, 0, pw, ph, 0, flags);
             if let (Some(f), true) = (&self.form, annots) {
@@ -485,7 +498,10 @@ impl Pdf {
         }
     }
     /// Draw on a scratch document, then lay the result onto page(s) without touching what is there.
-    fn layered(&mut self, pages: &[usize], behind: bool, mut f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
+    fn layered(&mut self, pages: &[usize], behind: bool, f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
+        self.layered_as(None, pages, behind, f)
+    }
+    fn layered_as(&mut self, kind: Option<&str>, pages: &[usize], behind: bool, mut f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
         let layer = Pdf::new()?;
         for (k, i) in pages.iter().enumerate() {
             let (w, h) = self.page_size(*i);
@@ -496,7 +512,7 @@ impl Pdf {
         }
         let mut doc = lopdf::Document::load_mem(&self.save()?)?;
         let pairs: Vec<(usize, usize)> = pages.iter().copied().zip(0..).collect();
-        content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind)?;
+        content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind, kind)?;
         let mut v = vec![];
         doc.save_to(&mut v)?;
         self.swap(v)
@@ -518,21 +534,51 @@ impl Pdf {
         })
     }
     /// One line of text per page, rotated and centred on a point; see `Label`.
-    pub fn add_labels(&mut self, labels: &[(usize, Label)], behind: bool) -> Result<()> {
+    /// `kind` names the layer so that it can be taken off again.
+    pub fn add_labels(&mut self, labels: &[(usize, Label)], behind: bool, kind: Option<&str>) -> Result<()> {
         for l in labels {
             check_chars(&l.1.text)?;
         }
         let pages: Vec<usize> = labels.iter().map(|l| l.0).collect();
-        self.layered(&pages, behind, |_, layer, k, _, inv| {
-            let l = &labels[k].1;
-            let st = &l.style;
-            let w = layer.text_width(&l.text, st);
-            let (s, c) = (-l.deg.to_radians()).sin_cos();
-            let m = Mat::new(st.size, 0.0, 0.0, -st.size, -w / 2.0, st.size * 0.35).then(&Mat::new(c, s, -s, c, l.at.x, l.at.y)).then(inv);
-            let o = layer.new_text(&l.text, st, &m)?;
-            unsafe { FPDFPageObj_SetFillColor(o, st.color[0] as _, st.color[1] as _, st.color[2] as _, l.alpha as _) };
-            layer.insert(k, o)
-        })
+        self.layered_as(kind, &pages, behind, |_, layer, k, _, inv| layer.draw_label(k, &labels[k].1, inv))
+    }
+    fn draw_label(&self, k: usize, l: &Label, inv: &Mat) -> Result<()> {
+        let st = &l.style;
+        let w = self.text_width(&l.text, st);
+        let (s, c) = (-l.deg.to_radians()).sin_cos();
+        let m = Mat::new(st.size, 0.0, 0.0, -st.size, -w / 2.0, st.size * 0.35).then(&Mat::new(c, s, -s, c, l.at.x, l.at.y)).then(inv);
+        let o = self.new_text(&l.text, st, &m)?;
+        unsafe { FPDFPageObj_SetFillColor(o, st.color[0] as _, st.color[1] as _, st.color[2] as _, l.alpha as _) };
+        self.insert(k, o)
+    }
+    /// What these labels would look like on a page of this size, on a clear background.
+    pub fn preview_labels(size: (f64, f64), labels: &[&Label], scale: f64) -> Result<RgbaImage> {
+        let d = Pdf::new()?;
+        d.insert_blank(0, size.0, size.1)?;
+        let inv = d.view_matrix(0)?.inv();
+        for l in labels {
+            check_chars(&l.text)?;
+            d.draw_label(0, l, &inv)?;
+        }
+        // Once on white and once on black gives exact transparency.
+        let (a, b) = (d.render_on(0, scale, false, false, 0xFFFF_FFFF)?, d.render_on(0, scale, false, false, 0xFF00_0000)?);
+        let mut out = a.clone();
+        for ((o, w), k) in out.pixels_mut().zip(a.pixels()).zip(b.pixels()) {
+            let al = 255 - (0..3).map(|c| w[c].saturating_sub(k[c])).min().unwrap();
+            let un = |c: usize| if al == 0 { 0 } else { (k[c] as u32 * 255 / al as u32).min(255) as u8 };
+            *o = image::Rgba([un(0), un(1), un(2), al]);
+        }
+        Ok(out)
+    }
+    /// Take off a named layer. Returns whether there was one.
+    pub fn remove_layer(&mut self, kind: &str) -> Result<bool> {
+        let mut had = false;
+        self.restructure(|d| {
+            had = content::strip(d, kind)?;
+            d.prune_objects();
+            Ok(())
+        })?;
+        Ok(had)
     }
     fn commit(&self, p: H) -> Result<()> {
         if unsafe { FPDFPage_GenerateContent(p) } == 0 {
@@ -723,7 +769,7 @@ impl Pdf {
             });
             if win {
                 let high = ('\u{a1}'..='\u{ff}').map(|c| (c, c as u8));
-                let extra = [('€', 0x80), ('‚', 0x82), ('ƒ', 0x83), ('„', 0x84), ('…', 0x85), ('†', 0x86), ('‡', 0x87), ('ˆ', 0x88), ('‰', 0x89), ('Š', 0x8a), ('‹', 0x8b), ('Œ', 0x8c), ('Ž', 0x8e), ('‘', 0x91), ('’', 0x92), ('“', 0x93), ('”', 0x94), ('•', 0x95), ('–', 0x96), ('—', 0x97), ('˜', 0x98), ('™', 0x99), ('š', 0x9a), ('›', 0x9b), ('œ', 0x9c), ('ž', 0x9e), ('Ÿ', 0x9f)];
+                let extra = crate::structure::WIN_EXTRA;
                 for (c, b) in high.chain(extra) {
                     map.entry(c).or_insert_with(|| vec![b]);
                 }
@@ -762,7 +808,7 @@ impl Pdf {
     pub fn delete_item(&mut self, i: usize, item: &Item) -> Result<()> {
         self.surgery(i, &[item.rect], |_, _, _, runs| {
             if item.kind == ItemKind::Image {
-                return Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, None)], ..Default::default() });
+                return Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, content::Pic::Delete)], ..Default::default() });
             }
             Ok(content::Changes { blank: runs.slots(&item.objs)?.into_iter().collect(), ..Default::default() })
         })
@@ -777,7 +823,49 @@ impl Pdf {
         }
         self.surgery(i, &touched, |pdf, _, _, runs| {
             let c = obj_matrix(unsafe { FPDFPage_GetObject(pdf.page(i)?, item.objs[0] as c_int) });
-            Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, Some(c.then(&t).then(&c.inv())))], ..Default::default() })
+            Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, content::Pic::Move(c.then(&t).then(&c.inv())))], ..Default::default() })
+        })
+    }
+    /// Quarter turns clockwise around its centre.
+    pub fn turn_item(&mut self, i: usize, item: &Item, quarters: i32) -> Result<()> {
+        let m = self.view_matrix(i)?;
+        let (cx, cy) = ((item.rect.x0 + item.rect.x1) / 2., (item.rect.y0 + item.rect.y1) / 2.);
+        let (c, s) = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)][quarters.rem_euclid(4) as usize];
+        let t = m.then(&Mat::new(1., 0., 0., 1., -cx, -cy)).then(&Mat::new(c, s, -s, c, cx, cy)).then(&m.inv());
+        let r = item.rect.w().max(item.rect.h()) / 2.;
+        self.surgery(i, &[item.rect, Rect::new(cx - r, cy - r, cx + r, cy + r)], |pdf, _, _, runs| {
+            let c = obj_matrix(unsafe { FPDFPage_GetObject(pdf.page(i)?, item.objs[0] as c_int) });
+            Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, content::Pic::Move(c.then(&t).then(&c.inv())))], ..Default::default() })
+        })
+    }
+    /// Put another picture in the same place, as large as fits without stretching.
+    pub fn replace_item(&mut self, i: usize, item: &Item, img: &RgbaImage, jpeg: Option<&[u8]>) -> Result<()> {
+        let o = obj_matrix(unsafe { FPDFPage_GetObject(self.page(i)?, item.objs[0] as c_int) }).then(&self.view_matrix(i)?);
+        let shape = o.a.hypot(o.b) / o.c.hypot(o.d).max(1e-6);
+        let new = img.width() as f64 / img.height().max(1) as f64;
+        let (x, y) = if new > shape { (1., shape / new) } else { (new / shape, 1.) };
+        self.swap_item(i, item, img, jpeg, &Mat::new(x, 0., 0., y, (1. - x) / 2., (1. - y) / 2.))
+    }
+    /// Keep only the part inside `keep` (as displayed). What is cut off is really gone.
+    pub fn crop_item(&mut self, i: usize, item: &Item, keep: &Rect) -> Result<()> {
+        let o = obj_matrix(unsafe { FPDFPage_GetObject(self.page(i)?, item.objs[0] as c_int) }).then(&self.view_matrix(i)?);
+        let u = o.inv().rect(keep);
+        let img = self.picture(i, item, true)?;
+        let (w, h) = (img.width() as f64, img.height() as f64);
+        let x = ((u.x0.clamp(0., 1.) * w).floor(), (u.x1.clamp(0., 1.) * w).ceil());
+        let y = (((1. - u.y1.clamp(0., 1.)) * h).floor(), ((1. - u.y0.clamp(0., 1.)) * h).ceil());
+        if x.1 - x.0 < 1. || y.1 - y.0 < 1. {
+            bail!("Draw the box over the part of the picture you want to keep.");
+        }
+        let cut = image::imageops::crop_imm(&img, x.0 as u32, y.0 as u32, (x.1 - x.0) as u32, (y.1 - y.0) as u32).to_image();
+        self.swap_item(i, item, &cut, None, &Mat::new((x.1 - x.0) / w, 0., 0., (y.1 - y.0) / h, x.0 / w, 1. - y.1 / h))
+    }
+    fn swap_item(&mut self, i: usize, item: &Item, img: &RgbaImage, jpeg: Option<&[u8]>, m: &Mat) -> Result<()> {
+        self.surgery(i, &[item.rect], |_, doc, page, runs| {
+            let id = crate::surgery::picture(doc, img, jpeg)?;
+            let name = format!("PwP{}", id.0);
+            content::own_resource(doc, page.id, "XObject", &name, id)?;
+            Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, content::Pic::Swap(name, *m))], ..Default::default() })
         })
     }
     fn image_obj(&self, img: &RgbaImage, jpeg: Option<&[u8]>, m: &Mat) -> Result<H> {
@@ -833,10 +921,24 @@ impl Pdf {
     }
     /// Picture behind an item, as displayed.
     pub fn item_image(&self, i: usize, item: &Item) -> Result<RgbaImage> {
+        self.picture(i, item, false)
+    }
+    /// `native`: as stored, ignoring how the page turns or flips it.
+    fn picture(&self, i: usize, item: &Item, native: bool) -> Result<RgbaImage> {
         let p = self.page(i)?;
         unsafe {
             let o = FPDFPage_GetObject(p, item.objs[0] as c_int);
+            let old = obj_matrix(o);
+            let (mut w, mut h) = (0, 0);
+            // Every pixel it has, not just what the page shows.
+            let native = native || (FPDFImageObj_GetImagePixelSize(o, &mut w, &mut h) != 0 && old.b.abs() < 1e-3 && old.c.abs() < 1e-3 && old.a > 0. && old.d > 0.);
+            FPDFImageObj_GetImagePixelSize(o, &mut w, &mut h);
+            if native && w > 0 && h > 0 {
+                let z = (60e6 / (w as f64 * h as f64)).sqrt().min(1.);
+                set_matrix(o, &Mat::new(w as f64 * z, 0., 0., h as f64 * z, 0., 0.));
+            }
             let b = FPDFImageObj_GetRenderedBitmap(self.doc, p, o);
+            set_matrix(o, &old);
             if b.is_null() {
                 bail!("That picture could not be read.");
             }
@@ -851,7 +953,14 @@ impl Pdf {
     pub fn annots(&self, i: usize) -> Result<Vec<Annot>> {
         let m = self.view_matrix(i)?;
         let p = self.page(i)?;
-        let key = CString::new("Contents").unwrap();
+        let string = |a: H, k: &str| unsafe {
+            let key = CString::new(k).unwrap();
+            let n = FPDFAnnot_GetStringValue(a, key.as_ptr(), null_mut(), 0) as usize;
+            let mut b = vec![0u16; n / 2 + 1];
+            FPDFAnnot_GetStringValue(a, key.as_ptr(), b.as_mut_ptr(), n as _);
+            from_wide(&b)
+        };
+        let irt = CString::new("IRT").unwrap();
         unsafe {
             let mut v = vec![];
             for k in 0..FPDFPage_GetAnnotCount(p) {
@@ -861,16 +970,22 @@ impl Pdf {
                 }
                 let mut r = RectF::default();
                 FPDFAnnot_GetRect(a, &mut r);
-                let n = FPDFAnnot_GetStringValue(a, key.as_ptr(), null_mut(), 0) as usize;
-                let mut b = vec![0u16; n / 2 + 1];
-                FPDFAnnot_GetStringValue(a, key.as_ptr(), b.as_mut_ptr(), n as _);
+                let up = FPDFAnnot_GetLinkedAnnot(a, irt.as_ptr());
+                let mut reply_to = None;
+                if !up.is_null() {
+                    reply_to = usize::try_from(FPDFPage_GetAnnotIndex(p, up)).ok();
+                    FPDFPage_CloseAnnot(up);
+                }
                 let (mut cr, mut cg, mut cb, mut ca) = (0, 0, 0, 0);
                 FPDFAnnot_GetColor(a, 0, &mut cr, &mut cg, &mut cb, &mut ca);
                 v.push(Annot {
                     index: k as usize,
                     subtype: FPDFAnnot_GetSubtype(a),
                     rect: m.rect(&Rect::new(r.left as f64, r.bottom as f64, r.right as f64, r.top as f64)),
-                    contents: from_wide(&b),
+                    contents: string(a, "Contents"),
+                    author: string(a, "T"),
+                    date: crate::cert::nice_date(&string(a, "M")),
+                    reply_to,
                     color: [cr as u8, cg as u8, cb as u8],
                 });
                 FPDFPage_CloseAnnot(a);
@@ -888,6 +1003,10 @@ impl Pdf {
             }
             set_rect(a, &inv.rect(view));
             FPDFAnnot_SetFlags(a, 4); // print
+            if !author().is_empty() {
+                set_string(a, "T", &author());
+            }
+            set_string(a, "M", &crate::structure::stamp());
             let r = f(a);
             FPDFPage_CloseAnnot(a);
             r
@@ -1063,17 +1182,71 @@ impl Pdf {
         self.reload(i)
     }
     /// Moving works by changing the annotation's rectangle; its drawing scales to fit.
-    pub fn place_annot(&self, i: usize, index: usize, to: &Rect) -> Result<()> {
+    pub fn place_annot(&mut self, i: usize, index: usize, to: &Rect) -> Result<()> {
+        if let Some(a) = self.annots(i)?.into_iter().find(|a| a.index == index && a.subtype == AN_FREETEXT) {
+            // Words keep their size; the box itself grows, and a pointer moves along.
+            let mut t = self.read_box(i, index)?;
+            let m = Mat::fit(&a.rect, to);
+            t.area = m.rect(&t.area);
+            t.tip = t.tip.map(|p| m.apply(p));
+            return self.write_box(i, Some(index), t);
+        }
         let inv = self.view_matrix(i)?.inv();
         self.with_annot(i, index, |a| set_rect(a, &inv.rect(to)))?;
         self.reload(i)
     }
+    /// Answers to a comment go with it.
     pub fn delete_annot(&self, i: usize, index: usize) -> Result<()> {
+        let all = self.annots(i)?;
+        let mut gone = vec![index];
+        let mut k = 0;
+        while k < gone.len() {
+            let more: Vec<usize> = all.iter().filter(|a| a.reply_to == Some(gone[k]) && !gone.contains(&a.index)).map(|a| a.index).collect();
+            gone.extend(more);
+            k += 1;
+        }
+        gone.sort_unstable();
         let p = self.page(i)?;
-        if unsafe { FPDFPage_RemoveAnnot(p, index as c_int) } == 0 {
-            bail!("That item could not be removed.");
+        for k in gone.iter().rev() {
+            if unsafe { FPDFPage_RemoveAnnot(p, *k as c_int) } == 0 {
+                bail!("That item could not be removed.");
+            }
         }
         self.reload(i)
+    }
+    pub fn add_reply(&mut self, i: usize, index: usize, text: &str) -> Result<()> {
+        self.restructure(|d| crate::structure::reply(d, i, index, text, &author()))
+    }
+    pub fn read_box(&self, i: usize, index: usize) -> Result<crate::structure::TextBox> {
+        let mut d = lopdf::Document::load_mem(&self.save()?)?;
+        crate::structure::read_box(&mut d, i, index, &self.view_matrix(i)?)
+    }
+    /// Draw a text box (index None: a new one), wrapping its words and growing it to fit them.
+    pub fn write_box(&mut self, i: usize, index: Option<usize>, mut t: crate::structure::TextBox) -> Result<()> {
+        let st = Style { size: t.size, ..Default::default() };
+        let room = (t.area.w() - 8.).max(t.size);
+        t.lines.clear();
+        for para in t.text.replace('\t', " ").lines() {
+            let mut line = String::new();
+            for word in para.split(' ') {
+                let more = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if self.text_width(&more, &st) <= room || line.is_empty() {
+                    line = more;
+                } else {
+                    t.lines.push(std::mem::replace(&mut line, word.to_string()));
+                }
+                // A single word wider than the box breaks anywhere.
+                while self.text_width(&line, &st) > room && line.chars().count() > 1 {
+                    let n = (1..line.chars().count()).rev().find(|n| *n == 1 || self.text_width(&line.chars().take(*n).collect::<String>(), &st) <= room).unwrap();
+                    t.lines.push(line.chars().take(n).collect());
+                    line = line.chars().skip(n).collect();
+                }
+            }
+            t.lines.push(line);
+        }
+        t.area.y1 = t.area.y1.max(t.area.y0 + t.lines.len().max(1) as f64 * t.size * 1.2 + 8.);
+        let view = self.view_matrix(i)?;
+        self.restructure(|d| crate::structure::text_box(d, i, index, &t, &view, &author()))
     }
     fn reload(&self, _i: usize) -> Result<()> {
         self.close_pages();
@@ -1130,7 +1303,33 @@ impl Pdf {
         }
         Ok(())
     }
+    /// Like `import` for all of `src`, but form fields, links, layers and (with a title)
+    /// bookmarks survive.
+    pub fn join(&mut self, src: &Pdf, at: usize, title: Option<&str>) -> Result<()> {
+        src.form_blur();
+        let other = lopdf::Document::load_mem(&src.save()?)?;
+        self.restructure(|doc| {
+            crate::merge::graft_pages(doc, other, at, title)?;
+            doc.prune_objects();
+            Ok(())
+        })
+    }
     pub fn extract(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        let mut sorted = pages.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if self.has_form() && sorted.len() == pages.len() && !pages.is_empty() {
+            let d = Pdf::load(Arc::new(self.save()?), None)?;
+            let rest: Vec<usize> = (0..d.page_count()).filter(|i| sorted.binary_search(i).is_err()).collect();
+            if !rest.is_empty() {
+                d.delete_pages(&rest)?;
+            }
+            if sorted != pages {
+                let order: Vec<usize> = pages.iter().map(|p| sorted.binary_search(p).unwrap()).collect();
+                d.move_pages(&order, 0)?;
+            }
+            return crate::surgery::purge_deleted(&d.save()?);
+        }
         let d = Pdf::new()?;
         d.import(self, pages, 0)?;
         unsafe { FPDF_CopyViewerPreferences(d.doc, self.doc) };
@@ -1362,6 +1561,35 @@ impl Pdf {
         if let Some(f) = &self.form {
             unsafe { FORM_ForceToKillFocus(f.h) };
         }
+    }
+    /// Update calculated fields, keeping the cursor in the box it is in.
+    pub fn form_recalc(&mut self) -> Result<bool> {
+        let Some(f) = &self.form else { return Ok(false) };
+        let (mut page, mut a) = (-1, null_mut());
+        let mut at = None;
+        unsafe {
+            if FORM_GetFocusedAnnot(f.h, &mut page, &mut a) != 0 && !a.is_null() {
+                at = self.page(page as usize).ok().map(|p| (page as usize, FPDFPage_GetAnnotIndex(p, a)));
+                FPDFPage_CloseAnnot(a);
+            }
+        }
+        let mut doc = lopdf::Document::load_mem(&self.save()?)?;
+        if !crate::structure::recalc(&mut doc)? {
+            return Ok(false);
+        }
+        let mut v = vec![];
+        doc.save_to(&mut v)?;
+        self.swap(v)?;
+        if let (Some((p, k)), Some(f)) = (at, &self.form) {
+            unsafe {
+                let a = FPDFPage_GetAnnot(self.page(p)?, k);
+                if !a.is_null() {
+                    FORM_SetFocusedAnnot(f.h, a);
+                    FPDFPage_CloseAnnot(a);
+                }
+            }
+        }
+        Ok(true)
     }
     /// (value changed, needs repaint) since the last call.
     pub fn form_poll(&mut self) -> (bool, bool) {

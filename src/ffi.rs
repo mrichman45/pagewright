@@ -210,6 +210,9 @@ api! {
     FPDFAnnot_GetRect(a: H, r: *mut RectF) -> c_int;
     FPDFAnnot_SetStringValue(a: H, k: *const c_char, v: *const u16) -> c_int;
     FPDFAnnot_GetStringValue(a: H, k: *const c_char, buf: *mut u16, len: c_ulong) -> c_ulong;
+    FPDFAnnot_GetLinkedAnnot(a: H, k: *const c_char) -> H;
+    FPDFPage_GetAnnotIndex(p: H, a: H) -> c_int;
+    FPDFImageObj_GetImagePixelSize(o: H, w: *mut c_uint, h: *mut c_uint) -> c_int;
     FPDFAnnot_SetFlags(a: H, f: c_int) -> c_int;
     FPDF_NewXObjectFromPage(dst: H, src: H, i: c_int) -> H;
     FPDF_CloseXObject(x: H);
@@ -224,6 +227,8 @@ api! {
     FORM_OnKeyDown(f: H, p: H, k: c_int, m: c_int) -> c_int;
     FORM_OnChar(f: H, p: H, ch: c_int, m: c_int) -> c_int;
     FORM_ForceToKillFocus(f: H) -> c_int;
+    FORM_GetFocusedAnnot(f: H, page: *mut c_int, a: *mut H) -> c_int;
+    FORM_SetFocusedAnnot(f: H, a: H) -> c_int;
     FORM_SelectAllText(f: H, p: H) -> c_int;
     FORM_ReplaceSelection(f: H, p: H, t: *const u16);
     FPDFPage_HasFormFieldAtPoint(f: H, p: H, x: c_double, y: c_double) -> c_int;

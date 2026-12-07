@@ -235,3 +235,171 @@ pub fn sign(pdf: &[u8], p12: &[u8], password: &str, reason: &str, place: &str, v
     out[a + 1..a + 1 + hex.len()].copy_from_slice(hex.as_bytes());
     Ok((out, id.name))
 }
+
+// ---- checking
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// The signed bytes are untouched and the signature fits them
+    Good,
+    Broken,
+    /// Says why
+    Unknown(String),
+}
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub signer: String,
+    pub issuer: String,
+    pub when: String,
+    pub verdict: Verdict,
+    /// Something was added to the file after this signature
+    pub later: bool,
+    pub self_made: bool,
+}
+fn common_name(dn: &[u8]) -> Option<String> {
+    let text = |want: Vec<u8>| {
+        kids(dn)?.iter().flat_map(|s| kids(s).unwrap_or_default()).find_map(|a| {
+            let k = kids(a)?;
+            let v = k.get(1)?;
+            let (tag, h, n) = head(v)?;
+            (k[0] == want).then(|| if tag == 0x1e { String::from_utf16_lossy(&v[h..n].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(&v[h..n]).into_owned() })
+        })
+    };
+    text(oid("2.5.4.3")).or_else(|| text(oid("2.5.4.10")))
+}
+fn hash(alg: &[u8], parts: &[&[u8]]) -> Option<(Vec<u8>, Pkcs1v15Sign)> {
+    fn run<D: Digest + rsa::pkcs8::AssociatedOid>(parts: &[&[u8]]) -> (Vec<u8>, Pkcs1v15Sign) {
+        let mut h = D::new();
+        parts.iter().for_each(|p| h.update(p));
+        (h.finalize().to_vec(), Pkcs1v15Sign::new::<D>())
+    }
+    Some(match alg {
+        a if a == oid(SHA256) => run::<Sha256>(parts),
+        a if a == oid("2.16.840.1.101.3.4.2.2") => run::<sha2::Sha384>(parts),
+        a if a == oid("2.16.840.1.101.3.4.2.3") => run::<sha2::Sha512>(parts),
+        a if a == oid("1.3.14.3.2.26") => run::<sha1::Sha1>(parts),
+        _ => return None,
+    })
+}
+struct Cms {
+    subject: String,
+    issuer: String,
+    self_made: bool,
+    time: Option<String>,
+    verdict: Verdict,
+}
+fn check_cms(der_: &[u8], parts: &[&[u8]]) -> Option<Cms> {
+    let sd = kids(kids(kids(der_)?.get(1)?)?.first()?)?;
+    let certs: Vec<&[u8]> = sd.iter().find(|k| k[0] == 0xA0).and_then(|c| kids(c)).unwrap_or_default();
+    let signer = kids(kids(sd.last()?)?.first()?)?;
+    let sid = kids(signer.get(1)?)?;
+    // (serial, issuer, subject, public key)
+    let open = |c: &[u8]| -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let t = kids(kids(c)?.first()?)?;
+        let o = (t.first()?[0] == 0xA0) as usize;
+        Some((t.get(o)?.to_vec(), t.get(o + 2)?.to_vec(), t.get(o + 4)?.to_vec(), t.get(o + 5)?.to_vec()))
+    };
+    let all: Vec<_> = certs.iter().filter_map(|c| open(c)).collect();
+    let c = all.iter().find(|c| sid.get(1).is_some_and(|s| *s == c.0) && sid[0] == c.1).or(if signer[1][0] == 0x30 { None } else { all.first() })?;
+    let dig = kids(signer.get(2)?)?.first()?.to_vec();
+    let attrs = signer.get(3).filter(|a| a[0] == 0xA0);
+    let k = 3 + attrs.is_some() as usize;
+    let how = kids(signer.get(k)?)?.first()?.to_vec();
+    let sig = signer.get(k + 1)?;
+    let sig = &sig[head(sig)?.1..head(sig)?.2];
+    let attr = |o: &str| attrs.and_then(|a| kids(a)?.into_iter().find_map(|x| { let k = kids(x)?; (k[0] == oid(o)).then(|| kids(k.get(1)?)?.first().map(|v| v.to_vec()))? }));
+    let time = attr("1.2.840.113549.1.9.5").and_then(|t| {
+        let s = String::from_utf8(t[head(&t)?.1..].to_vec()).ok()?;
+        Some(if t[0] == 0x17 { format!("{}{s}", if s.get(..2)? < "50" { "20" } else { "19" }) } else { s })
+    });
+    let verdict = (|| {
+        let Some((doc, scheme)) = hash(&dig, parts) else { return Verdict::Unknown("it uses a checksum this app does not know".into()) };
+        let (digest, scheme) = match attrs {
+            Some(a) => {
+                if attr("1.2.840.113549.1.9.4").and_then(|d| Some(d[head(&d)?.1..].to_vec())) != Some(doc) {
+                    return Verdict::Broken;
+                }
+                let mut a = a.to_vec();
+                a[0] = 0x31;
+                hash(&dig, &[&a]).unwrap()
+            }
+            None => (doc, scheme),
+        };
+        let rsa = how == oid("1.2.840.113549.1.1.1") || [5, 11, 12, 13].iter().any(|n| how == oid(&format!("1.2.840.113549.1.1.{n}")));
+        match <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&c.3) {
+            Ok(key) if rsa => if key.verify(scheme, &digest, sig).is_ok() { Verdict::Good } else { Verdict::Broken },
+            _ => Verdict::Unknown("it uses a type of key this app can’t check".into()),
+        }
+    })();
+    Some(Cms { subject: common_name(&c.2).unwrap_or_default(), issuer: common_name(&c.1).unwrap_or_default(), self_made: c.1 == c.2, time, verdict })
+}
+/// "D:20260307142530+01'00'" to "2026-03-07 14:25"
+pub fn nice_date(s: &str) -> String {
+    let d: String = s.trim_start_matches("D:").chars().take_while(|c| c.is_ascii_digit()).collect();
+    match d.len() {
+        12.. => format!("{}-{}-{} {}:{}", &d[..4], &d[4..6], &d[6..8], &d[8..10], &d[10..12]),
+        8.. => format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..8]),
+        _ => String::new(),
+    }
+}
+/// Check every signature in a file, exactly as it is on disk.
+pub fn verify(file: &[u8]) -> Result<Vec<Checked>> {
+    let doc = Document::load_mem(file).context("This PDF’s structure could not be read.")?;
+    let mut out = vec![];
+    for o in doc.objects.values() {
+        let Ok(d) = o.as_dict() else { continue };
+        let Some(r) = d.get(b"ByteRange").ok().and_then(|r| doc.dereference(r).ok()?.1.as_array().ok()).filter(|_| d.has(b"Contents")) else { continue };
+        let r: Vec<usize> = r.iter().filter_map(|n| usize::try_from(n.as_i64().ok()?).ok()).collect();
+        let s = |k: &[u8]| d.get(k).map(crate::structure::untext).unwrap_or_default();
+        let kind = d.get(b"SubFilter").and_then(|k| k.as_name()).unwrap_or_default();
+        let mut c = Checked { signer: s(b"Name"), issuer: String::new(), when: nice_date(&s(b"M")), verdict: Verdict::Broken, later: false, self_made: false };
+        // The only gap allowed is the signature itself.
+        let whole = |r: &[usize]| -> Option<(usize, usize, usize)> {
+            let [0, a, b, n] = r[..] else { return None };
+            let end = b.checked_add(n)?;
+            (a < b && end <= file.len() && file[a] == b'<' && file[b - 1] == b'>' && file[a + 1..b - 1].iter().all(|c| c.is_ascii_hexdigit() || c.is_ascii_whitespace())).then_some((a, b, end))
+        };
+        if let Some((a, b, end)) = whole(&r) {
+            c.later = file[end..].iter().any(|c| !c.is_ascii_whitespace());
+            let hex: Vec<u8> = file[a + 1..b - 1].iter().filter_map(|c| (*c as char).to_digit(16).map(|d| d as u8)).collect();
+            let sig: Vec<u8> = hex.chunks_exact(2).map(|p| p[0] << 4 | p[1]).collect();
+            c.verdict = Verdict::Unknown("it is stored in a form this app can’t read".into());
+            if kind == b"adbe.pkcs7.detached" || kind == b"ETSI.CAdES.detached" {
+                if let Some(m) = check_cms(&sig, &[&file[..a], &file[b..end]]) {
+                    if !m.subject.is_empty() {
+                        c.signer = m.subject;
+                    }
+                    if c.when.is_empty() {
+                        c.when = m.time.map(|t| nice_date(&t)).unwrap_or_default();
+                    }
+                    (c.issuer, c.self_made, c.verdict) = (m.issuer, m.self_made, m.verdict);
+                }
+            } else if kind == b"ETSI.RFC3161" {
+                c.signer = "Time stamp".into();
+                c.verdict = Verdict::Unknown("it is a time stamp, not a person’s signature".into());
+            }
+        }
+        out.push((r.get(2..4).map(|x| x[0] + x[1]).unwrap_or(0), c));
+    }
+    out.sort_by_key(|c| c.0);
+    Ok(out.into_iter().map(|c| c.1).collect())
+}
+impl Checked {
+    /// (headline, details) for people
+    pub fn explain(&self) -> (String, String) {
+        let who = if self.signer.is_empty() { "Someone" } else { &self.signer };
+        let head = match &self.verdict {
+            Verdict::Good if self.later => format!("{who}: valid, but something was added to the file later"),
+            Verdict::Good => format!("{who}: valid, nothing changed since signing"),
+            Verdict::Broken => format!("{who}: BROKEN, the signed content was changed or damaged"),
+            Verdict::Unknown(why) => format!("{who}: could not be checked, because {why}"),
+        };
+        let mut d = if self.when.is_empty() { String::new() } else { format!("Dated {} (by the signer’s own clock). ", self.when) };
+        if self.self_made {
+            d += "The certificate is self-made, so anyone could have used that name.";
+        } else if !self.issuer.is_empty() {
+            d += &format!("Certificate says it is issued by {}. Pagewright does not confirm that.", self.issuer);
+        }
+        (head, d)
+    }
+}

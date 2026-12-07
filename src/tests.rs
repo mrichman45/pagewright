@@ -120,7 +120,7 @@ fn annotations_draw_move_and_delete() {
     let spots = Rect::new(100., 400., 200., 450.);
     for s in [Shape::Rect, Shape::Ellipse, Shape::Line, Shape::Arrow, Shape::Ink(vec![vec![pt(100., 400.), pt(150., 440.), pt(200., 410.)]]), Shape::Marker(vec![pt(100., 420.), pt(200., 420.)])] {
         p.add_shape(0, &s, pt(100., 400.), pt(200., 450.), [0, 0, 0], 3., None).unwrap();
-        let q = again(&p);
+        let mut q = again(&p);
         assert!(ink(&q, 0, spots.grow(4.)) > 300);
         q.place_annot(0, 0, &spots.shift(200., 100.)).unwrap();
         assert_eq!(ink(&q, 0, spots.grow(6.)), 0);
@@ -266,7 +266,7 @@ fn corpus() {
         let before = p.render(0, 1.5, true, false).unwrap();
         // adding things must never disturb what is there
         let mut a = Pdf::open(&f, None).unwrap();
-        a.add_labels(&[(0, Label { at: pt(60., 12.), text: "under".into(), style: Style::default(), deg: 0., alpha: 255 })], true).unwrap();
+        a.add_labels(&[(0, Label { at: pt(60., 12.), text: "under".into(), style: Style::default(), deg: 0., alpha: 255 })], true, None).unwrap();
         a.add_text(0, pt(5., 5.), "Aё", &Style::default()).unwrap();
         let ar = again(&a).render(0, 1.5, true, false).unwrap();
         let harm = before.enumerate_pixels().filter(|(x, y, p)| !Rect::new(0., 0., 120., 26.).contains(pt(*x as f64 / 1.5, *y as f64 / 1.5)) && p.0.iter().zip(ar.get_pixel(*x, *y).0).any(|(m, n)| m.abs_diff(n) > 24)).count();
@@ -346,9 +346,9 @@ fn fields_links_bookmarks_files_info() {
     let mut p = basic();
     p.enable_form();
     p.restructure(|d| {
-        add_field(d, 0, &Rect::new(72., 300., 272., 322.), Field::Text, "city", &[])?;
-        add_field(d, 0, &Rect::new(72., 260., 88., 276.), Field::Check, "agree", &[])?;
-        add_field(d, 0, &Rect::new(72., 220., 200., 240.), Field::Choice, "size", &["S".into(), "Größe L".into()])?;
+        add_field(d, 0, &Rect::new(72., 300., 272., 322.), Field::Text, "city", &[], Rules::default())?;
+        add_field(d, 0, &Rect::new(72., 260., 88., 276.), Field::Check, "agree", &[], Rules::default())?;
+        add_field(d, 0, &Rect::new(72., 220., 200., 240.), Field::Choice, "size", &["S".into(), "Größe L".into()], Rules::default())?;
         add_link(d, 0, &Rect::new(300., 300., 400., 320.), &Target::Url("example.com/a".into()))?;
         add_link(d, 0, &Rect::new(300., 200., 400., 220.), &Target::Page(2))?;
         assert!(add_link(d, 0, &Rect::new(0., 0., 1., 1.), &Target::Url("javascript://x".into())).is_err());
@@ -494,4 +494,200 @@ fn even_and_odd_subsets() {
     assert!(tools::parse_pages("3 even", 5).is_err() && tools::parse_pages("2-9", 5).is_err());
     // pages 3 to 8, even only: 4, 6, 8 are 2nd, 4th and 6th of six
     assert_eq!(tools::parse_subset("3-8 even", 10).unwrap(), (vec![(1, 3), (3, 5), (5, 7)], 6));
+}
+
+// ------------------------------------------------------------------ 0.3
+
+fn doc(p: &Pdf) -> lopdf::Document {
+    lopdf::Document::load_mem(&p.save().unwrap()).unwrap()
+}
+#[test]
+fn joined_forms_stay_fillable() {
+    use crate::structure::*;
+    let _g = lock();
+    let mut a = basic();
+    let names = fields(&doc(&a)).len();
+    assert!(names > 0);
+    let n = a.page_count();
+    a.join(&basic(), 1, Some("Second copy")).unwrap();
+    assert_eq!(a.page_count(), 2 * n);
+    let f = fields(&doc(&a));
+    assert_eq!(f.len(), 2 * names);
+    assert_eq!(f.iter().map(|f| &f.name).collect::<std::collections::HashSet<_>>().len(), 2 * names);
+    assert!(a.outline().iter().any(|o| o.title == "Second copy" && o.page == Some(1)));
+    a.enable_form();
+    // Page 3 of the copy is now page 4; typing there leaves the first copy alone.
+    let field = pt(100., 792. - 412.);
+    for k in [0, 1, 2] { a.form_mouse(3, field, k); }
+    a.form_select_all(3);
+    a.form_text(3, "Copy");
+    a.form_blur();
+    assert_eq!(fields(&doc(&a)).iter().filter(|f| f.value == "Copy").count(), 1);
+    for (i, j) in [(0, 0), (1, 0), (2, 1)] {
+        assert_eq!(a.text(i).unwrap() == basic().text(j).unwrap(), true, "page {i}");
+    }
+    let one = Pdf::load(Arc::new(a.extract(&[3]).unwrap()), None).unwrap();
+    assert!(one.page_count() == 1 && fields(&doc(&one)).iter().any(|f| f.value == "Copy"));
+    let two = Pdf::load(Arc::new(a.extract(&[3, 0]).unwrap()), None).unwrap();
+    assert!(two.page_count() == 2 && two.text(1).unwrap() == basic().text(0).unwrap());
+}
+#[test]
+fn headers_update_and_come_off() {
+    let _g = lock();
+    let mut p = basic();
+    let (clean, size) = (p.render(0, 1., true, false).unwrap(), p.save().unwrap().len());
+    let mut o = tools::defaults(tools::find("header").unwrap());
+    o.insert("tl".into(), "First {n}".into());
+    tools::set_layer(&mut p, "header", "x", Some(&o)).unwrap();
+    let mut w = tools::defaults(tools::find("watermark").unwrap());
+    w.insert("layer".into(), "under".into());
+    tools::set_layer(&mut p, "watermark", "x", Some(&w)).unwrap();
+    let parts = doc(&p).get_page_contents(doc(&p).get_pages()[&1]).len();
+    for k in 0..4 {
+        o.insert("tl".into(), format!("Round{k} {{n}}"));
+        tools::set_layer(&mut p, "header", "x", Some(&o)).unwrap();
+    }
+    assert_eq!(parts, doc(&p).get_page_contents(doc(&p).get_pages()[&1]).len());
+    let t = p.text(1).unwrap();
+    assert!(t.contains("Round3 2") && !t.contains("First") && !t.contains("Round2") && t.contains("CONFIDENTIAL"), "{t}");
+    assert_eq!(tools::recall_layer(&p.save().unwrap(), "header").unwrap()["tl"], "Round3 {n}");
+    // Editing text rewrites the page; the layers must still come off afterwards.
+    let (it, _, st) = text_item(&p, 0, "Invoice");
+    p.edit_text(0, &it, "Invoice number 4471 for March", &Style { color: st.color, ..st }).unwrap();
+    tools::set_layer(&mut p, "header", "x", None).unwrap();
+    tools::set_layer(&mut p, "watermark", "x", None).unwrap();
+    assert!(tools::set_layer(&mut p, "watermark", "x", None).is_err());
+    let after = p.render(0, 1., true, false).unwrap();
+    assert!(clean.pixels().zip(after.pixels()).filter(|(a, b)| a[0].abs_diff(b[0]) > 60).count() < 12);
+    assert!(p.save().unwrap().len() < size + 3000, "{} {size}", p.save().unwrap().len());
+}
+#[test]
+fn radio_required_and_sums() {
+    use crate::structure::*;
+    let _g = lock();
+    let mut p = Pdf::new().unwrap();
+    p.insert_blank(0, 612., 792.).unwrap();
+    p.restructure(|d| {
+        let need = Rules { required: true, ..Default::default() };
+        for (k, v) in ["Red", "Blue"].iter().enumerate() {
+            add_field(d, 0, &Rect::new(50. + 40. * k as f64, 600., 66. + 40. * k as f64, 616.), Field::Radio, "color", &[v.to_string()], need)?;
+        }
+        for (k, n) in ["a", "b \"x\""].iter().enumerate() {
+            add_field(d, 0, &Rect::new(50., 500. - 30. * k as f64, 150., 520. - 30. * k as f64), Field::Text, n, &[], Rules::default())?;
+        }
+        add_field(d, 0, &Rect::new(50., 400., 150., 420.), Field::Text, "total", &[], Rules { calc: Some(("SUM", &["a".into(), "b \"x\"".into()])), ..Default::default() })
+    }).unwrap();
+    p.enable_form();
+    assert_eq!(unanswered(&doc(&p)), ["color"]);
+    let mut tap = |p: &mut Pdf, x: f64, y: f64, t: &str| {
+        for k in [0, 1, 2] { p.form_mouse(0, pt(x, 792. - y), k); }
+        p.form_text(0, t);
+    };
+    tap(&mut p, 58., 608., "");
+    tap(&mut p, 98., 608., "");
+    tap(&mut p, 60., 510., "1,200.5");
+    tap(&mut p, 60., 480., "3");
+    assert!(p.form_recalc().unwrap());
+    // Still typing in the second box
+    p.form_text(0, "4");
+    p.form_blur();
+    p.form_recalc().unwrap();
+    let f = fields(&doc(&p));
+    let v = |n: &str| f.iter().find(|f| f.name == n).unwrap().value.clone();
+    assert_eq!(v("color"), "Blue");
+    assert!(["1234.50", "1243.50", "1204.50"].contains(&v("total").as_str()), "{}", v("total"));
+    assert!(unanswered(&doc(&p)).is_empty());
+    assert!(ink(&p, 0, Rect::new(100., 792. - 418., 148., 792. - 402.)) > 40);
+}
+#[test]
+fn text_boxes_and_replies() {
+    use crate::structure::TextBox;
+    let _g = lock();
+    let mut p = basic();
+    p.rotate(&[1], 1).unwrap();
+    let b = || TextBox { area: Rect::new(100., 100., 220., 120.), tip: Some(pt(300., 200.)), text: "Please check this figure – it looks (too) high".into(), lines: vec![], size: 12., color: [200, 0, 0] };
+    for i in [0, 1] {
+        p.write_box(i, None, b()).unwrap();
+        let a = p.annots(i).unwrap().into_iter().find(|a| a.subtype == AN_FREETEXT).unwrap();
+        assert!((a.rect.x0 - 94.).abs() < 1. && (a.rect.x1 - 306.).abs() < 1., "{:?}", a.rect);
+        let r = p.read_box(i, a.index).unwrap();
+        assert!((r.area.x0 - 100.).abs() < 1. && r.area.h() > 30. && r.tip.is_some() && r.color == [200, 0, 0], "{:?}", r.area);
+        p.place_annot(i, a.index, &a.rect.shift(50., 0.)).unwrap();
+        assert!((p.read_box(i, a.index).unwrap().area.x0 - 150.).abs() < 1.);
+        p.add_reply(i, a.index, "Agreed").unwrap();
+        let all = p.annots(i).unwrap();
+        let r = all.iter().find(|r| r.contents == "Agreed").unwrap();
+        assert!(r.reply_to == Some(a.index) && !r.date.is_empty());
+        p.add_reply(i, r.index, "Me too").unwrap();
+        let n = p.annots(i).unwrap().len();
+        p.delete_annot(i, a.index).unwrap();
+        assert_eq!(p.annots(i).unwrap().len(), n - 3);
+    }
+    assert!(p.write_box(0, None, TextBox { text: "日本".into(), ..b() }).is_err());
+}
+#[test]
+fn signatures_are_checked() {
+    use crate::cert::*;
+    let _g = lock();
+    let id = create("Ada Tester", "", "secret1").unwrap();
+    let raw = std::fs::read(fx("basic.pdf")).unwrap();
+    assert!(verify(&raw).unwrap().is_empty());
+    let (once, _) = sign(&raw, &id, "secret1", "", "", true).unwrap();
+    let v = verify(&once).unwrap();
+    assert!(v.len() == 1 && v[0].verdict == Verdict::Good && !v[0].later && v[0].signer == "Ada Tester" && v[0].self_made, "{v:?}");
+    let (twice, _) = sign(&once, &id, "secret1", "", "", false).unwrap();
+    let v = verify(&twice).unwrap();
+    assert!(v.len() == 2 && v.iter().all(|s| s.verdict == Verdict::Good) && v[0].later && !v[1].later, "{v:?}");
+    let mut bad = once.clone();
+    let at = bad.windows(4).position(|w| w == b"/Pag").unwrap();
+    bad[at + 1] = b'p';
+    let v = verify(&bad);
+    assert!(v.is_err() || v.unwrap().iter().all(|s| s.verdict == Verdict::Broken));
+}
+#[test]
+fn pictures_turn_crop_and_swap() {
+    let _g = lock();
+    let mut p = Pdf::new().unwrap();
+    p.insert_blank(0, 300., 300.).unwrap();
+    // left half red, right half blue; top edge green
+    let img = image::RgbaImage::from_fn(200, 100, |x, y| if y < 10 { image::Rgba([0, 200, 0, 255]) } else if x < 100 { image::Rgba([220, 0, 0, 255]) } else { image::Rgba([0, 0, 220, 255]) });
+    for rot in 0..2 {
+        p.rotate(&[0], rot).unwrap();
+        p.add_image(0, &img, None, &Rect::new(50., 100., 250., 200.)).unwrap();
+        let pic = |p: &Pdf| p.items(0).unwrap().into_iter().rev().find(|i| i.kind == ItemKind::Image).unwrap();
+        let dot = |p: &Pdf, x: u32, y: u32| p.render(0, 1., true, false).unwrap().get_pixel(x, y).0;
+        let it = pic(&p);
+        p.turn_item(0, &it, 1).unwrap();
+        let it = pic(&p);
+        assert!((it.rect.x0 - 100.).abs() < 1. && (it.rect.y0 - 50.).abs() < 1., "{:?}", it.rect);
+        assert!(dot(&p, 120, 80)[0] > 200 && dot(&p, 120, 220)[2] > 200 && dot(&p, 196, 80)[1] > 150);
+        p.crop_item(0, &it, &Rect::new(100., 150., 200., 250.)).unwrap();
+        let it = pic(&p);
+        assert!((it.rect.y0 - 150.).abs() < 1.5 && (it.rect.y1 - 250.).abs() < 1.5, "{:?}", it.rect);
+        assert!(dot(&p, 120, 80) == [255; 4] && dot(&p, 120, 220)[2] > 200 && p.item_image(0, &it).unwrap().width() >= 99);
+        p.replace_item(0, &it, &image::RgbaImage::from_pixel(50, 100, image::Rgba([0, 0, 0, 255])), None).unwrap();
+        let it = pic(&p);
+        assert!((it.rect.w() * it.rect.h() - 5000.).abs() < 100., "{:?}", it.rect);
+        p.delete_item(0, &it).unwrap();
+    }
+}
+#[test]
+fn splits_by_bookmark_and_size() {
+    let _g = lock();
+    let t = std::env::temp_dir().join(format!("pw-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir(&t).unwrap();
+    let mut p = basic();
+    p.restructure(|d| { crate::structure::add_bookmark(d, None, "Part A/B: one", 1)?; crate::structure::add_bookmark(d, None, "Two", 2) }).unwrap();
+    std::fs::write(t.join("x.pdf"), p.save().unwrap()).unwrap();
+    let go = |o: &[(&str, &str)]| {
+        let mut v = vec![];
+        let o: BTreeMap<String, String> = o.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        tools::run("split", &[t.join("x.pdf")], None, &o, &mut |e| if let tools::Event::Output(p) = e { v.push(p) }).map(|_| v)
+    };
+    let names: Vec<String> = go(&[("mode", "bookmarks")]).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["x 1 Start.pdf", "x 2 Part A B one.pdf", "x 3 Two.pdf"]);
+    assert_eq!(go(&[("mode", "size"), ("mb", "50")]).unwrap().len(), 1);
+    assert_eq!(go(&[("mode", "size"), ("mb", "0.001")]).unwrap().len(), 3);
+    std::fs::remove_dir_all(&t).unwrap();
 }

@@ -7,6 +7,7 @@ use image::{DynamicImage, ImageDecoder, RgbImage};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Opt {
@@ -42,7 +43,10 @@ pub struct Tool {
 }
 pub const GROUPS: [&str; 5] = ["Organize", "Optimize", "Convert to PDF", "Convert from PDF", "Finish and protect"];
 pub const IMG_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
-pub const OFFICE_EXT: &[&str] = &["doc", "docx", "odt", "rtf", "txt", "ppt", "pptx", "odp", "xls", "xlsx", "ods", "csv", "html", "htm"];
+pub const OFFICE_EXT: &[&str] = &[
+    "doc", "docx", "docm", "dot", "dotx", "odt", "ott", "fodt", "rtf", "txt", "wps", "wpd", "pages", "xls", "xlsx", "xlsm", "xlsb", "xltx", "ods", "ots", "fods", "csv", "tsv", "numbers", "ppt", "pptx", "pptm", "pps",
+    "ppsx", "odp", "otp", "fodp", "key", "odg", "fodg", "vsd", "vsdx", "pub", "svg", "epub", "html", "htm",
+];
 
 const FONT: Opt = Opt::Font("font", "Font");
 const LOOK: Opt = Opt::Choice("look", "Font style", &[("regular", "Regular"), ("bold", "Bold"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
@@ -52,9 +56,10 @@ const SHEET: Opt = Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("a4", 
 pub const TOOLS: &[Tool] = &[
     Tool { id: "merge", name: "Merge PDF", about: "Join files in any order", group: 0, takes: Takes::Pdfs, opts: &[] },
     Tool { id: "split", name: "Split PDF", about: "One file into several", group: 0, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("mode", "Split", &[("every", "Every so many pages"), ("ranges", "By page ranges")]),
+        Opt::Choice("mode", "Split", &[("every", "Every so many pages"), ("ranges", "By page ranges"), ("bookmarks", "At each main bookmark"), ("size", "By file size")]),
         Opt::Num("every", "Pages per file", 1., 1., 5000.),
-        Opt::Text("ranges", "Ranges", "", "One file per range, e.g. 1-3, 4-10") ] },
+        Opt::Text("ranges", "Ranges", "", "One file per range, e.g. 1-3, 4-10"),
+        Opt::Num("mb", "Largest file (MB)", 10., 0.1, 2000.) ] },
     Tool { id: "extract", name: "Extract pages", about: "Keep the pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to keep", "", "e.g. 1-3, 7, 10-")] },
     Tool { id: "remove", name: "Remove pages", about: "Delete pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to remove", "", "e.g. 2, 5-6")] },
     Tool { id: "rotate", name: "Rotate PDF", about: "Turn pages upright", group: 0, takes: Takes::EachPdf, opts: &[
@@ -72,6 +77,12 @@ pub const TOOLS: &[Tool] = &[
         Opt::Choice("size", "Page size", &[("fit", "Same as picture"), ("letter", "Letter"), ("a4", "A4")]),
         Opt::Num("margin", "Margin (points)", 0., 0., 144.)] },
     Tool { id: "office2pdf", name: "Office to PDF", about: "Word, Excel and more", group: 2, takes: Takes::Office, opts: &[] },
+    Tool { id: "scan", name: "Scan to PDF", about: "Straight from a scanner", group: 2, takes: Takes::Nothing, opts: if cfg!(windows) { &[
+        Opt::Text("title", "File name", "Scan", "")] } else { &[
+        Opt::Text("title", "File name", "Scan", ""),
+        Opt::Choice("source", "From", &[("glass", "The glass (one page)"), ("feeder", "The document feeder (all pages)")]),
+        Opt::Choice("mode", "Color", &[("color", "Color"), ("gray", "Gray")]), Opt::Num("dpi", "Resolution (dpi)", 300., 75., 1200.), SHEET,
+        Opt::Text("device", "Scanner", "", "Part of its name, if you have several")] } },
     Tool { id: "pdf2img", name: "PDF to images", about: "Pages as JPG or PNG", group: 3, takes: Takes::EachPdf, opts: &[
         Opt::Choice("format", "Format", &[("jpg", "JPG"), ("png", "PNG")]), Opt::Num("dpi", "Resolution (dpi)", 150., 36., 600.), PAGES] },
     Tool { id: "pdf2word", name: "PDF to Word", about: "Editable text, pictures", group: 3, takes: Takes::EachPdf, opts: &[] },
@@ -88,6 +99,7 @@ pub const TOOLS: &[Tool] = &[
         Opt::File("id", "Digital ID", &["p12", "pfx"]), Opt::Pass("id_password", "ID password"),
         Opt::Text("reason", "Reason", "", "Optional, e.g. I approve this"), Opt::Text("place", "Location", "", "Optional"),
         Opt::Choice("show", "Signature box", &[("yes", "On the last page"), ("no", "Invisible")])] },
+    Tool { id: "checksign", name: "Check signatures", about: "Is a signed PDF intact?", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "makeid", name: "Create digital ID", about: "For certificate signing", group: 4, takes: Takes::Nothing, opts: &[
         Opt::Text("name", "Your name", "", ""), Opt::Text("email", "Email", "", "Optional"), Opt::Pass("new_password", "New password"), Opt::Pass("confirm", "Type it again")] },
     Tool { id: "unlock", name: "Unlock PDF", about: "Remove its password", group: 4, takes: Takes::EachPdf, opts: &[] },
@@ -109,6 +121,7 @@ pub const TOOLS: &[Tool] = &[
         Opt::Num("left", "Left (points)", 36., 0., 2000.), Opt::Num("top", "Top (points)", 36., 0., 2000.),
         Opt::Num("right", "Right (points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (points)", 36., 0., 2000.), PAGES] },
     Tool { id: "flatten", name: "Flatten PDF", about: "Lock in form answers", group: 4, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdfa", name: "PDF/A", about: "For long-term archiving", group: 1, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "compare", name: "Compare PDFs", about: "See changes in red", group: 1, takes: Takes::TwoPdfs, opts: &[] },
     Tool { id: "clean", name: "Remove metadata", about: "Strip author, app info", group: 4, takes: Takes::EachPdf, opts: &[] },
 ];
@@ -244,11 +257,20 @@ pub fn tesseract() -> Option<PathBuf> {
 pub fn libreoffice() -> Option<PathBuf> {
     locate(&["soffice", "libreoffice"], &[r"C:\Program Files\LibreOffice\program\soffice.com", r"C:\Program Files (x86)\LibreOffice\program\soffice.com"])
 }
+pub fn ghostscript() -> Option<PathBuf> {
+    locate(&["gs", "gswin64c", "gswin32c"], &[]).or_else(|| {
+        let mut v: Vec<PathBuf> = [r"C:\Program Files\gs", r"C:\Program Files (x86)\gs"].iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().flat_map(|d| ["gswin64c.exe", "gswin32c.exe"].map(|n| d.path().join("bin").join(n))).filter(|p| p.is_file()).collect();
+        v.sort();
+        v.pop()
+    })
+}
 /// Shown up front when a tool needs a program that is not installed.
 pub fn missing(id: &str) -> Option<&'static str> {
     match id {
         "ocr" if tesseract().is_none() => Some(if cfg!(windows) { "OCR needs the free Tesseract program. In a terminal: winget install UB-Mannheim.TesseractOCR" } else { "OCR needs Tesseract. On CachyOS or Arch: sudo pacman -S tesseract tesseract-data-eng" }),
         "office2pdf" if libreoffice().is_none() => Some(if cfg!(windows) { "This needs LibreOffice. In a terminal: winget install TheDocumentFoundation.LibreOffice" } else { "This needs LibreOffice. On CachyOS or Arch: sudo pacman -S libreoffice-fresh" }),
+        "pdfa" if ghostscript().is_none() => Some(if cfg!(windows) { "PDF/A needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "PDF/A needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
+        "scan" if !cfg!(windows) && locate(&["scanimage"], &[]).is_none() => Some("Scanning needs SANE. On CachyOS or Arch: sudo pacman -S sane sane-airscan"),
         _ => None,
     }
 }
@@ -266,6 +288,31 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     let get = |k: &str| opts.get(k).map(String::as_str).unwrap_or("");
     let num = |k: &str| get(k).parse::<f64>().map_err(|_| anyhow!("“{}” is not a number.", get(k)));
     let pw = Some(get("password")).filter(|p| !p.is_empty());
+    if id == "scan" {
+        if let Some(m) = missing(id) {
+            bail!(m);
+        }
+        emit(Event::Progress(0.1, "Scanning".into()));
+        let t = Scratch::new()?;
+        let sheets = scan(&t.0, &get)?;
+        let d = Pdf::new()?;
+        for (n, (f, dpi)) in sheets.iter().enumerate() {
+            let img = image::open(f)?.to_rgb8();
+            let (w, h) = (img.width() as f64 * 72. / dpi, img.height() as f64 * 72. / dpi);
+            let jpg = surgery::jpeg(&DynamicImage::ImageRgb8(img.clone()), 85)?;
+            d.insert_blank(n, w, h)?;
+            d.add_image_new_page(n, &DynamicImage::ImageRgb8(img).to_rgba8(), Some(&jpg), &Rect::new(0., 0., w, h))?;
+            d.close_pages();
+        }
+        let dir = out.map(Path::to_path_buf).or_else(dirs::document_dir).or_else(dirs::home_dir).unwrap_or_default();
+        std::fs::create_dir_all(&dir)?;
+        let name = file_name(get("title"));
+        let p = fresh(&dir, if name.is_empty() { "Scan" } else { &name }, "pdf");
+        write_atomic(&p, &d.save()?)?;
+        emit(Event::Output(p));
+        emit(Event::Note(format!("Scanned {} page{}. Run OCR PDF on it to make the text searchable.", sheets.len(), if sheets.len() == 1 { "" } else { "s" })));
+        return Ok(());
+    }
     if tool.takes == Takes::Nothing {
         if o.contains_key("confirm") && get("confirm") != get("new_password") { bail!("The two passwords do not match."); }
         let id = crate::cert::create(get("name"), get("email"), get("new_password"))?;
@@ -290,24 +337,21 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     }
     let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let count = inputs.len() as f64;
-    let face = || -> Result<Style> {
-        Ok(Style { family: crate::fonts::by_name(get("font"))?, bold: get("look").starts_with("bold"), italic: get("look").ends_with("italic"), size: get("size").parse().unwrap_or(100.), color: parse_color(get("color")) })
-    };
     let mut bates = get("start").parse::<f64>().unwrap_or(1.) as u64;
     let sheet = match get("sheet") { "a4" => (595.28, 841.89), "legal" => (612., 1008.), "a3" => (841.89, 1190.55), "a5" => (419.53, 595.28), _ => (612., 792.) };
 
     match tool.takes {
         Takes::Pdfs => {
-            let d = Pdf::new()?;
+            let mut all = lopdf::Document::load_mem(&Pdf::new()?.save()?)?;
             for (k, f) in inputs.iter().enumerate() {
                 emit(Event::Progress(k as f64 / count, format!("Adding {}", stem(f))));
                 let s = Pdf::open_rw(f, pw).with_context(|| f.display().to_string())?;
-                let had_form = s.settle_form()?;
-                d.import(&s, &(0..s.page_count()).collect::<Vec<_>>(), d.page_count())?;
-                if had_form {
-                    emit(Event::Note(format!("{} is a fillable form. Its answers were kept, but the fields can no longer be filled in the result.", stem(f))));
-                }
+                crate::merge::graft_pages(&mut all, lopdf::Document::load_mem(&s.save()?)?, usize::MAX, Some(&stem(f)))?;
             }
+            all.prune_objects();
+            let mut v = vec![];
+            all.save_to(&mut v)?;
+            let d = Pdf::load(Arc::new(v), None)?;
             let p = fresh(&dir_for(&inputs[0]), &format!("{} merged", stem(&inputs[0])), "pdf");
             write_atomic(&p, &d.save()?)?;
             emit(Event::Output(p));
@@ -348,13 +392,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
             for (k, f) in inputs.iter().enumerate() {
                 emit(Event::Progress(k as f64 / count, format!("Converting {}", stem(f))));
                 let t = Scratch::new()?;
-                let prof = t.0.join("profile").to_string_lossy().replace('\\', "/");
-                let slash = if prof.starts_with('/') { "" } else { "/" };
-                let r = quiet(Command::new(libreoffice().unwrap()).arg(format!("-env:UserInstallation=file://{slash}{prof}")).args(["--headless", "--convert-to", "pdf", "--outdir"]).arg(&t.0).arg(std::path::absolute(f)?)).output()?;
-                let made = t.0.join(format!("{}.pdf", stem(f)));
-                if !made.exists() {
-                    bail!("LibreOffice could not convert {}. {}", f.display(), String::from_utf8_lossy(&r.stderr).trim());
-                }
+                let made = office(f, &t.0)?;
                 let p = fresh(&dir_for(f), &stem(f), "pdf");
                 write_atomic(&p, &std::fs::read(made)?)?;
                 emit(Event::Output(p));
@@ -373,7 +411,13 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         let mut done: Vec<(String, &str, Vec<u8>)> = vec![];
         let mut notes: Vec<String> = vec![];
 
-        if id == "repair" {
+        if id == "checksign" {
+            let v = crate::cert::verify(&std::fs::read(f).with_context(ctx)?)?;
+            if v.is_empty() {
+                notes.push(format!("{name} has no digital signatures."));
+            }
+            notes.extend(v.iter().map(|s| { let (a, b) = s.explain(); format!("{name} – {a}. {b}") }));
+        } else if id == "repair" {
             let data = std::fs::read(f).with_context(ctx)?;
             let mut tried = Pdf::load(std::sync::Arc::new(data.clone()), pw);
             if tried.as_ref().is_err_and(|e| e.to_string() != ERR_PASSWORD) {
@@ -405,19 +449,54 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
             let mut d = Pdf::open_rw(f, pw).with_context(ctx)?;
             let n = d.page_count();
             let pages = || parse_pages(get("pages"), n);
-            if matches!(id, "split" | "extract") && d.settle_form()? {
-                notes.push(format!("{name} is a fillable form. Its answers were kept, but the fields can no longer be filled in the result."));
-            }
             match id {
                 "split" => {
-                    let sets = if get("mode") == "ranges" { parse_ranges(get("ranges"), n)? } else {
-                        (0..n).collect::<Vec<_>>().chunks(num("every")?.max(1.) as usize).map(|c| c.to_vec()).collect()
+                    let mut titles: Vec<String> = vec![];
+                    let sets: Vec<Vec<usize>> = match get("mode") {
+                        "ranges" => parse_ranges(get("ranges"), n)?,
+                        "bookmarks" => {
+                            let mut at: Vec<(usize, String)> = d.outline().into_iter().filter(|b| b.depth == 0).filter_map(|b| Some((b.page?, b.title))).collect();
+                            at.sort_by_key(|a| a.0);
+                            at.dedup_by_key(|a| a.0);
+                            if at.is_empty() { bail!("{name} has no bookmarks to split at."); }
+                            if at[0].0 > 0 { at.insert(0, (0, "Start".into())); }
+                            titles = at.iter().map(|a| file_name(&a.1)).collect();
+                            (0..at.len()).map(|k| (at[k].0..at.get(k + 1).map(|b| b.0).unwrap_or(n)).collect()).collect()
+                        }
+                        "size" => {
+                            let cap = (num("mb")? * 1e6) as usize;
+                            let (mut a, mut sets, mut big) = (0, vec![], 0);
+                            let mut guess = n;
+                            while a < n {
+                                let fits = |len: usize| -> Result<bool> { Ok(d.extract(&(a..a + len).collect::<Vec<_>>())?.len() <= cap) };
+                                // Most parts hold about as many pages as the one before.
+                                let (mut ok, mut no) = (0, n - a + 1);
+                                let mut len = guess.clamp(1, n - a);
+                                while no - ok > 1 {
+                                    if fits(len)? { ok = len; } else { no = len; }
+                                    len = if no > n - a && ok > 0 { (ok * 2).min(n - a) } else { (ok + no) / 2 };
+                                }
+                                if ok == 0 { big += 1; }
+                                let take = ok.max(1);
+                                sets.push((a..a + take).collect());
+                                a += take;
+                                guess = take;
+                                step(a as f64 / n as f64 * 0.5);
+                            }
+                            if big > 0 { notes.push(format!("{big} page{} in {name} {} larger than that by {}. Try Compress PDF first.", if big == 1 { "" } else { "s" }, if big == 1 { "is" } else { "are" }, if big == 1 { "itself" } else { "themselves" })); }
+                            sets
+                        }
+                        _ => (0..n).collect::<Vec<_>>().chunks(num("every")?.max(1.) as usize).map(|c| c.to_vec()).collect(),
                     };
                     let total = sets.len() as f64;
                     for (j, s) in sets.iter().enumerate() {
                         step(j as f64 / total);
-                        let label = if s.len() == 1 { format!("page {}", s[0] + 1) } else { format!("pages {}-{}", s[0] + 1, s[s.len() - 1] + 1) };
-                        done.push((format!("{name} {label}"), "pdf", d.extract(s)?));
+                        let label = match titles.get(j) {
+                            Some(t) => format!("{:0w$} {t}", j + 1, w = titles.len().to_string().len()),
+                            None if s.len() == 1 => format!("page {}", s[0] + 1),
+                            None => format!("pages {}-{}", s[0] + 1, s[s.len() - 1] + 1),
+                        };
+                        done.push((format!("{name} {}", label.trim()), "pdf", d.extract(s)?));
                     }
                 }
                 "extract" => {
@@ -510,37 +589,16 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 "unlock" => {
                     if !d.is_encrypted() { notes.push(format!("{name} is not locked.")); } else { done.push((format!("{name} unlocked"), "pdf", d.save()?)); }
                 }
-                "watermark" => {
-                    let t = get("text").trim().to_string();
-                    if t.is_empty() { bail!("Enter the watermark text."); }
-                    let deg = num("angle")?;
-                    let mut labels = vec![];
-                    for i in pages()? {
-                        let (w, h) = d.page_size(i);
-                        let deg = if deg == 0. { 0. } else { h.atan2(w).to_degrees() };
-                        let mut st = Style { size: 100., ..face()? };
-                        let span = if deg == 0. { w * 0.8 } else { w.hypot(h) * 0.68 };
-                        st.size = (100. * span / d.text_width(&t, &st).max(1.)).min(w.min(h) / 4.);
-                        labels.push((i, Label { at: pt(w / 2., h / 2.), text: t.clone(), style: st, deg, alpha: (num("opacity")? * 2.55) as u8 }));
-                    }
-                    d.add_labels(&labels, get("layer") == "under")?;
-                    done.push((format!("{name} watermarked"), "pdf", d.save()?));
+                "watermark" | "number" | "header" => {
+                    let l = labels(id, &d, &opts, &name, &mut bates)?;
+                    d.add_labels(&l, get("layer") == "under", Some(id))?;
+                    remember_layer(&mut d, id, Some(&opts))?;
+                    done.push((format!("{name} {}", match id { "watermark" => "watermarked", "number" => "numbered", _ => "headed" }), "pdf", d.save()?));
                 }
-                "number" => {
-                    let (list, len) = parse_subset(get("pages"), n)?;
-                    let (start, st, pos) = (num("start")? as usize, face()?, get("pos"));
-                    let last = start + len - 1;
-                    let mut labels = vec![];
-                    for (j, i) in &list {
-                        let t = get("format").replace("{n}", &(start + j).to_string()).replace("{t}", &last.to_string());
-                        let (w, h) = d.page_size(*i);
-                        let half = d.text_width(&t, &st) / 2.;
-                        let x = match pos.chars().nth(1) { Some('l') => 36. + half, Some('r') => w - 36. - half, _ => w / 2. };
-                        let y = if pos.starts_with('t') { 22.5 + st.size / 2. } else { h - 22.5 - st.size / 2. };
-                        labels.push((*i, Label { at: pt(x, y), text: t, style: st, deg: 0., alpha: 255 }));
-                    }
-                    d.add_labels(&labels, false)?;
-                    done.push((format!("{name} numbered"), "pdf", d.save()?));
+                "pdfa" => {
+                    d.flatten()?;
+                    done.push((format!("{name} PDFA"), "pdf", archive(&d.save()?, &name)?));
+                    notes.push("Made as PDF/A-2b, which keeps the look of every page. Form fields and comments became part of the page.".into());
                 }
                 "certsign" => {
                     if get("id").is_empty() { bail!("Choose your digital ID (a .p12 or .pfx file). You can make one with Create digital ID."); }
@@ -550,26 +608,6 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     let (v, who) = crate::cert::sign(&raw, &id, get("id_password"), get("reason"), get("place"), get("show") == "yes")?;
                     notes.push(format!("Signed as {who}. Any later change to the file will show the signature as broken."));
                     done.push((format!("{name} signed"), "pdf", v));
-                }
-                "header" => {
-                    let (list, len) = parse_subset(get("pages"), n)?;
-                    let (st, first) = (face()?, num("first")? as usize);
-                    let (y, mo, da, ..) = crate::cert::civil(crate::cert::now());
-                    let mut labels = vec![];
-                    for (j, i) in &list {
-                        let (w, h) = d.page_size(*i);
-                        for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
-                            let text = fill_codes(get(pos), first + j, first + len - 1, (y, mo, da), &name, &format!("{bates:0w$}", w = num("digits")? as usize));
-                            if text.trim().is_empty() { continue; }
-                            let half = d.text_width(&text, &st) / 2.;
-                            let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
-                            labels.push((*i, Label { at: pt(x, if pos.starts_with('t') { 21. + st.size / 2. } else { h - 21. - st.size / 2. }), text, style: st, deg: 0., alpha: 255 }));
-                        }
-                        bates += 1;
-                    }
-                    if labels.is_empty() { bail!("Fill in at least one of the six positions."); }
-                    d.add_labels(&labels, false)?;
-                    done.push((format!("{name} headed"), "pdf", d.save()?));
                 }
                 "resize" => { d.flatten()?; done.push((format!("{name} resized"), "pdf", d.resized(sheet.0, sheet.1)?)); }
                 "nup" => {
@@ -616,6 +654,201 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         notes.into_iter().for_each(|n| emit(Event::Note(n)));
     }
     Ok(())
+}
+/// The words a watermark, page numbers or a header put on each page.
+pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates: &mut u64) -> Result<Vec<(usize, Label)>> {
+    let get = |k: &str| o.get(k).map(String::as_str).unwrap_or("");
+    let num = |k: &str| get(k).parse::<f64>().map_err(|_| anyhow!("“{}” is not a number.", get(k)));
+    let (list, len) = parse_subset(get("pages"), d.page_count())?;
+    let st = Style { family: crate::fonts::by_name(get("font"))?, bold: get("look").starts_with("bold"), italic: get("look").ends_with("italic"), size: get("size").parse().unwrap_or(100.), color: parse_color(get("color")) };
+    // Widths come from a scratch file, so nothing is added to the PDF itself.
+    let ruler = Pdf::new()?;
+    let mut out = vec![];
+    let place = |pos: &str, page: usize, text: String, edge: f64| {
+        let (w, h) = d.page_size(page);
+        let half = ruler.text_width(&text, &st) / 2.;
+        let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
+        (page, Label { at: pt(x, if pos.starts_with('t') { edge + st.size / 2. } else { h - edge - st.size / 2. }), text, style: st, deg: 0., alpha: 255 })
+    };
+    match id {
+        "watermark" => {
+            let t = get("text").trim().to_string();
+            if t.is_empty() { bail!("Enter the watermark text."); }
+            let wide = ruler.text_width(&t, &Style { size: 100., ..st }).max(1.);
+            for (_, i) in list {
+                let (w, h) = d.page_size(i);
+                let deg = if num("angle")? == 0. { 0. } else { h.atan2(w).to_degrees() };
+                let span = if deg == 0. { w * 0.8 } else { w.hypot(h) * 0.68 };
+                out.push((i, Label { at: pt(w / 2., h / 2.), text: t.clone(), style: Style { size: (100. * span / wide).min(w.min(h) / 4.), ..st }, deg, alpha: (num("opacity")? * 2.55) as u8 }));
+            }
+        }
+        "number" => {
+            let start = num("start")? as usize;
+            for (j, i) in list {
+                out.push(place(get("pos"), i, get("format").replace("{n}", &(start + j).to_string()).replace("{t}", &(start + len - 1).to_string()), 22.5));
+            }
+        }
+        _ => {
+            let first = num("first")? as usize;
+            let (y, mo, da, ..) = crate::cert::civil(crate::cert::now());
+            for (j, i) in list {
+                let b = format!("{bates:0w$}", w = num("digits")? as usize);
+                for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
+                    let text = fill_codes(get(pos), first + j, first + len - 1, (y, mo, da), name, &b);
+                    if !text.trim().is_empty() { out.push(place(pos, i, text, 21.)); }
+                }
+                *bates += 1;
+            }
+            if out.is_empty() { bail!("Fill in at least one of the six positions."); }
+        }
+    }
+    Ok(out)
+}
+const LAYERS: &str = "PagewrightLayers";
+/// Keep the settings in the PDF, so that Update can start from them.
+pub fn remember_layer(d: &mut Pdf, id: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
+    let keep = o.map(|o| serde_json::to_string(&o.iter().filter(|x| find(id).is_some_and(|t| defaults(t).contains_key(x.0))).collect::<BTreeMap<_, _>>())).transpose()?;
+    d.restructure(|doc| {
+        let p = crate::structure::catalog_part(doc, LAYERS, lopdf::Dictionary::new())?;
+        let p = doc.get_object_mut(p)?.as_dict_mut()?;
+        match keep {
+            Some(k) => p.set(id, crate::structure::text(&k)),
+            None => { p.remove(id.as_bytes()); }
+        }
+        Ok(())
+    })
+}
+pub fn recall_layer(data: &[u8], id: &str) -> Option<BTreeMap<String, String>> {
+    let d = lopdf::Document::load_mem(data).ok()?;
+    let p = d.dereference(d.catalog().ok()?.get(LAYERS.as_bytes()).ok()?).ok()?.1.as_dict().ok()?;
+    serde_json::from_str(&crate::structure::untext(p.get(id.as_bytes()).ok()?)).ok()
+}
+/// Put on, change or (without settings) take off a header, page numbers or a watermark.
+pub fn set_layer(d: &mut Pdf, id: &str, name: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
+    let new = match o {
+        Some(o) => Some(labels(id, d, o, name, &mut (o.get("start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.) as u64))?),
+        None => None,
+    };
+    if !d.remove_layer(id)? && new.is_none() {
+        bail!("There is nothing of that kind here that Pagewright added, so there is nothing to remove.");
+    }
+    if let Some(l) = new {
+        d.add_labels(&l, o.is_some_and(|o| o.get("layer").is_some_and(|l| l == "under")), Some(id))?;
+    }
+    remember_layer(d, id, o)
+}
+/// Safe to use as a file name on every system
+fn file_name(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>().trim_matches(['.', ' ']).to_string()
+}
+pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
+    let Some(exe) = libreoffice() else { bail!(missing("office2pdf").unwrap()) };
+    let prof = dir.join("profile").to_string_lossy().replace('\\', "/");
+    let slash = if prof.starts_with('/') { "" } else { "/" };
+    let r = quiet(Command::new(exe).arg(format!("-env:UserInstallation=file://{slash}{}", prof.replace(' ', "%20"))).args(["--headless", "--convert-to", "pdf", "--outdir"]).arg(dir).arg(std::path::absolute(f)?)).output()?;
+    let made = dir.join(format!("{}.pdf", f.file_stem().unwrap_or_default().to_string_lossy()));
+    if !made.exists() {
+        bail!("LibreOffice could not convert {}. {}", f.display(), String::from_utf8_lossy(&r.stderr).trim());
+    }
+    Ok(made)
+}
+fn archive(pdf: &[u8], title: &str) -> Result<Vec<u8>> {
+    let t = Scratch::new()?;
+    let path = |n: &str| t.0.join(n);
+    std::fs::write(path("in.pdf"), pdf)?;
+    std::fs::write(path("srgb.icc"), include_bytes!("../assets/srgb.icc"))?;
+    let icc = path("srgb.icc").to_string_lossy().replace('\\', "/");
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02X}")).collect::<String>();
+    let name: String = [0xFEFF].into_iter().chain(title.encode_utf16()).map(|u| format!("{u:04X}")).collect();
+    let info = !lopdf::Document::load_mem(pdf).is_ok_and(|d| !crate::structure::info(&d)[0].is_empty());
+    let title = if info { format!("[ /Title <{name}> /DOCINFO pdfmark\n") } else { String::new() };
+    std::fs::write(path("def.ps"), format!("%!\n{title}[ /_objdef {{icc}} /type /stream /OBJ pdfmark\n[ {{icc}} << /N 3 >> /PUT pdfmark\n[ {{icc}} <{}> (r) file /PUT pdfmark\n[ /_objdef {{out}} /type /dict /OBJ pdfmark\n[ {{out}} << /Type /OutputIntent /S /GTS_PDFA1 /DestOutputProfile {{icc}} /OutputConditionIdentifier (sRGB) >> /PUT pdfmark\n[ {{Catalog}} << /OutputIntents [ {{out}} ] >> /PUT pdfmark\n", hex(&icc)))?;
+    let mut c = Command::new(ghostscript().ok_or_else(|| anyhow!(missing("pdfa").unwrap_or_default()))?);
+    c.args(["-q", "-dPDFA=2", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-dPDFACompatibilityPolicy=1", "-sColorConversionStrategy=RGB", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.7", "-dAutoRotatePages=/None", "-dDownsampleColorImages=false", "-dDownsampleGrayImages=false", "-dDownsampleMonoImages=false", "-dAutoFilterColorImages=true"]);
+    let r = quiet(c.arg(format!("--permit-file-read={icc}")).arg(format!("-sOutputFile={}", path("out.pdf").display())).arg(path("def.ps")).arg(path("in.pdf"))).output()?;
+    let say = String::from_utf8_lossy(&r.stdout).into_owned() + &String::from_utf8_lossy(&r.stderr);
+    let v = std::fs::read(path("out.pdf")).unwrap_or_default();
+    if !r.status.success() || v.is_empty() || !v.windows(15).any(|w| w == b"GTS_PDFA1/Type/" || w.starts_with(b"/GTS_PDFA1")) {
+        bail!("Ghostscript could not turn this file into PDF/A. {}", say.lines().next().unwrap_or(""));
+    }
+    Ok(v)
+}
+/// Scan into `dir`. Returns each sheet's picture and its resolution.
+#[cfg(not(windows))]
+fn scan<'a>(dir: &Path, get: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, f64)>> {
+    let tool = || Command::new("scanimage");
+    let mut dev = std::env::var("SANE_DEFAULT_DEVICE").unwrap_or_default();
+    if dev.is_empty() || !get("device").is_empty() {
+        let r = quiet(tool().args(["-f", "%d\t%v %m%n"])).output()?;
+        let list = String::from_utf8_lossy(&r.stdout).into_owned();
+        // Webcams show up as scanners too.
+        let all: Vec<&str> = list.lines().filter(|l| !l.starts_with("v4l:") && l.contains('\t')).collect();
+        let want = get("device").to_lowercase();
+        let names = || all.iter().filter_map(|l| l.split('\t').nth(1)).collect::<Vec<_>>().join(", ");
+        dev = match all.iter().find(|l| l.to_lowercase().contains(&want)) {
+            Some(l) => l.split('\t').next().unwrap_or("").to_string(),
+            None if all.is_empty() => bail!("No scanner was found. Check that it is switched on. Wireless scanners also need sane-airscan (sudo pacman -S sane-airscan)."),
+            None => bail!("No scanner is called “{}”. Found: {}", get("device"), names()),
+        };
+    }
+    let help = String::from_utf8_lossy(&quiet(tool().args(["-d", &dev, "-A"])).output()?.stdout).into_owned();
+    let line = |o: &str| help.lines().find_map(|l| l.trim().strip_prefix(o).filter(|r| r.starts_with(' ') || r.starts_with('[')).map(|r| r.split(" [").next().unwrap_or("").trim().to_string()));
+    let pick = |o: &str, words: &[&str]| line(o).and_then(|l| words.iter().find_map(|w| l.split('|').map(str::trim).find(|c| c.to_lowercase().contains(w)).map(String::from)));
+    let mut c = tool();
+    c.args(["-d", &dev, "--format=png"]);
+    let feeder = get("source") == "feeder";
+    let words: &[&str] = if feeder { &["adf front", "adf", "feeder"] } else { &["flatbed", "normal", "platen"] };
+    match pick("--source", words) {
+        Some(s) => { c.arg(format!("--source={s}")); }
+        None if feeder => bail!("This scanner has no document feeder."),
+        None => {}
+    }
+    if let Some(m) = pick("--mode", if get("mode") == "gray" { &["gray", "grey"] } else { &["color", "24bit"] }) {
+        c.arg(format!("--mode={m}"));
+    }
+    let mut dpi = get("dpi").parse::<f64>().unwrap_or(300.);
+    if let Some(l) = line("--resolution") {
+        let near: Vec<f64> = if l.contains('|') { l.split('|').filter_map(|v| v.trim_end_matches(|c: char| !c.is_ascii_digit()).trim().parse().ok()).collect() } else { vec![] };
+        dpi = near.into_iter().min_by(|a, b| (a - dpi).abs().total_cmp(&(b - dpi).abs())).unwrap_or(dpi);
+        if let (true, Some((a, b))) = (l.contains(".."), l.split_once("..")) {
+            let n = |s: &str| s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().trim_end_matches('.').parse::<f64>().ok();
+            dpi = dpi.clamp(n(a).unwrap_or(1.), n(b).unwrap_or(1e5));
+        }
+        c.arg(format!("--resolution={dpi}"));
+    }
+    let (w, h) = match get("sheet") { "a4" => (210., 297.), "legal" => (215.9, 355.6), "a3" => (297., 420.), "a5" => (148., 210.), _ => (215.9, 279.4) };
+    let most = |o: &str| line(o).and_then(|l| l.split("..").nth(1).map(|v| v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>())).and_then(|v| v.parse::<f64>().ok());
+    for (o, v) in [("-x", w), ("-y", h)] as [(&str, f64); 2] {
+        if let Some(m) = most(o) {
+            c.arg(o).arg(format!("{}", v.min(m)));
+        }
+    }
+    let r = if feeder {
+        quiet(c.arg(format!("--batch={}/%04d.png", dir.display()))).output()?
+    } else {
+        quiet(c.stdout(std::fs::File::create(dir.join("0001.png"))?)).stderr(std::process::Stdio::piped()).spawn()?.wait_with_output()?
+    };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "png") && image::image_dimensions(p).is_ok()).collect();
+    v.sort();
+    if v.is_empty() || (!feeder && !r.status.success()) {
+        let say = String::from_utf8_lossy(&r.stderr).into_owned();
+        bail!("The scan did not work. {}", say.lines().filter(|l| !l.starts_with("Output format") && !l.contains("rounded value")).next_back().unwrap_or("Check the scanner and try again."));
+    }
+    Ok(v.into_iter().map(|p| (p, dpi)).collect())
+}
+/// Windows shows its own scanning window, with the scanner's settings.
+#[cfg(windows)]
+fn scan<'a>(dir: &Path, _: &impl Fn(&str) -> &'a str) -> Result<Vec<(PathBuf, f64)>> {
+    let file = dir.join("0001.png");
+    let script = "$ErrorActionPreference='Stop'; try { $i = (New-Object -ComObject WIA.CommonDialog).ShowAcquireImage(1, 1, 131072, '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}', $false, $true, $false) } catch { Write-Output ('E ' + $_.Exception.Message); exit 1 }; if (!$i) { Write-Output 'E Cancelled.'; exit 1 }; if ($i.FormatID -ne '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}') { $p = New-Object -ComObject WIA.ImageProcess; $p.Filters.Add($p.FilterInfos.Item('Convert').FilterID); $p.Filters.Item(1).Properties.Item('FormatID').Value = '{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}'; $i = $p.Apply($i) }; $i.SaveFile($env:PAGEWRIGHT_SCAN); Write-Output ('D ' + [int]$i.HorizontalResolution)";
+    let r = quiet(Command::new("powershell").args(["-NoProfile", "-STA", "-Command", script]).env("PAGEWRIGHT_SCAN", &file)).output()?;
+    let say = String::from_utf8_lossy(&r.stdout).into_owned();
+    if image::image_dimensions(&file).is_err() {
+        bail!("Nothing was scanned. {}", say.lines().find_map(|l| l.strip_prefix("E ")).unwrap_or("Check that Windows can see your scanner."));
+    }
+    let dpi = say.lines().find_map(|l| l.strip_prefix("D ")?.trim().parse::<f64>().ok()).filter(|d| *d > 30.).unwrap_or(200.);
+    Ok(vec![(file, dpi)])
 }
 fn catalog_ref(d: &[u8]) -> Option<u32> {
     let s = String::from_utf8_lossy(d);

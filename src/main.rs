@@ -7,6 +7,7 @@ mod export;
 mod ffi;
 mod fonts;
 mod geom;
+mod merge;
 mod print;
 mod profiles;
 mod sign;

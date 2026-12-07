@@ -986,7 +986,7 @@ impl App {
                         if ui.add_enabled(*kind != Field::Choice || !list.is_empty(), theme::primary("Add field")).clicked() {
                             keep = false;
                             let (p, r, k, n) = (*page, *rect, *kind, name.clone());
-                            if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list))?; x.enable_form(); Ok(()) })) { self.check(r); }
+                            if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list, structure::Rules::default()))?; x.enable_form(); Ok(()) })) { self.check(r); }
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });

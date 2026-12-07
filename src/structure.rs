@@ -61,16 +61,25 @@ pub enum Field {
     Multiline,
     Check,
     Choice,
+    /// One button of a group: fields drawn with the same name belong together
+    Radio,
 }
-/// `r` is in page space.
-pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str, options: &[String]) -> Result<()> {
+#[derive(Clone, Copy, Default)]
+pub struct Rules<'a> {
+    pub required: bool,
+    /// SUM, PRD, AVG, MIN or MAX of other fields
+    pub calc: Option<(&'a str, &'a [String])>,
+}
+/// `r` is in page space. For a radio button, `options` holds its choice.
+pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str, options: &[String], rules: Rules) -> Result<()> {
     let form = catalog_part(doc, "AcroForm", dictionary! { "Fields" => Vec::<Object>::new() })?;
     let mut fields = match doc.get_dictionary(form)?.get(b"Fields").cloned() {
         Ok(f) => doc.dereference(&f)?.1.as_array().cloned().unwrap_or_default(),
         Err(_) => vec![],
     };
     let taken: Vec<String> = fields.iter().filter_map(|f| doc.dereference(f).ok()?.1.as_dict().ok()?.get(b"T").ok().map(untext)).collect();
-    let base = if name.trim().is_empty() { match kind { Field::Check => "Checkbox", Field::Choice => "List", _ => "Text" } } else { name.trim() };
+    let base = if name.trim().is_empty() { match kind { Field::Check => "Checkbox", Field::Choice => "List", Field::Radio => "Choice", _ => "Text" } } else { name.trim() };
+    let group = fields.iter().filter_map(|f| f.as_reference().ok()).find(|f| kind == Field::Radio && doc.get_dictionary(*f).is_ok_and(|d| d.get(b"T").map(untext).is_ok_and(|t| t == base) && d.get(b"Ff").and_then(|f| f.as_i64()).unwrap_or(0) & (1 << 15) != 0));
     let name = (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") }).find(|n| !taken.contains(n)).unwrap();
     // Fonts the viewer needs to draw answers
     let helv = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
@@ -105,6 +114,45 @@ pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str
             f.set("DA", text("/ZaDb 0 Tf 0 g"));
             f.set("AP", dictionary! { "N" => dictionary! { "Yes" => on, "Off" => off } });
         }
+        Field::Radio => {
+            let z = w.min(h) - 1.5;
+            let ring = |z: f64| {
+                let (cx, cy, q, k) = (w / 2., h / 2., z / 2., z / 2. * 0.5523);
+                format!("{:.2} {cy:.2} m {:.2} {:.2} {:.2} {:.2} {cx:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {cy:.2} c {:.2} {:.2} {:.2} {:.2} {cx:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {cy:.2} c ",
+                    cx + q, cx + q, cy + k, cx + k, cy + q, cy + q, cx - k, cy + q, cx - q, cy + k, cx - q, cx - q, cy - k, cx - k, cy - q, cy - q, cx + k, cy - q, cx + q, cy - k, cx + q)
+            };
+            let edge = format!("0.55 0.6 0.65 RG 1 w {}s", ring(z));
+            let on = ap(doc, format!("{edge} 0 g {}f", ring(z * 0.5)));
+            let off = ap(doc, edge);
+            let kids = group.and_then(|g| doc.get_dictionary(g).ok()?.get(b"Kids").ok()?.as_array().ok().cloned()).unwrap_or_default();
+            let want: String = options.first().map(|o| o.trim()).unwrap_or("").chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+            let used: Vec<Vec<u8>> = kids.iter().filter_map(|k| Some(doc.get_dictionary(k.as_reference().ok()?).ok()?.get(b"AP").ok()?.as_dict().ok()?.get(b"N").ok()?.as_dict().ok()?.iter().map(|x| x.0.clone()).collect::<Vec<_>>())).flatten().collect();
+            let want = if want.is_empty() || want == "Off" { format!("Choice{}", kids.len() + 1) } else { want };
+            let value = (1..).map(|n| if n == 1 { want.clone() } else { format!("{want}_{n}") }).find(|v| !used.contains(&v.as_bytes().to_vec())).unwrap();
+            let mut states = dictionary! { "Off" => off };
+            states.set(value, on);
+            f.remove(b"T");
+            f.set("AS", "Off");
+            f.set("AP", dictionary! { "N" => states });
+            f.set("MK", dictionary! { "CA" => text("l"), "BC" => vec![Object::Real(0.55), Object::Real(0.6), Object::Real(0.65)] });
+            f.set("DA", text("/ZaDb 0 Tf 0 g"));
+            let parent = match group {
+                Some(g) => g,
+                None => {
+                    let g = doc.add_object(dictionary! { "FT" => "Btn", "T" => text(&name), "Ff" => (1 << 15) | (1 << 14), "V" => "Off", "Kids" => Vec::<Object>::new() });
+                    fields.push(g.into());
+                    g
+                }
+            };
+            f.set("Parent", parent);
+            let id = add_annot(doc, i, f)?;
+            let p = doc.get_object_mut(parent)?.as_dict_mut()?;
+            p.set("Kids", kids.into_iter().chain([id.into()]).collect::<Vec<Object>>());
+            if rules.required {
+                p.set("Ff", (1 << 15) | (1 << 14) | 2);
+            }
+            return finish(doc, form, fields, dr);
+        }
         _ => {
             f.set("FT", if kind == Field::Choice { "Ch" } else { "Tx" });
             f.set("DA", text(&format!("/Helv {:.1} Tf 0 g", if kind == Field::Multiline { 11. } else { size })));
@@ -119,8 +167,29 @@ pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str
             }
         }
     }
+    let flag = |f: &mut Dictionary, bit: i64| {
+        let old = f.get(b"Ff").and_then(|f| f.as_i64()).unwrap_or(0);
+        f.set("Ff", old | bit);
+    };
+    if rules.required {
+        flag(&mut f, 2);
+    }
+    if let Some((how, of)) = rules.calc {
+        let q: Vec<String> = of.iter().map(|o| serde_json::to_string(o).unwrap()).collect();
+        flag(&mut f, 1);
+        f.set("Q", 2);
+        f.set("AA", dictionary! { "C" => dictionary! { "S" => "JavaScript", "JS" => text(&format!("AFSimple_Calculate(\"{how}\", new Array({}));", q.join(", "))) } });
+    }
     let id = add_annot(doc, i, f)?;
     fields.push(id.into());
+    if rules.calc.is_some() {
+        let mut co = doc.get_dictionary(form)?.get(b"CO").and_then(|c| doc.dereference(c)).and_then(|c| c.1.as_array()).cloned().unwrap_or_default();
+        co.push(id.into());
+        doc.get_object_mut(form)?.as_dict_mut()?.set("CO", co);
+    }
+    finish(doc, form, fields, dr)
+}
+fn finish(doc: &mut Document, form: ObjectId, fields: Vec<Object>, dr: Dictionary) -> Result<()> {
     let fd = doc.get_object_mut(form)?.as_dict_mut()?;
     fd.set("Fields", fields);
     fd.set("DR", dr);
@@ -128,6 +197,308 @@ pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str
         fd.set("DA", text("/Helv 0 Tf 0 g"));
     }
     Ok(())
+}
+
+pub struct FieldInfo {
+    pub name: String,
+    pub id: ObjectId,
+    /// Tx, Ch, Btn or Sig
+    pub kind: Vec<u8>,
+    pub flags: i64,
+    pub value: String,
+}
+/// Every fillable field with its full name.
+pub fn fields(doc: &Document) -> Vec<FieldInfo> {
+    fn walk(doc: &Document, o: &Object, above: (&str, &[u8], i64, &str), depth: usize, out: &mut Vec<FieldInfo>) {
+        let Some((id, d)) = o.as_reference().ok().and_then(|r| Some((r, doc.get_dictionary(r).ok()?))) else { return };
+        let own = d.get(b"T").map(untext).ok();
+        let name = match &own {
+            Some(t) if above.0.is_empty() => t.clone(),
+            Some(t) => format!("{}.{t}", above.0),
+            None => above.0.to_string(),
+        };
+        let kind = d.get(b"FT").and_then(|f| f.as_name()).unwrap_or(above.1);
+        let flags = d.get(b"Ff").and_then(|f| f.as_i64()).unwrap_or(above.2);
+        let value = match d.get(b"V").and_then(|v| doc.dereference(v)).map(|v| v.1) {
+            Ok(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
+            Ok(Object::Array(a)) => a.first().map(untext).unwrap_or_default(),
+            Ok(Object::Stream(s)) => s.decompressed_content().map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default(),
+            Ok(v) => untext(v),
+            Err(_) => above.3.to_string(),
+        };
+        let kids = d.get(b"Kids").and_then(|k| doc.dereference(k)).and_then(|k| k.1.as_array()).cloned().unwrap_or_default();
+        // Nameless children are just copies of the box.
+        let inner: Vec<&Object> = kids.iter().filter(|k| k.as_reference().ok().and_then(|k| doc.get_dictionary(k).ok()).is_some_and(|k| k.has(b"T"))).collect();
+        if inner.is_empty() || depth > 16 {
+            out.push(FieldInfo { name, id, kind: kind.to_vec(), flags, value });
+        } else {
+            inner.iter().for_each(|k| walk(doc, k, (&name, kind, flags, &value), depth + 1, out));
+        }
+    }
+    let mut v = vec![];
+    if let Some(f) = doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")) {
+        if let Ok((_, Object::Array(a))) = f.get(b"Fields").and_then(|f| doc.dereference(f)) {
+            a.iter().for_each(|f| walk(doc, f, ("", b"", 0, ""), 0, &mut v));
+        }
+    }
+    v
+}
+/// Required fields that are still empty
+pub fn unanswered(doc: &Document) -> Vec<String> {
+    fields(doc).into_iter().filter(|f| f.flags & 2 != 0 && f.flags & 1 == 0 && f.kind != b"Sig" && (f.value.trim().is_empty() || (f.kind == b"Btn" && f.value == "Off"))).map(|f| f.name).collect()
+}
+/// Work out calculated fields (the standard sum, product, average, smallest, largest).
+/// Returns true if any answer changed.
+pub fn recalc(doc: &mut Document) -> Result<bool> {
+    let Some(form) = doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).cloned() else { return Ok(false) };
+    let order = form.get(b"CO").and_then(|c| doc.dereference(c)).and_then(|c| c.1.as_array()).cloned().unwrap_or_default();
+    if order.is_empty() {
+        return Ok(false);
+    }
+    let ask = regex_lite::Regex::new(r#"^\s*AFSimple_Calculate\s*\(\s*["'](\w+)["']\s*,\s*(?:new\s+Array\s*\(|\[)?([^\])]*)[\])]+\s*;?\s*$"#).unwrap();
+    let word = regex_lite::Regex::new(r#""((?:[^"\\]|\\.)*)"|'([^']*)'"#).unwrap();
+    let mut all = fields(doc);
+    let mut changed = false;
+    for c in order.iter().filter_map(|c| c.as_reference().ok()) {
+        let js = (|| {
+            let a = dict(doc, dict(doc, doc.get_dictionary(c).ok()?, b"AA")?, b"C")?;
+            Some(match doc.dereference(a.get(b"JS").ok()?).ok()?.1 {
+                Object::Stream(s) => String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned(),
+                o => untext(o),
+            })
+        })();
+        let Some(js) = js else { continue };
+        let Some(m) = ask.captures(&js) else { continue };
+        let names: Vec<String> = word.captures_iter(&m[2]).flat_map(|w| match (w.get(1), w.get(2)) {
+            (Some(a), _) => serde_json::from_str::<String>(&format!("\"{}\"", a.as_str())).unwrap_or_default(),
+            (_, Some(b)) => b.as_str().to_string(),
+            _ => String::new(),
+        }.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>()).collect();
+        // Naming a group means everything in it.
+        let v: Vec<f64> = all.iter().filter(|f| f.id != c && names.iter().any(|n| f.name == *n || f.name.starts_with(&format!("{n}.")))).map(|f| number(&f.value)).collect();
+        let r = match &m[1] {
+            "SUM" => v.iter().sum(),
+            "PRD" => if v.is_empty() { 0. } else { v.iter().product() },
+            "AVG" => if v.is_empty() { 0. } else { v.iter().sum::<f64>() / v.len() as f64 },
+            "MIN" => v.iter().copied().reduce(f64::min).unwrap_or(0.),
+            "MAX" => v.iter().copied().reduce(f64::max).unwrap_or(0.),
+            _ => continue,
+        };
+        // Money and the like: no stray digits from binary fractions, none cut off either
+        let s = format!("{:.6}", r + 0.);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        let s = if s == "-0" { "0" } else { s };
+        let s = match s.split_once('.') { Some((a, b)) if b.len() == 1 => format!("{a}.{b}0"), _ => s.to_string() };
+        let Some(f) = all.iter_mut().find(|f| f.id == c) else { continue };
+        if number(&f.value) == number(&s) && !f.value.is_empty() {
+            continue;
+        }
+        f.value = s.clone();
+        answer(doc, c, &s, &form)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+/// "$1,234.50" to 1234.5, and "1.234,50" too
+fn number(s: &str) -> f64 {
+    let neg = s.trim_start().starts_with('(');
+    let t: String = s.chars().filter(|c| c.is_ascii_digit() || ".,-".contains(*c)).collect();
+    let comma_last = t.rfind(',') > t.rfind('.');
+    let one_comma = t.matches(',').count() == 1 && t.rfind(',').is_some_and(|p| t.len() - p != 4);
+    let t = if comma_last && (one_comma || t.contains('.')) { t.replace('.', "").replace(',', ".") } else { t.replace(',', "") };
+    let n = t.parse().unwrap_or(0.);
+    if neg { -n } else { n }
+}
+/// Write a short plain answer into a text field and draw it.
+fn answer(doc: &mut Document, id: ObjectId, s: &str, form: &Dictionary) -> Result<()> {
+    let f = doc.get_dictionary(id)?.clone();
+    let boxes: Vec<ObjectId> = match f.get(b"Kids").and_then(|k| doc.dereference(k)).and_then(|k| k.1.as_array()) {
+        Ok(k) => k.iter().filter_map(|k| k.as_reference().ok()).collect(),
+        Err(_) => vec![id],
+    };
+    let dr = dict(doc, form, b"DR").cloned().unwrap_or_default();
+    doc.get_object_mut(id)?.as_dict_mut()?.set("V", text(s));
+    for b in boxes {
+        let w = doc.get_dictionary(b)?.clone();
+        let own = |k: &[u8]| w.get(k).or_else(|_| f.get(k)).cloned().ok();
+        let nums = |o: &Object| o.as_array().map(|a| a.iter().filter_map(|n| n.as_float().ok().map(|n| n as f64)).collect::<Vec<_>>()).unwrap_or_default();
+        let r = own(b"Rect").map(|r| nums(&r)).filter(|r| r.len() == 4).map(|r| Rect::new(r[0], r[1], r[2], r[3])).unwrap_or_default();
+        let (w_, h) = (r.w(), r.h());
+        let da = own(b"DA").or_else(|| form.get(b"DA").cloned().ok()).map(|d| untext(&d)).unwrap_or_else(|| "/Helv 0 Tf 0 g".into());
+        let mut words: Vec<String> = da.split_whitespace().map(String::from).collect();
+        let mut size = 10.;
+        if let Some(p) = words.iter().position(|x| x == "Tf").filter(|p| *p > 0) {
+            size = words[p - 1].parse().unwrap_or(0.);
+            if size <= 0. {
+                size = (h * 0.62).clamp(4., 12.);
+            }
+            words[p - 1] = format!("{size:.1}");
+        }
+        let long = s.chars().map(|c| match c { '.' | ',' => 0.278, '-' => 0.333, _ => 0.556 }).sum::<f64>() * size;
+        let x = match own(b"Q").and_then(|q| q.as_i64().ok()) { Some(1) => (w_ - long) / 2., Some(2) => w_ - long - 3., _ => 3. };
+        let mk = dict(doc, &w, b"MK").cloned().unwrap_or_default();
+        let paint = |k: &[u8], ops: [&str; 3]| {
+            let c = mk.get(k).map(nums).unwrap_or_default();
+            let op = match c.len() { 1 => ops[0], 3 => ops[1], 4 => ops[2], _ => return None };
+            Some(format!("{} {op}", c.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ")))
+        };
+        let back = paint(b"BG", ["g", "rg", "k"]).map(|c| format!("q {c} 0 0 {w_:.2} {h:.2} re f Q ")).unwrap_or_default();
+        let edge = paint(b"BC", ["G", "RG", "K"]).map(|c| format!("q {c} 1 w 0.5 0.5 {:.2} {:.2} re S Q ", w_ - 1., h - 1.)).unwrap_or_default();
+        let body = format!("{back}{edge}/Tx BMC q 1 1 {:.2} {:.2} re W n BT {} {x:.2} {:.2} Td ({s}) Tj ET Q EMC", w_ - 2., h - 2., words.join(" "), (h - size * 0.72) / 2.);
+        let n = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), Object::Real(w_ as f32), Object::Real(h as f32)], "Resources" => dr.clone() }, body.into_bytes()));
+        doc.get_object_mut(b)?.as_dict_mut()?.set("AP", dictionary! { "N" => n });
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------- comments
+
+pub const WIN_EXTRA: [(char, u8); 27] = [('€', 0x80), ('‚', 0x82), ('ƒ', 0x83), ('„', 0x84), ('…', 0x85), ('†', 0x86), ('‡', 0x87), ('ˆ', 0x88), ('‰', 0x89), ('Š', 0x8a), ('‹', 0x8b), ('Œ', 0x8c), ('Ž', 0x8e), ('‘', 0x91), ('’', 0x92), ('“', 0x93), ('”', 0x94), ('•', 0x95), ('–', 0x96), ('—', 0x97), ('˜', 0x98), ('™', 0x99), ('š', 0x9a), ('›', 0x9b), ('œ', 0x9c), ('ž', 0x9e), ('Ÿ', 0x9f)];
+fn winansi(s: &str) -> Result<String> {
+    s.chars().map(|c| match c {
+        '(' | ')' | '\\' => Ok(format!("\\{c}")),
+        ' '..='~' => Ok(c.to_string()),
+        '\u{a1}'..='\u{ff}' => Ok(format!("\\{:03o}", c as u32)),
+        _ => WIN_EXTRA.iter().find(|x| x.0 == c).map(|x| format!("\\{:03o}", x.1)).ok_or_else(|| anyhow!("“{c}” can’t be used in a text box. Use the Text tool in Edit for other alphabets.")),
+    }).collect()
+}
+pub fn stamp() -> String {
+    let c = crate::cert::civil(crate::cert::now());
+    format!("D:{:04}{:02}{:02}{:02}{:02}{:02}Z", c.0, c.1, c.2, c.3, c.4, c.5)
+}
+/// Ids of a page's comments and fields, in order; each gets an object of its own.
+fn annot_ids(doc: &mut Document, i: usize) -> Result<Vec<ObjectId>> {
+    let pid = page_id(doc, i)?;
+    let mut list = match doc.get_dictionary(pid)?.get(b"Annots").cloned() {
+        Ok(o) => doc.dereference(&o)?.1.as_array().cloned().unwrap_or_default(),
+        Err(_) => vec![],
+    };
+    for o in &mut list {
+        if o.as_reference().is_err() {
+            *o = doc.add_object(std::mem::replace(o, Object::Null)).into();
+        }
+    }
+    doc.get_object_mut(pid)?.as_dict_mut()?.set("Annots", list.clone());
+    Ok(list.iter().filter_map(|o| o.as_reference().ok()).collect())
+}
+pub fn reply(doc: &mut Document, i: usize, index: usize, said: &str, author: &str) -> Result<()> {
+    let to = *annot_ids(doc, i)?.get(index).ok_or_else(|| anyhow!("That comment is gone."))?;
+    let r = doc.get_dictionary(to)?.get(b"Rect")?.clone();
+    let mut a = dictionary! { "Type" => "Annot", "Subtype" => "Text", "Rect" => r, "F" => 28, "Contents" => text(said), "IRT" => to, "RT" => "R", "M" => text(&stamp()), "CreationDate" => text(&stamp()) };
+    if !author.is_empty() {
+        a.set("T", text(author));
+    }
+    add_annot(doc, i, a).map(|_| ())
+}
+/// A text box as drawn: everything in view space, with lines already broken.
+pub struct TextBox {
+    pub area: Rect,
+    pub tip: Option<Pt>,
+    pub text: String,
+    pub lines: Vec<String>,
+    pub size: f64,
+    pub color: [u8; 3],
+}
+/// Add a text box, or redraw number `index`. `view` is the page-to-view matrix.
+pub fn text_box(doc: &mut Document, i: usize, index: Option<usize>, t: &TextBox, view: &Mat, author: &str) -> Result<()> {
+    let inv = view.inv();
+    let all = match t.tip {
+        Some(p) => t.area.union(&Rect::new(p.x, p.y, p.x, p.y)).grow(6.),
+        None => t.area,
+    };
+    // Drawing space: the displayed box with y up
+    let put = |p: Pt| (p.x - all.x0, all.y1 - p.y);
+    let c = t.color.map(|c| c as f64 / 255.);
+    let rgb = format!("{:.3} {:.3} {:.3}", c[0], c[1], c[2]);
+    let (x, y) = put(pt(t.area.x0, t.area.y1));
+    let mut body = format!("{rgb} RG {rgb} rg 1 w 1 j ");
+    let mut line = vec![];
+    if let Some(tip) = t.tip {
+        let a = &t.area;
+        let cx = (a.x0 + a.x1) / 2.;
+        let cy = (a.y0 + a.y1) / 2.;
+        // Leave from the side that faces the tip.
+        let from = [pt(a.x0, cy), pt(a.x1, cy), pt(cx, a.y0), pt(cx, a.y1)].into_iter().min_by(|p, q| (p.x - tip.x).hypot(p.y - tip.y).total_cmp(&(q.x - tip.x).hypot(q.y - tip.y))).unwrap();
+        let ((ax, ay), (bx, by)) = (put(from), put(tip));
+        let len = (bx - ax).hypot(by - ay).max(0.01);
+        let (ux, uy) = ((bx - ax) / len, (by - ay) / len);
+        body += &format!("{ax:.2} {ay:.2} m {:.2} {:.2} l S {bx:.2} {by:.2} m {:.2} {:.2} l {:.2} {:.2} l f ", bx - ux * 6., by - uy * 6., bx - ux * 8. - uy * 3.2, by - uy * 8. + ux * 3.2, bx - ux * 8. + uy * 3.2, by - uy * 8. - ux * 3.2);
+        line = [tip, from].iter().map(|p| inv.apply(*p)).flat_map(|p| [Object::Real(p.x as f32), Object::Real(p.y as f32)]).collect();
+    }
+    body += &format!("q 1 g {:.2} {:.2} {:.2} {:.2} re B Q q {x:.2} {y:.2} {:.2} {:.2} re W n BT /Helv {:.2} Tf {rgb} rg {:.2} TL {:.2} {:.2} Td ", x + 0.5, y + 0.5, t.area.w() - 1., t.area.h() - 1., t.area.w(), t.area.h(), t.size, t.size * 1.2, x + 4., y + t.area.h() - 4. - t.size * 0.93);
+    for l in &t.lines {
+        body += &format!("({}) Tj T* ", winansi(l)?);
+    }
+    body += "ET Q";
+    let helv = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let turn = Mat::new(1., 0., 0., -1., 0., 0.).then(&Mat { e: 0., f: 0., ..inv });
+    let n = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), Object::Real(all.w() as f32), Object::Real(all.h() as f32)],
+        "Matrix" => [turn.a, turn.b, turn.c, turn.d, 0., 0.].iter().map(|v| Object::Real(*v as f32)).collect::<Vec<_>>(), "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv } } }, body.into_bytes()));
+    let (outer, inner) = (inv.rect(&all), inv.rect(&t.area));
+    let id = match index {
+        Some(k) => Some(*annot_ids(doc, i)?.get(k).ok_or_else(|| anyhow!("That text box is gone."))?),
+        None => None,
+    };
+    let mut a = match id {
+        Some(id) => doc.get_dictionary(id)?.clone(),
+        None => dictionary! { "Type" => "Annot", "Subtype" => "FreeText", "F" => 4, "CreationDate" => text(&stamp()) },
+    };
+    // Formatted copies of the old words would win over the new ones.
+    for k in [&b"RC"[..], b"DS", b"CL", b"RD", b"LE"] {
+        a.remove(k);
+    }
+    a.set("Rect", rect(&outer));
+    a.set("Contents", text(&t.text));
+    a.set("DA", text(&format!("{rgb} rg /Helv {:.1} Tf", t.size)));
+    a.set("C", vec![1.into(), 1.into(), 1.into()]);
+    a.set("BS", dictionary! { "W" => 1, "S" => "S" });
+    a.set("M", text(&stamp()));
+    a.set("AP", dictionary! { "N" => n });
+    if !author.is_empty() && !a.has(b"T") {
+        a.set("T", text(author));
+    }
+    if t.tip.is_some() {
+        a.set("IT", "FreeTextCallout");
+        a.set("CL", line);
+        a.set("LE", "ClosedArrow");
+        a.set("RD", [inner.x0 - outer.x0, inner.y0 - outer.y0, outer.x1 - inner.x1, outer.y1 - inner.y1].iter().map(|v| Object::Real(*v as f32)).collect::<Vec<_>>());
+    }
+    match id {
+        Some(id) => doc.set_object(id, a),
+        None => {
+            add_annot(doc, i, a)?;
+        }
+    }
+    Ok(())
+}
+/// Read a text box back: its area, pointer tip, words, size and colour.
+pub fn read_box(doc: &mut Document, i: usize, index: usize, view: &Mat) -> Result<TextBox> {
+    let id = *annot_ids(doc, i)?.get(index).ok_or_else(|| anyhow!("That text box is gone."))?;
+    let d = doc.get_dictionary(id)?;
+    let nums = |k: &[u8]| d.get(k).and_then(|o| doc.dereference(o)).and_then(|o| o.1.as_array()).map(|a| a.iter().filter_map(|n| n.as_float().ok().map(|n| n as f64)).collect::<Vec<_>>()).unwrap_or_default();
+    let r = nums(b"Rect");
+    if r.len() != 4 {
+        bail!("That text box could not be read.");
+    }
+    let mut area = Rect::new(r[0], r[1], r[2], r[3]);
+    let rd = nums(b"RD");
+    if rd.len() == 4 {
+        area = Rect::new(area.x0 + rd[0], area.y0 + rd[1], area.x1 - rd[2], area.y1 - rd[3]);
+    }
+    let cl = nums(b"CL");
+    let da = d.get(b"DA").map(untext).unwrap_or_default();
+    let w: Vec<&str> = da.split_whitespace().collect();
+    let before = |op: &str, n: usize| w.iter().position(|x| *x == op).filter(|p| *p >= n).map(|p| w[p - n..p].iter().map(|x| x.parse::<f64>().unwrap_or(0.)).collect::<Vec<_>>());
+    let color = before("rg", 3).or_else(|| before("g", 1).map(|g| vec![g[0]; 3])).unwrap_or(vec![0.; 3]);
+    let said = d.get(b"Contents").and_then(|o| doc.dereference(o)).map(|o| untext(o.1)).unwrap_or_default();
+    Ok(TextBox {
+        area: view.rect(&area),
+        tip: (cl.len() >= 4).then(|| view.apply(pt(cl[0], cl[1]))),
+        text: said.replace("\r\n", "\n").replace('\r', "\n"),
+        lines: vec![],
+        size: before("Tf", 1).map(|s| s[0]).filter(|s| *s > 0.).unwrap_or(12.),
+        color: [0, 1, 2].map(|k| (color[k] * 255.).round() as u8),
+    })
 }
 
 pub enum Target {
@@ -213,6 +584,26 @@ pub fn add_bookmark(doc: &mut Document, after: Option<usize>, title: &str, page:
     let at = prev.and_then(|p| kids.iter().position(|k| *k == p)).map(|p| p + 1).unwrap_or(kids.len());
     kids.insert(at, id);
     relink(doc, parent, &kids)
+}
+/// One bookmark at the end for a joined file, holding that file's own bookmarks.
+pub fn append_outline(doc: &mut Document, title: &str, page: ObjectId, inner: Option<ObjectId>) -> Result<()> {
+    let root = catalog_part(doc, "Outlines", dictionary! { "Type" => "Outlines" })?;
+    let mut top = siblings(&marks(doc), root);
+    let id = doc.add_object(dictionary! { "Title" => text(title), "Dest" => vec![page.into(), "Fit".into()] });
+    let mut kids = vec![];
+    let mut cur = inner.and_then(|o| doc.get_dictionary(o).ok()?.get(b"First").ok()?.as_reference().ok());
+    while let Some(c) = cur.filter(|c| !kids.contains(c) && kids.len() < 5000) {
+        kids.push(c);
+        cur = doc.get_dictionary(c).ok().and_then(|d| d.get(b"Next").ok()?.as_reference().ok());
+    }
+    kids.retain(|k| doc.get_dictionary(*k).is_ok());
+    relink(doc, id, &kids)?;
+    if !kids.is_empty() {
+        // Closed until clicked
+        doc.get_object_mut(id)?.as_dict_mut()?.set("Count", -(kids.len() as i64));
+    }
+    top.push(id);
+    relink(doc, root, &top)
 }
 pub fn rename_bookmark(doc: &mut Document, n: usize, title: &str) -> Result<()> {
     let id = marks(doc).get(n).ok_or_else(|| anyhow!("That bookmark is gone."))?.0;

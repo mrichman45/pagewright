@@ -38,7 +38,7 @@ pub struct Page {
     pub images: Vec<Range<usize>>,
     depth: i32,
     min_depth: i32,
-    id: ObjectId,
+    pub id: ObjectId,
     fonts: Dictionary,
 }
 
@@ -360,8 +360,9 @@ impl Page {
         for (n, m) in &ch.images {
             let r = self.images[*n].clone();
             let v = match m {
-                Some(m) => [format!("q {} cm ", mat(m)).into_bytes(), self.src[r.clone()].to_vec(), b" Q".to_vec()].concat(),
-                None => vec![],
+                Pic::Move(m) => [format!("q {} cm ", mat(m)).into_bytes(), self.src[r.clone()].to_vec(), b" Q".to_vec()].concat(),
+                Pic::Swap(name, m) => format!("q {} cm /{name} Do Q", mat(m)).into_bytes(),
+                Pic::Delete => vec![],
             };
             edits.push((r, v));
         }
@@ -423,11 +424,17 @@ pub struct Draw {
     /// Ignore the original letter and word spacing
     pub plain: bool,
 }
+/// What to do with a picture; matrices apply before the current one.
+pub enum Pic {
+    Move(Mat),
+    /// Draw this resource instead
+    Swap(String, Mat),
+    Delete,
+}
 #[derive(Default)]
 pub struct Changes {
     pub blank: HashSet<usize>,
-    /// Move by this matrix (applied before the current one), or delete
-    pub images: Vec<(usize, Option<Mat>)>,
+    pub images: Vec<(usize, Pic)>,
     pub draw: Vec<Draw>,
     /// Areas (as displayed) that are expected to look different
     pub touched: Vec<Rect>,
@@ -455,7 +462,7 @@ pub fn check(ok: bool) -> Result<()> {
 
 /// Copy each layer page's drawing onto a page of `doc`, over or under what is there.
 /// `pairs` is (target page, layer page), both zero-based.
-pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], behind: bool) -> Result<()> {
+pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], behind: bool, kind: Option<&str>) -> Result<()> {
     let first = doc.max_id;
     layer.renumber_objects_with(doc.max_id + 1);
     doc.max_id = layer.max_id;
@@ -482,7 +489,8 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
                 subs.push((k.clone(), d.clone()));
             }
         }
-        let mut out = b"q ".to_vec();
+        let mut out = kind.map(layer_start).unwrap_or_default();
+        out.extend(b"q ");
         let mut i = skip(&raw, 0);
         while i < raw.len() {
             let e = object_end(&raw, i).ok_or_else(|| anyhow!("Bad layer."))?;
@@ -497,6 +505,9 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
             i = skip(&raw, e);
         }
         out.extend(b"Q\n");
+        if kind.is_some() {
+            out.extend(LAYER_END);
+        }
         jobs.push((tid, out, subs, tag));
     }
     let skip_ids: HashSet<ObjectId> = from.values().copied().collect();
@@ -509,18 +520,7 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
         }
     }
     for (tid, out, subs, tag) in jobs {
-        // Resources may be shared with other pages, so this page gets its own copy.
-        let mut res = Dictionary::new();
-        let mut cur = Some(tid);
-        for _ in 0..32 {
-            let Some(c) = cur else { break };
-            let d = doc.get_dictionary(c)?;
-            if let Ok(r) = d.get(b"Resources").and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()) {
-                res = r.clone();
-                break;
-            }
-            cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
-        }
+        let mut res = resources(doc, tid)?;
         for (k, add) in subs {
             let mut d = res.get(&k).and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()).cloned().unwrap_or_default();
             for (n, v) in add.iter() {
@@ -530,20 +530,30 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
         }
         let old = doc.get_page_contents(tid);
         // Unbalanced pages would otherwise leak their coordinate system into ours.
-        let (mut open, mut close) = (b"q\n".to_vec(), b"\nQ\n".to_vec());
+        let (mut open, mut close) = ([OPEN, b"q\n"].concat(), [b"\n", CLOSE, b"Q\n"].concat());
+        let mut fenced = false;
         if let Ok(p) = Page::read(doc, tid) {
-            open = b"q ".repeat((1 - p.min_depth) as usize);
-            close = b" Q".repeat((1 - p.min_depth + p.depth).max(0) as usize);
-            close.push(b'\n');
+            open = [OPEN, &b"q ".repeat((1 - p.min_depth) as usize)].concat();
+            close = [b"\n", CLOSE, &b" Q".repeat((1 - p.min_depth + p.depth).max(0) as usize), b"\n"].concat();
+            // Updating a header over and over should not pile up more of these.
+            let parts: Vec<Vec<u8>> = old.iter().map(|o| stream(doc, *o).unwrap_or_default()).collect();
+            let outside = |v: &[Vec<u8>]| v.iter().all(|p| p.starts_with(LAYER));
+            if let (Some(a), Some(b)) = (parts.iter().position(|p| p.starts_with(OPEN)), parts.iter().rposition(|p| p[p.len().min(1)..].starts_with(CLOSE))) {
+                fenced = a < b && outside(&parts[..a]) && outside(&parts[b + 1..]) && p.depth == 0 && p.min_depth == 0;
+            }
         }
         let mut add = |b: Vec<u8>| Object::Reference(doc.add_object(Stream::new(Dictionary::new(), b)));
         let mut list = vec![];
         if behind {
             list.push(add(out.clone()));
         }
-        list.push(add(open));
+        if !fenced {
+            list.push(add(open));
+        }
         list.extend(old.into_iter().map(Object::Reference));
-        list.push(add(close));
+        if !fenced {
+            list.push(add(close));
+        }
         if !behind {
             list.push(add(out));
         }
@@ -552,4 +562,93 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
         page.set("Resources", res);
     }
     Ok(())
+}
+
+const OPEN: &[u8] = b"%pwopen\n";
+const CLOSE: &[u8] = b"%pwclose\n";
+const LAYER: &[u8] = b"/Artifact <</Type /Pagination /PWLayer /";
+const LAYER_END: &[u8] = b"EMC %pwend\n";
+fn layer_start(kind: &str) -> Vec<u8> {
+    [LAYER, kind.as_bytes(), b">> BDC\n"].concat()
+}
+fn stream(doc: &Document, id: ObjectId) -> Result<Vec<u8>> {
+    let s = doc.get_object(id)?.as_stream()?;
+    Ok(if s.dict.has(b"Filter") { s.decompressed_content()? } else { s.content.clone() })
+}
+/// A page's resources, which it may inherit or share with other pages.
+fn resources(doc: &Document, page: ObjectId) -> Result<Dictionary> {
+    let mut cur = Some(page);
+    for _ in 0..32 {
+        let Some(c) = cur else { break };
+        let d = doc.get_dictionary(c)?;
+        if let Ok(r) = d.get(b"Resources").and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()) {
+            return Ok(r.clone());
+        }
+        cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
+    }
+    Ok(Dictionary::new())
+}
+/// Name a new resource on this page only.
+pub fn own_resource(doc: &mut Document, page: ObjectId, class: &str, name: &str, id: ObjectId) -> Result<()> {
+    let mut res = resources(doc, page)?;
+    let mut d = res.get(class.as_bytes()).and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()).cloned().unwrap_or_default();
+    d.set(name, id);
+    res.set(class, d);
+    doc.get_object_mut(page)?.as_dict_mut()?.set("Resources", res);
+    Ok(())
+}
+/// Remove every layer of this kind that Pagewright added, with the fonts only it used.
+pub fn strip(doc: &mut Document, kind: &str) -> Result<bool> {
+    let find = |h: &[u8], n: &[u8], from: usize| h.get(from..).and_then(|h| h.windows(n.len()).position(|w| w == n)).map(|p| p + from);
+    let start = layer_start(kind);
+    let names = |b: &[u8]| -> HashSet<Vec<u8>> { b.split(|c| *c == b'/').skip(1).map(|w| w[..w.iter().position(|c| !c.is_ascii_alphanumeric()).unwrap_or(w.len())].to_vec()).filter(|w| w.starts_with(b"Pw")).collect() };
+    let mut had = false;
+    // Copied pages can share streams, so remember what was cut from each.
+    let mut done: HashMap<ObjectId, (HashSet<Vec<u8>>, bool)> = HashMap::new();
+    for page in doc.get_pages().into_values().collect::<Vec<_>>() {
+        let list = doc.get_page_contents(page);
+        let mut cut = HashSet::new();
+        for id in &list {
+            if !done.contains_key(id) {
+                let Ok(mut b) = stream(doc, *id) else { continue };
+                let mut mine = HashSet::new();
+                let mut empty = false;
+                while let Some(a) = find(&b, &start, 0) {
+                    let Some(e) = find(&b, LAYER_END, a) else { break };
+                    mine.extend(names(&b[a..e]));
+                    b.drain(a..e + LAYER_END.len());
+                    empty = b.iter().all(|c| c.is_ascii_whitespace());
+                    had = true;
+                }
+                if !mine.is_empty() || empty {
+                    doc.set_object(*id, Stream::new(Dictionary::new(), b));
+                }
+                done.insert(*id, (mine, empty));
+            }
+            cut.extend(done[id].0.iter().cloned());
+        }
+        if cut.is_empty() {
+            continue;
+        }
+        let keep: Vec<ObjectId> = list.into_iter().filter(|i| !done.get(i).is_some_and(|d| d.1)).collect();
+        let mut used = HashSet::new();
+        for id in &keep {
+            used.extend(names(&stream(doc, *id).unwrap_or_default()));
+        }
+        let mut res = resources(doc, page)?;
+        for (_, v) in res.iter_mut() {
+            let mut d = match doc.dereference(v) {
+                Ok((_, Object::Dictionary(d))) => d.clone(),
+                _ => continue,
+            };
+            for n in cut.iter().filter(|n| !used.contains(*n)) {
+                d.remove(n);
+            }
+            *v = d.into();
+        }
+        let p = doc.get_object_mut(page)?.as_dict_mut()?;
+        p.set("Resources", res);
+        p.set("Contents", keep.into_iter().map(Object::Reference).collect::<Vec<_>>());
+    }
+    Ok(had)
 }
