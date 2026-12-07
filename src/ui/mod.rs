@@ -6,7 +6,7 @@ pub mod theme;
 use crate::engine::*;
 use crate::geom::*;
 use crate::structure::{self, Field};
-use crate::{ai, cli, print, sign, speech, tools};
+use crate::{cli, print, sign, speech, tools};
 use anyhow::Result;
 use doc::{Act, Armed, DocView, Fit, Mode, Paper, Pens, Sel, Side};
 use egui::{vec2, Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
@@ -82,18 +82,6 @@ enum Tab {
     Protect,
     View,
 }
-#[derive(Default)]
-struct Ask {
-    open: bool,
-    models: Vec<String>,
-    model: String,
-    problem: String,
-    q: String,
-    lang: String,
-    log: Vec<(bool, String)>,
-    rx: Option<mpsc::Receiver<Result<String, String>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
 struct Toast {
     text: String,
     bad: bool,
@@ -119,7 +107,6 @@ pub struct App {
     after_save: Option<u64>,
     quitting: bool,
     tab: Tab,
-    ask: Ask,
     voice: Option<speech::Voice>,
     match_case: bool,
 }
@@ -157,7 +144,7 @@ impl App {
         let mut a = App {
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), image: None, signature },
-            modal: None, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, ask: Ask { lang: "English".into(), ..Default::default() }, voice: None, match_case: false,
+            modal: None, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false,
         };
         if let Err(e) = crate::ffi::init() {
             a.fail(e);
@@ -535,7 +522,6 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.selectable_label(self.ask.open, format!("{}  Ask", ic::SPARKLE)).on_hover_text("Ask questions about this PDF, privately on this computer").clicked() { self.ask.open = !self.ask.open; }
                 if ui.add(egui::Button::new(format!("{}  Find", ic::MAGNIFYING_GLASS)).frame(false)).clicked() { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
             });
         });
@@ -597,73 +583,6 @@ impl App {
             }
         });
         if let Some(m) = set { self.set_mode(m); }
-    }
-
-    fn ask_panel(&mut self, ui: &mut Ui) {
-        while let Some(m) = self.ask.rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            match m {
-                Ok(t) if t.is_empty() => self.ask.rx = None,
-                Ok(t) => if let Some(l) = self.ask.log.last_mut() { l.1 += &t },
-                Err(e) => { self.ask.rx = None; if let Some(l) = self.ask.log.last_mut() { l.1 += &format!("\n{e}") } }
-            }
-        }
-        let muted = theme::muted(ui);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Ask this PDF").font(theme::semibold(16.)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).clicked() { self.ask.open = false; });
-        });
-        if self.ask.models.is_empty() && self.ask.problem.is_empty() {
-            match ai::models() {
-                Ok(m) if m.is_empty() => self.ask.problem = "Ollama is running but has no model yet. In a terminal:\n\nollama pull llama3.2".into(),
-                Ok(m) => { self.ask.model = m[0].clone(); self.ask.models = m; }
-                Err(_) => self.ask.problem = if cfg!(windows) { "This uses Ollama, a free program that runs AI on your own computer. Install it from ollama.com, then in a terminal:\n\nollama pull llama3.2".into() } else { "This uses Ollama, which runs AI on your own computer. On CachyOS or Arch, in a terminal:\n\nsudo pacman -S ollama\nsudo systemctl enable --now ollama\nollama pull llama3.2\n\nWith an NVIDIA card, install ollama-cuda instead for speed.".into() },
-            }
-        }
-        if !self.ask.problem.is_empty() {
-            ui.add(egui::Label::new(&self.ask.problem).selectable(true).wrap());
-            if ui.button("Check again").clicked() { self.ask.problem.clear(); }
-            return;
-        }
-        ui.label(RichText::new("Runs on this computer; nothing is uploaded. It can be wrong, so check the page it names.").color(muted).size(12.));
-        let mut q = None;
-        let busy = self.ask.rx.is_some();
-        egui::ComboBox::from_id_salt("model").selected_text(short(&self.ask.model, 28)).width(230.).show_ui(ui, |ui| for m in self.ask.models.clone() { ui.selectable_value(&mut self.ask.model, m.clone(), m); });
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Summarize").clicked() { q = Some(("Summarize this document".to_string(), "Summarize this document in one short paragraph, then list the key points.".to_string(), false)); }
-                if ui.button("Translate page to").clicked() { let l = self.ask.lang.clone(); q = Some((format!("Translate this page to {l}"), format!("Translate the document text into {l}. Reply with the translation only."), true)); }
-                ui.add(egui::TextEdit::singleline(&mut self.ask.lang).desired_width(80.));
-            });
-            let r = ui.add(egui::TextEdit::multiline(&mut self.ask.q).hint_text("Ask a question").desired_rows(2).desired_width(f32::INFINITY).margin(vec2(8., 6.)));
-            let enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-            if (ui.add(theme::primary("Ask")).clicked() || enter) && !self.ask.q.trim().is_empty() { let t = std::mem::take(&mut self.ask.q).trim().to_string(); q = Some((t.clone(), t, false)); }
-        });
-        if busy && ui.button("Stop").clicked() { self.ask.stop.store(true, std::sync::atomic::Ordering::Relaxed); self.ask.rx = None; }
-        ui.separator();
-        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| for (me, t) in &self.ask.log {
-            if *me { ui.label(RichText::new(t).font(theme::semibold(14.))); } else { ui.add(egui::Label::new(if t.is_empty() && busy { "Thinking…" } else { t }).selectable(true).wrap()); }
-            ui.add_space(4.);
-        });
-        let Some((shown, question, one)) = q else { return };
-        let Some(d) = self.doc() else { return };
-        if !d.pdf.allows(16) { return self.fail("The author of this PDF doesn’t allow copying its text."); }
-        let pages: Vec<String> = if one { vec![d.pdf.text(d.page).unwrap_or_default()] } else { (0..d.sizes.len()).map(|i| d.pdf.text(i).unwrap_or_default()).collect() };
-        if pages.iter().all(|p| p.trim().is_empty()) { return self.fail("There is no text to work with. If this is a scan, run OCR PDF first."); }
-        let (text, used) = ai::context(&pages, &question);
-        let note = if used < pages.len() { format!("{shown} (using the {used} most relevant of {} pages)", pages.len()) } else { shown };
-        self.ask.log.extend([(true, note), (false, String::new())]);
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        (self.ask.rx, self.ask.stop) = (Some(rx), stop.clone());
-        let (model, ctx) = (self.ask.model.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let r = ai::ask(&model, &text, &question, |t| {
-                if !t.is_empty() { let _ = tx.send(Ok(t.into())); ctx.request_repaint(); }
-                !stop.load(std::sync::atomic::Ordering::Relaxed)
-            });
-            let _ = tx.send(r.map(|_| String::new()));
-            ctx.request_repaint();
-        });
     }
 
     /// Options for the current tool, or for whatever is selected.
@@ -1164,7 +1083,6 @@ impl App {
             egui::TopBottomPanel::top("context").frame(bar(4)).show(ctx, |ui| self.context_bar(ui));
             if self.doc().is_some_and(|d| d.search.open) { egui::TopBottomPanel::top("find").frame(bar(5)).show(ctx, |ui| self.find_bar(ui)); }
             egui::TopBottomPanel::bottom("status").frame(bar(3)).show(ctx, |ui| self.status(ui));
-            if self.ask.open { egui::SidePanel::right("ask").frame(bar(8)).resizable(false).exact_width(320.).show(ctx, |ui| self.ask_panel(ui)); }
             let mut acts = vec![];
             let dark = self.dark;
             let a = self.active;

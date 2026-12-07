@@ -25,7 +25,7 @@ Section
   WriteRegStr HKCU "Software\Classes\.pdf\OpenWithProgids" "Pagewright.pdf" ""
   WriteRegStr HKCU "${UN}" "DisplayName" "Pagewright"
   WriteRegStr HKCU "${UN}" "DisplayIcon" "$INSTDIR\pagewright.exe"
-  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.2.0"
+  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.2.1"
   WriteRegStr HKCU "${UN}" "UninstallString" '"$INSTDIR\uninstall.exe"'
 SectionEnd
 Section "Uninstall"

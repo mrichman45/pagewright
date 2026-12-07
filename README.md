@@ -7,7 +7,6 @@ Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 - **Forms and sign:** fill in, create fields, drawn/typed/photo signatures, certificate signatures.
 - **Pages:** reorder, rotate, delete, insert, extract. **Protect:** redact (with a private-info finder), passwords, properties, attachments.
 - **View:** two pages, sepia, night, full-screen presenting, bookmarks, read aloud, snapshot.
-- **Ask:** summaries, translation and questions answered by [Ollama](https://ollama.com) on your own computer. Optional.
 - **30 tools** for merging, splitting, compressing, OCR, converting, signing, stamping and protecting in bulk.
 
 ## Install
