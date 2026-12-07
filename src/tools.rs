@@ -47,7 +47,7 @@ pub const OFFICE_EXT: &[&str] = &["doc", "docx", "odt", "rtf", "txt", "ppt", "pp
 const FONT: Opt = Opt::Font("font", "Font");
 const LOOK: Opt = Opt::Choice("look", "Font style", &[("regular", "Regular"), ("bold", "Bold"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
 const LOOK_BOLD: Opt = Opt::Choice("look", "Font style", &[("bold", "Bold"), ("regular", "Regular"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
-const PAGES: Opt = Opt::Text("pages", "Page range", "", "All pages, or e.g. 1-3, 7, 10-");
+pub const PAGES: Opt = Opt::Text("pages", "Page range", "", "All pages, or e.g. 1-3, 7, 10-");
 const SHEET: Opt = Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("a4", "A4"), ("legal", "Legal"), ("a3", "A3"), ("a5", "A5")]);
 pub const TOOLS: &[Tool] = &[
     Tool { id: "merge", name: "Merge PDF", about: "Join files in any order", group: 0, takes: Takes::Pdfs, opts: &[] },
@@ -127,11 +127,31 @@ pub fn defaults(t: &Tool) -> BTreeMap<String, String> {
 }
 
 /// "1-3, 7, 10-" to zero-based indexes, in the order written. Empty means every page.
+/// A final "even" or "odd" keeps only those page numbers.
 pub fn parse_pages(s: &str, n: usize) -> Result<Vec<usize>> {
-    if s.trim().is_empty() {
-        return Ok((0..n).collect());
+    Ok(parse_subset(s, n)?.0.into_iter().map(|p| p.1).collect())
+}
+/// Split "2-10 even" into the range and its subset word.
+pub fn split_subset(s: &str) -> (&str, &'static str) {
+    let t = s.trim();
+    for k in ["even", "odd"] {
+        if t.len() >= k.len() && t.is_char_boundary(t.len() - k.len()) && t[t.len() - k.len()..].eq_ignore_ascii_case(k) {
+            return (t[..t.len() - k.len()].trim(), k);
+        }
     }
-    Ok(parse_ranges(s, n)?.concat())
+    (t, "")
+}
+/// Kept pages as (place in the whole range, page), and the range's length. Page numbering uses
+/// the place, so even-only numbers run 2, 4, 6 and not 1, 2, 3.
+pub fn parse_subset(s: &str, n: usize) -> Result<(Vec<(usize, usize)>, usize)> {
+    let (range, sub) = split_subset(s);
+    let all: Vec<usize> = if range.is_empty() { (0..n).collect() } else { parse_ranges(range, n)?.concat() };
+    let len = all.len();
+    let v: Vec<(usize, usize)> = all.into_iter().enumerate().filter(|(_, p)| match sub { "even" => p % 2 == 1, "odd" => p % 2 == 0, _ => true }).collect();
+    if v.is_empty() && n > 0 {
+        bail!("There are no {sub} pages in that range.");
+    }
+    Ok((v, len))
 }
 pub fn parse_ranges(s: &str, n: usize) -> Result<Vec<Vec<usize>>> {
     let mut out = vec![];
@@ -507,11 +527,11 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     done.push((format!("{name} watermarked"), "pdf", d.save()?));
                 }
                 "number" => {
-                    let list = pages()?;
+                    let (list, len) = parse_subset(get("pages"), n)?;
                     let (start, st, pos) = (num("start")? as usize, face()?, get("pos"));
-                    let last = start + list.len() - 1;
+                    let last = start + len - 1;
                     let mut labels = vec![];
-                    for (j, i) in list.iter().enumerate() {
+                    for (j, i) in &list {
                         let t = get("format").replace("{n}", &(start + j).to_string()).replace("{t}", &last.to_string());
                         let (w, h) = d.page_size(*i);
                         let half = d.text_width(&t, &st) / 2.;
@@ -532,14 +552,14 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     done.push((format!("{name} signed"), "pdf", v));
                 }
                 "header" => {
-                    let list = pages()?;
+                    let (list, len) = parse_subset(get("pages"), n)?;
                     let (st, first) = (face()?, num("first")? as usize);
                     let (y, mo, da, ..) = crate::cert::civil(crate::cert::now());
                     let mut labels = vec![];
-                    for (j, i) in list.iter().enumerate() {
+                    for (j, i) in &list {
                         let (w, h) = d.page_size(*i);
                         for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
-                            let text = fill_codes(get(pos), first + j, first + list.len() - 1, (y, mo, da), &name, &format!("{bates:0w$}", w = num("digits")? as usize));
+                            let text = fill_codes(get(pos), first + j, first + len - 1, (y, mo, da), &name, &format!("{bates:0w$}", w = num("digits")? as usize));
                             if text.trim().is_empty() { continue; }
                             let half = d.text_width(&text, &st) / 2.;
                             let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };

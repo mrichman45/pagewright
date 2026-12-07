@@ -26,6 +26,62 @@ impl Run {
         let _ = self.child.lock().unwrap().kill();
     }
 }
+/// The Page Range Options box.
+struct RangeBox {
+    /// 0 all, 1 from/to, 2 typed list
+    kind: u8,
+    from: String,
+    to: String,
+    list: String,
+    subset: &'static str,
+    /// Pages in the first file, when it can be read
+    count: Option<usize>,
+}
+impl RangeBox {
+    fn new(v: &str, count: Option<usize>) -> Self {
+        let (r, subset) = tools::split_subset(v);
+        let mut b = RangeBox { kind: 0, from: "1".into(), to: String::new(), list: String::new(), subset, count };
+        let num = |s: &str| s.is_empty() || s.parse::<usize>().is_ok();
+        match r.split_once('-') {
+            _ if r.is_empty() => {}
+            Some((f, t)) if num(f.trim()) && num(t.trim()) => {
+                (b.kind, b.to) = (1, t.trim().into());
+                if !f.trim().is_empty() { b.from = f.trim().into(); }
+            }
+            _ => (b.kind, b.list) = (2, r.into()),
+        }
+        b
+    }
+    fn value(&self) -> String {
+        let sub = if self.subset.is_empty() { String::new() } else { format!(" {}", self.subset) };
+        let r = match self.kind {
+            1 => format!("{}-{}", if self.from.trim().is_empty() { "1" } else { self.from.trim() }, self.to.trim()),
+            2 => self.list.trim().to_string(),
+            _ => String::new(),
+        };
+        format!("{r}{sub}").trim().to_string()
+    }
+    fn problem(&self) -> Option<String> {
+        if self.kind == 2 && self.list.trim().is_empty() { return Some("Type which pages you want.".into()); }
+        if self.kind == 1 {
+            let (f, t) = (self.from.trim(), self.to.trim());
+            if [f, t].iter().any(|x| !x.is_empty() && x.parse::<usize>().is_err()) { return Some("Use whole numbers.".into()); }
+            if let (Ok(f), Ok(t)) = (f.parse::<usize>(), t.parse::<usize>()) { if f > t { return Some("“From” should not be after “to”.".into()); } }
+        }
+        tools::parse_subset(&self.value(), self.count.unwrap_or(99_999)).err().map(|e| e.to_string())
+    }
+}
+fn range_words(v: &str) -> String {
+    let b = RangeBox::new(v, None);
+    let r = match b.kind {
+        1 if b.to.is_empty() => format!("Page {} to the end", b.from),
+        1 => format!("Pages {} to {}", b.from, b.to),
+        2 => format!("Pages {}", short(&b.list, 24)),
+        _ => "All pages".into(),
+    };
+    match b.subset { "" => r, "even" => format!("{r}, even only"), _ => format!("{r}, odd only") }
+}
+
 pub struct ToolPage {
     pub tool: &'static Tool,
     pub files: Vec<PathBuf>,
@@ -37,11 +93,12 @@ pub struct ToolPage {
     profile: Option<String>,
     /// Name being typed for a new profile
     naming: Option<String>,
+    range: Option<RangeBox>,
     pub run: Option<Run>,
 }
 impl ToolPage {
     pub fn new(tool: &'static Tool) -> Self {
-        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, run: None }
+        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, run: None }
     }
     pub fn accepts(&self, p: &std::path::Path) -> bool {
         let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -134,6 +191,45 @@ impl ToolPage {
             }
         });
         result
+    }
+    fn range_box(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.range else { return };
+        let (mut ok, mut close) = (false, false);
+        let r = egui::Modal::new("range".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(360.);
+            ui.heading("Page Range Options");
+            ui.add_space(4.);
+            ui.radio_value(&mut b.kind, 0, "All pages");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut b.kind, 1, "Pages from:");
+                let f = ui.add(egui::TextEdit::singleline(&mut b.from).desired_width(50.).margin(vec2(8., 6.)));
+                ui.label("to:");
+                let last = b.count.map(|c| c.to_string()).unwrap_or("last".into());
+                let t = ui.add(egui::TextEdit::singleline(&mut b.to).hint_text(last).desired_width(50.).margin(vec2(8., 6.)));
+                if f.gained_focus() || t.gained_focus() { b.kind = 1; }
+            });
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut b.kind, 2, "These pages:");
+                if ui.add(egui::TextEdit::singleline(&mut b.list).hint_text("1-3, 7, 10-").desired_width(190.).margin(vec2(8., 6.))).gained_focus() { b.kind = 2; }
+            });
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                ui.label("Subset:");
+                let names = [("", "All pages in range"), ("even", "Even pages only"), ("odd", "Odd pages only")];
+                egui::ComboBox::from_id_salt("subset").selected_text(names.iter().find(|n| n.0 == b.subset).unwrap().1).width(200.).show_ui(ui, |ui| for n in names { ui.selectable_value(&mut b.subset, n.0, n.1); });
+            });
+            if b.kind == 1 { ui.label(RichText::new("Leave “to” empty to go to the last page.").size(12.).color(theme::muted(ui))); }
+            let bad = b.problem();
+            if let Some(p) = &bad { ui.label(RichText::new(p).color(theme::GROUP[0])); }
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ok = (ui.add_enabled(bad.is_none(), theme::primary("OK").min_size(vec2(80., 0.))).clicked() || enter) && bad.is_none();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if ok { self.opts.insert("pages".into(), b.value()); }
+        if ok || close || r.should_close() { self.range = None; }
     }
     fn start(&mut self, ctx: &egui::Context) -> std::io::Result<()> {
         let mut c = Command::new(std::env::current_exe()?);
@@ -292,6 +388,7 @@ impl App {
     pub fn tool_page(&mut self, ui: &mut Ui) {
         // A saved, unlocked open document is the likeliest input.
         let suggestion = self.docs.get(self.last_doc).filter(|d| !d.dirty).and_then(|d| d.path.clone());
+        let ctx = ui.ctx().clone();
         let Some(t) = &mut self.tool else { return };
         if let Some(r) = &mut t.run {
             while let Ok(m) = r.rx.try_recv() {
@@ -370,6 +467,7 @@ impl App {
                         ui.add_space(6.);
                         if let Err(e) = t.profile_row(ui) { fail = Some(e); }
                         if t.tool.id == "header" { ui.label(RichText::new("Type text in any position. Codes: {n} page number, {t} last page number, {date}, {file} file name, {bates} running number across files. Acrobat codes like <<1>> and <<mm/dd/yyyy>> work too.").color(theme::muted(ui))); }
+                        let password = t.opts.get("password").filter(|p| !p.is_empty()).cloned();
                         let split_by = t.opts.get("mode").cloned();
                         egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
                             for o in t.tool.opts {
@@ -416,6 +514,12 @@ impl App {
                                     Opt::Choice(_, _, c) => {
                                         let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
                                         egui::ComboBox::from_id_salt(k).selected_text(cur).width(250.).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
+                                    }
+                                    _ if *o == tools::PAGES => {
+                                        if ui.add(egui::Button::new(range_words(v)).min_size(vec2(250., 0.))).on_hover_text("Choose which pages").clicked() {
+                                            let pw = password.as_deref();
+                                            t.range = Some(RangeBox::new(v, t.files.first().and_then(|f| crate::engine::Pdf::open(f, pw).ok()).map(|p| p.page_count())));
+                                        }
                                     }
                                     Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(250.).margin(vec2(8., 6.))); }
                                     Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(250.).margin(vec2(8., 6.))); }
@@ -478,6 +582,7 @@ impl App {
                 });
             });
         });
+        t.range_box(&ctx);
         if back { self.tool = None; }
         if let Some(w) = want { self.pick(w); }
         if let Some(f) = fail { self.fail(f); }

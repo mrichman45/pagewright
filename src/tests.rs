@@ -487,3 +487,11 @@ fn profiles_leave_out_passwords() {
     assert_eq!(k.keys().collect::<Vec<_>>(), ["limit"]);
     assert_eq!(crate::profiles::next_name(&[("Profile 1".into(), k)]), "Profile 2");
 }
+#[test]
+fn even_and_odd_subsets() {
+    assert_eq!(tools::parse_pages("even", 5).unwrap(), [1, 3]);
+    assert_eq!(tools::parse_pages("2-5 Odd", 9).unwrap(), [2, 4]);
+    assert!(tools::parse_pages("3 even", 5).is_err() && tools::parse_pages("2-9", 5).is_err());
+    // pages 3 to 8, even only: 4, 6, 8 are 2nd, 4th and 6th of six
+    assert_eq!(tools::parse_subset("3-8 even", 10).unwrap(), (vec![(1, 3), (3, 5), (5, 7)], 6));
+}
