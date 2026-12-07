@@ -8,6 +8,7 @@
 #   sudo pacman -S --needed rustup base-devel mingw-w64-gcc
 #   rustup default stable
 set -eu
+OUT="${CARGO_TARGET_DIR:-target}"
 cd "$(dirname "$0")"; mkdir -p dist
 WHAT="${1:-all}"
 case "$WHAT" in all|linux|windows) ;; *) echo "usage: $0 [linux|windows]" >&2; exit 2;; esac
@@ -15,7 +16,7 @@ case "$WHAT" in all|linux|windows) ;; *) echo "usage: $0 [linux|windows]" >&2; e
 if [ "$WHAT" != windows ]; then
 cargo build --release
 D=dist/pagewright-linux; rm -rf "$D"; mkdir "$D"
-cp target/release/pagewright vendor/linux/libpdfium.so packaging/pagewright.desktop packaging/install.sh THIRD-PARTY.txt "$D"; cp assets/icon-256.png "$D/pagewright.png"; chmod +x "$D/install.sh"
+cp "$OUT/release/pagewright" vendor/linux/libpdfium.so packaging/pagewright.desktop packaging/install.sh THIRD-PARTY.txt "$D"; cp assets/icon-256.png "$D/pagewright.png"; chmod +x "$D/install.sh"
 tar -C dist -czf dist/pagewright-linux-x64.tar.gz pagewright-linux; rm -rf "$D"
 fi
 
@@ -24,7 +25,7 @@ if [ "$WHAT" != linux ]; then
   command -v x86_64-w64-mingw32-gcc >/dev/null || { echo "Missing the Windows compiler: sudo pacman -S mingw-w64-gcc" >&2; exit 1; }
   [ -d "$(rustc --print sysroot)/lib/rustlib/$T/lib" ] || rustup target add "$T" || { echo "Install rustup, then run: rustup target add $T" >&2; exit 1; }
   cargo build --release --target "$T"
-  cp "target/$T/release/pagewright.exe" dist/Pagewright.exe
+  cp "$OUT/$T/release/pagewright.exe" dist/Pagewright.exe
   if [ "$WHAT" = all ]; then
     if command -v makensis >/dev/null; then
       (cd packaging && makensis -V2 -DEXE=../dist/Pagewright.exe -DOUT=../dist/Pagewright-Setup.exe windows.nsi)

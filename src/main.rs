@@ -26,14 +26,29 @@ fn main() {
             println!("pagewright {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        _ => match ui::run(std::env::args_os().skip(1).map(Into::into).collect()) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("{e}");
-                rfd::MessageDialog::new().set_title("Pagewright").set_description(&e).set_level(rfd::MessageLevel::Error).show();
-                1
-            }
-        },
+        _ => window(),
     };
     std::process::exit(code);
+}
+
+fn window() -> i32 {
+    let mut files: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+    let soft = files.first().is_some_and(|f| f.as_os_str() == "--software");
+    if soft {
+        files.remove(0);
+    }
+    let r = if soft { ui::run_software(files) } else { ui::run(files) };
+    let Err(e) = r else { return 0 };
+    eprintln!("{e}");
+    if !soft {
+        // No usable graphics driver, as in many virtual machines: start again, drawing on the CPU.
+        // It has to be a new process because a window system connection can only be made once.
+        if let Ok(exe) = std::env::current_exe() {
+            if std::process::Command::new(exe).arg("--software").args(std::env::args_os().skip(1)).spawn().is_ok() {
+                return 0;
+            }
+        }
+    }
+    rfd::MessageDialog::new().set_title("Pagewright").set_description(&e).set_level(rfd::MessageLevel::Error).show();
+    1
 }
