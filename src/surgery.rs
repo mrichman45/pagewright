@@ -24,7 +24,14 @@ pub fn encrypt(data: &[u8], password: &str) -> Result<Vec<u8>> {
     if password.is_empty() {
         bail!("Enter a password.");
     }
-    if password.len() > 127 {
+    lock(data, password, password, Permissions::all())
+}
+/// `user` opens the file (empty: anyone can); `owner` lifts the limits in `allow`.
+pub fn lock(data: &[u8], user: &str, owner: &str, allow: Permissions) -> Result<Vec<u8>> {
+    if owner.is_empty() {
+        bail!("Enter a password.");
+    }
+    if user.len() > 127 || owner.len() > 127 {
         bail!("That password is too long.");
     }
     let mut doc = load(data)?;
@@ -41,16 +48,17 @@ pub fn encrypt(data: &[u8], password: &str) -> Result<Vec<u8>> {
         file_encryption_key: &key,
         stream_filter: b"StdCF".to_vec(),
         string_filter: b"StdCF".to_vec(),
-        owner_password: password,
-        user_password: password,
-        permissions: Permissions::all(),
+        owner_password: owner,
+        user_password: user,
+        permissions: allow,
     };
     let st = EncryptionState::try_from(v).map_err(|e| anyhow!("Encryption failed: {e}"))?;
     doc.encrypt(&st).map_err(|e| anyhow!("Encryption failed: {e}"))?;
     let out = store(doc)?;
     // Never hand back a "protected" file that opens without the password, or not at all.
     let a = Arc::new(out);
-    if Pdf::load(a.clone(), None).is_ok() || Pdf::load(a.clone(), Some(password)).is_err() {
+    let open = Pdf::load(a.clone(), None);
+    if open.is_ok() != user.is_empty() || open.is_ok_and(|p| allow != Permissions::all() && !p.restricted()) || !Pdf::load(a.clone(), Some(owner)).is_ok_and(|p| !p.restricted()) {
         bail!("The protected file failed its check, so it was not saved.");
     }
     Ok(Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))

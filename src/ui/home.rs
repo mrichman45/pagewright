@@ -112,6 +112,13 @@ pub fn icon(id: &str) -> &'static str {
         "crop" => ic::CROP,
         "flatten" => ic::STACK,
         "compare" => ic::GIT_DIFF,
+        "nup" => ic::GRID_FOUR,
+        "resize" => ic::FRAME_CORNERS,
+        "header" => ic::NOTE,
+        "certsign" => ic::SEAL_CHECK,
+        "makeid" => ic::IDENTIFICATION_CARD,
+        "pdf2html" => ic::FILE_HTML,
+        "pdf2csv" => ic::FILE_CSV,
         _ => ic::BROOM,
     }
 }
@@ -251,7 +258,7 @@ impl App {
                     }
                     ui.add_space(8.);
                     ui.add_enabled_ui(!busy, |ui| {
-                        egui::Frame::new().fill(ui.visuals().window_fill).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(8.).inner_margin(12).show(ui, |ui| {
+                        if t.tool.takes != Takes::Nothing { egui::Frame::new().fill(ui.visuals().window_fill).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(8.).inner_margin(12).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let (mut up, mut rm) = (None, None);
                             let n = t.files.len();
@@ -280,12 +287,13 @@ impl App {
                                     ui.label(RichText::new("or drop them here").color(theme::muted(ui)));
                                 }
                             });
-                        });
+                        }); }
                         ui.add_space(6.);
                         let split_by = t.opts.get("mode").cloned();
                         egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
                             for o in t.tool.opts {
-                                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::Color(k, l, _) => (*k, *l) };
+                                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Color(k, l, _) => (*k, *l) };
+                                if k == "owner" && t.opts.get("limit").is_some_and(|l| l == "none") { continue; }
                                 if (k == "every" && split_by.as_deref() == Some("ranges")) || (k == "ranges" && split_by.as_deref() == Some("every")) { continue; }
                                 ui.label(label);
                                 let v = t.opts.entry(k.into()).or_default();
@@ -296,6 +304,10 @@ impl App {
                                     }
                                     Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(250.).margin(vec2(8., 6.))); }
                                     Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(250.).margin(vec2(8., 6.))); }
+                                    Opt::File(..) => {
+                                        let s = if v.is_empty() { "Choose file".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
+                                        if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { want = Some(Pick::ToolOpt(k)); }
+                                    }
                                     Opt::Num(_, _, _, lo, hi) => {
                                         let mut x: f64 = v.parse().unwrap_or(*lo);
                                         if ui.add(egui::DragValue::new(&mut x).range(*lo..=*hi).speed(1.).max_decimals(0)).changed() { *v = x.to_string(); }
@@ -314,7 +326,7 @@ impl App {
                             }
                             ui.label("Save in");
                             ui.horizontal(|ui| {
-                                let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or("Same folder as the original".into());
+                                let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or(if t.tool.takes == Takes::Nothing { "Documents" } else { "Same folder as the original" }.into());
                                 if ui.button(format!("{}  {s}", ic::FOLDER)).clicked() { want = Some(Pick::ToolDir); }
                                 if t.out.is_some() && ui.button(ic::X).clicked() { t.out = None; }
                             });
@@ -323,7 +335,7 @@ impl App {
                     });
                     ui.add_space(10.);
                     ui.horizontal(|ui| {
-                        let ready = !t.files.is_empty() && t.missing.is_none();
+                        let ready = (!t.files.is_empty() || t.tool.takes == Takes::Nothing) && t.missing.is_none();
                         if busy {
                             let r = t.run.as_ref().unwrap();
                             ui.add(egui::ProgressBar::new(r.frac as f32).desired_width(380.).text(short(&r.what, 46)).fill(theme::ACCENT));

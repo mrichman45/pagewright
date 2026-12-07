@@ -2,6 +2,7 @@
 use super::theme;
 use crate::engine::*;
 use crate::geom::*;
+use crate::structure::Field;
 use crate::surgery;
 use anyhow::Result;
 use egui::{pos2, vec2, Color32, CursorIcon, Event, Key, Pos2, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
@@ -30,8 +31,17 @@ pub enum Mode {
     Sign,
     Stamp,
     Redact,
+    Link,
+    Crop,
+    Measure,
+    Snapshot,
+    Field(Field),
 }
 impl Mode {
+    /// Drags out a box (or a line, for Measure) that is not itself drawn on the page.
+    pub fn marks(self) -> bool {
+        matches!(self, Mode::Redact | Mode::Link | Mode::Crop | Mode::Measure | Mode::Snapshot | Mode::Field(_))
+    }
     pub fn markup(self) -> Option<i32> {
         match self {
             Mode::Highlight => Some(AN_HIGHLIGHT),
@@ -55,6 +65,8 @@ pub struct Pens {
     pub light: Rgb,
     pub width: f64,
     pub fill: bool,
+    /// Edit whole paragraphs rather than single lines
+    pub paragraphs: bool,
     pub text: Style,
     pub stamp: String,
     pub image: Option<Armed>,
@@ -68,6 +80,9 @@ pub enum Act {
     NeedSignature,
     NeedImage,
     Url(String),
+    Link(usize, Rect),
+    Crop(usize, Rect),
+    Field(usize, Rect, Field),
     Done,
 }
 
@@ -100,6 +115,7 @@ enum Drag {
 pub struct Typing {
     pub page: usize,
     pub item: Option<Item>,
+    pub para: Option<Para>,
     pub at: Pt,
     pub buf: String,
     pub style: Style,
@@ -116,12 +132,30 @@ pub enum Side {
     None,
     Pages,
     Outline,
+    Comments,
+}
+#[derive(PartialEq, Clone, Copy)]
+pub enum Paper {
+    White,
+    Sepia,
+    Night,
+}
+impl Paper {
+    fn tint(self, p: [u8; 3]) -> [u8; 3] {
+        match self {
+            Paper::White => p,
+            Paper::Sepia => [p[0], (p[1] as u32 * 240 / 255) as u8, (p[2] as u32 * 216 / 255) as u8],
+            // Softer than pure black on white reversed
+            Paper::Night => p.map(|c| 28 + ((255 - c) as u32 * 200 / 255) as u8),
+        }
+    }
 }
 #[derive(Default)]
 pub struct Search {
     pub open: bool,
     pub focus: bool,
     pub text: String,
+    pub with: String,
     ran: String,
     next_page: usize,
     pub hits: Vec<(usize, usize, usize)>,
@@ -172,6 +206,14 @@ pub struct DocView {
     pub grid: bool,
     /// False while a dialog is open, so keys meant for it never reach the page.
     pub keys_on: bool,
+    pub two_up: bool,
+    pub paper: Paper,
+    pub present: bool,
+    pub signed: bool,
+    measure: Option<(usize, Pt, Pt)>,
+    paras: HashMap<usize, Rc<Vec<Para>>>,
+    pub comments: Vec<(usize, Annot)>,
+    comments_at: usize,
     form_page: Option<usize>,
 }
 
@@ -181,6 +223,7 @@ const UNDO_BYTES: usize = 600 << 20;
 
 impl DocView {
     pub fn new(id: u64, data: Arc<Vec<u8>>, path: Option<PathBuf>, password: Option<String>) -> Result<DocView> {
+        let signed = data.windows(10).any(|w| w == b"/ByteRange");
         let first = Pdf::load(data, password.as_deref())?;
         let read_only = first.restricted();
         let encrypted = first.is_encrypted();
@@ -194,7 +237,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, side: Side::Pages, outline, grid: false, keys_on: true, form_page: None,
+            picked: BTreeSet::new(), page_drag: None, side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -208,12 +251,16 @@ impl DocView {
         self.sel = None;
         self.text_sel = None;
         self.search.ran.clear();
+        self.measure = None;
+        self.comments.clear();
+        self.comments_at = 0;
         match page {
             Some(p) => {
                 self.stale.insert(p);
                 self.thumbs.remove(&p);
                 self.chars.remove(&p);
                 self.items.remove(&p);
+                self.paras.remove(&p);
                 self.annots.remove(&p);
             }
             None => {
@@ -221,6 +268,7 @@ impl DocView {
                 self.thumbs.clear();
                 self.chars.clear();
                 self.items.clear();
+                self.paras.clear();
                 self.annots.clear();
                 self.picked.retain(|p| *p < self.sizes.len());
             }
@@ -256,11 +304,15 @@ impl DocView {
             anyhow::bail!(ERR_RESTRICTED);
         }
         self.settle();
+        let marks = self.outline.len();
         let r = f(&mut self.pdf).and_then(|t| Ok((t, self.pdf.save()?)));
         match r {
             Ok((t, v)) => {
                 self.push(Arc::new(v));
                 self.refresh(page);
+                if page.is_none() || marks != 0 {
+                    self.outline = self.pdf.outline();
+                }
                 Ok(t)
             }
             Err(e) => {
@@ -279,6 +331,11 @@ impl DocView {
         self.refresh(None);
         self.outline = self.pdf.outline();
         Ok(())
+    }
+    /// Look at the file's structure without changing it.
+    pub fn read_struct<T>(&mut self, f: impl FnOnce(&lopdf::Document) -> T) -> Result<T> {
+        self.settle();
+        Ok(f(&lopdf::Document::load_mem(&if self.read_only { self.pdf.save()? } else { self.cur.to_vec() })?))
     }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty() || self.form_changed
@@ -367,6 +424,69 @@ impl DocView {
     fn get_items(&mut self, p: usize) -> Rc<Vec<Item>> {
         self.items.entry(p).or_insert_with(|| Rc::new(self.pdf.items(p).unwrap_or_default())).clone()
     }
+    /// What Edit mode offers: paragraphs (or single lines), pictures, and slanted text.
+    fn editable(&mut self, p: usize, whole: bool) -> Rc<Vec<Item>> {
+        let items = self.get_items(p);
+        if !whole {
+            return items;
+        }
+        let paras = self.get_paras(p);
+        let mut v: Vec<Item> = items.iter().filter(|i| i.kind == ItemKind::Image || !paras.iter().any(|q| q.contains(i.objs[0]))).cloned().collect();
+        v.extend(paras.iter().map(|q| q.as_item()));
+        Rc::new(v)
+    }
+    fn get_paras(&mut self, p: usize) -> Rc<Vec<Para>> {
+        self.paras.entry(p).or_insert_with(|| Rc::new(self.pdf.paras(p).unwrap_or_default())).clone()
+    }
+    pub fn comments_step(&mut self, ctx: &egui::Context) {
+        let t = std::time::Instant::now();
+        while self.comments_at < self.sizes.len() && t.elapsed().as_millis() < 10 {
+            let p = self.comments_at;
+            let a = self.pdf.annots(p).unwrap_or_default();
+            self.comments.extend(a.into_iter().filter(|a| !matches!(a.subtype, AN_LINK | AN_POPUP | AN_WIDGET)).map(|a| (p, a)));
+            self.comments_at += 1;
+        }
+        if self.comments_at < self.sizes.len() {
+            ctx.request_repaint();
+        }
+    }
+    pub fn show(&mut self, p: usize, y: f64) {
+        self.goto = Some((p, (y - 80.).max(0.)));
+    }
+    pub fn set_paper(&mut self, p: Paper) {
+        self.paper = p;
+        self.tex.clear();
+    }
+    /// Mark every search hit for redaction.
+    pub fn redact_hits(&mut self) -> usize {
+        let hits = self.search.hits.clone();
+        for (p, a, l) in &hits {
+            let r = self.line_rects(*p, *a, a + l.max(&1) - 1);
+            self.redactions.entry(*p).or_default().extend(r);
+        }
+        hits.len()
+    }
+    /// Mark emails, phone numbers, Social Security numbers and card numbers.
+    pub fn redact_private(&mut self) -> usize {
+        let re = regex_lite::Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d{4}[ \-]?){3}\d{1,4}\b|(?:\+?\d{1,3}[ .\-]?)?(?:\(\d{3}\) ?|\b\d{3}[ .\-])\d{3}[ .\-]\d{4}\b").unwrap();
+        let mut n = 0;
+        for p in 0..self.sizes.len() {
+            let c = self.pdf.chars(p).unwrap_or_default();
+            let (mut s, mut at) = (String::new(), vec![]);
+            for (i, ch) in c.iter().enumerate() {
+                let x = if ch.c.is_control() { '\n' } else { ch.c };
+                at.extend(std::iter::repeat_n(i, x.len_utf8()));
+                s.push(x);
+            }
+            for m in re.find_iter(&s) {
+                let r = self.line_rects(p, at[m.start()], at[m.end() - 1]);
+                self.redactions.entry(p).or_default().extend(r);
+                n += 1;
+            }
+            self.pdf.trim_pages(24);
+        }
+        n
+    }
     fn get_annots(&mut self, p: usize) -> Rc<Vec<Annot>> {
         self.annots.entry(p).or_insert_with(|| Rc::new(self.pdf.annots(p).unwrap_or_default())).clone()
     }
@@ -405,12 +525,27 @@ impl DocView {
     pub fn delete_selected(&mut self) -> Result<()> {
         match self.sel.take() {
             Some(Sel::Item(p, i)) => self.op(Some(p), |d| d.delete_item(p, &i)),
+            Some(Sel::Annot(p, a)) if a.subtype == AN_WIDGET => {
+                self.op(Some(p), |d| d.delete_annot(p, a.index))?;
+                self.purge = true;
+                Ok(())
+            }
             Some(Sel::Annot(p, a)) => self.op(Some(p), |d| d.delete_annot(p, a.index)),
             None => Ok(()),
         }
     }
     pub fn finish_typing(&mut self) -> Result<Option<String>> {
         let Some(t) = self.typing.take() else { return Ok(None) };
+        if let Some(q) = &t.para {
+            if q.text == t.buf && q.style == t.style {
+                return Ok(None);
+            }
+            if t.buf.trim().is_empty() {
+                return self.op(Some(t.page), |d| d.delete_item(t.page, &q.as_item())).map(|_| None);
+            }
+            let sub = self.op(Some(t.page), |d| d.rewrite(t.page, &[q.rewrite(&t.buf, &t.style)]))?;
+            return Ok(sub.then(|| "The original font doesn’t include some of those letters, so a similar font was used for those words.".into()));
+        }
         match &t.item {
             Some(it) => {
                 let ItemKind::Text { text, style, .. } = &it.kind else { return Ok(None) };
@@ -479,7 +614,13 @@ impl DocView {
         *budget -= 1;
         let (w, h) = self.sizes[i];
         let s = scale.min(6000. / w.max(h));
-        if let Ok(img) = self.pdf.render(i, s, true, !self.read_only) {
+        if let Ok(mut img) = self.pdf.render(i, s, true, !self.read_only && !self.present) {
+            if self.paper != Paper::White {
+                for p in img.pixels_mut() {
+                    let [a, b, c] = self.paper.tint([p[0], p[1], p[2]]);
+                    *p = image::Rgba([a, b, c, 255]);
+                }
+            }
             let c = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
             let t = ctx.load_texture(format!("p{}-{i}", self.id), c, egui::TextureOptions::LINEAR);
             self.tex.insert(i, Tex { t, scale });
@@ -489,27 +630,47 @@ impl DocView {
 
     pub fn canvas(&mut self, ui: &mut Ui, mode: &mut Mode, pens: &mut Pens, out: &mut Vec<Act>) {
         let avail = ui.available_size();
-        let maxw = self.sizes.iter().map(|s| s.0).fold(1., f64::max) as f32;
         let time = ui.input(|i| i.time);
+        let cols = if self.two_up && !self.present { 2 } else { 1 };
+        // Widest row, in points
+        let maxw = self.sizes.chunks(cols).map(|r| r.iter().map(|s| s.0).sum::<f64>()).fold(1., f64::max) as f32;
+        let between = if cols == 2 { GAP / 2. } else { 0. };
         match self.fit {
-            Fit::Width => self.zoom = ((avail.x - 2. * GAP - 14.) / (maxw * PX)).clamp(0.1, 2.0),
+            Fit::Width => self.zoom = ((avail.x - 2. * GAP - 14. - between) / (maxw * PX)).clamp(0.1, 2.0),
             Fit::Page => {
-                let s = self.sizes[self.page];
-                self.zoom = ((avail.x - 2. * GAP) / (s.0 as f32 * PX)).min((avail.y - 2. * GAP) / (s.1 as f32 * PX)).clamp(0.1, 6.0)
+                let row = self.page / cols * cols;
+                let r = &self.sizes[row..(row + cols).min(self.sizes.len())];
+                let (w, h) = (r.iter().map(|s| s.0).sum::<f64>() as f32, r.iter().map(|s| s.1).fold(0., f64::max) as f32);
+                let m = if self.present { 0. } else { 2. * GAP };
+                self.zoom = ((avail.x - m - between) / (w * PX)).min((avail.y - m) / (h * PX)).clamp(0.1, 6.0)
             }
             Fit::Free => {}
         }
         let k = self.zoom * PX;
         let mut tops = Vec::with_capacity(self.sizes.len());
-        let mut y = GAP;
-        for s in &self.sizes {
-            tops.push(y);
-            y += s.1 as f32 * k + GAP;
+        let mut lefts = Vec::with_capacity(self.sizes.len());
+        let total_w = (maxw * k + 2. * GAP + between).max(avail.x - if self.present { 0. } else { 14. });
+        let mut y = if self.present { 0. } else { GAP };
+        for row in self.sizes.chunks(cols) {
+            let w = row.iter().map(|s| s.0).sum::<f64>() as f32 * k + between * (row.len() as f32 - 1.);
+            let h = row.iter().map(|s| s.1).fold(0., f64::max) as f32 * k;
+            let mut x = (total_w - w) / 2.;
+            // When presenting, each page gets the screen to itself.
+            let slot = if self.present { h.max(avail.y) } else { h };
+            for s in row {
+                tops.push(y + (slot - h) / 2.);
+                lefts.push(x);
+                x += s.0 as f32 * k + between;
+            }
+            y += slot + if self.present { 0. } else { GAP };
         }
-        let total = vec2((maxw * k + 2. * GAP).max(avail.x - 14.), y);
+        let total = vec2(total_w, y);
         let mut area = egui::ScrollArea::both().id_salt(self.id).auto_shrink(false).scroll_source_fix();
+        if self.present {
+            area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        }
         if let Some((p, yy)) = self.goto.take() {
-            area = area.vertical_scroll_offset((tops[p] - GAP + yy as f32 * k).max(0.));
+            area = area.vertical_scroll_offset(if self.present { (tops[p] + self.sizes[p].1 as f32 * k / 2. - avail.y / 2.).max(0.) } else { (tops[p] - GAP + yy as f32 * k).max(0.) });
         } else if let Some(j) = self.jump.take() {
             area = area.scroll_offset(j.max(Vec2::ZERO));
         }
@@ -518,12 +679,12 @@ impl DocView {
             let origin = full.min;
             let place = |i: usize, sizes: &[(f64, f64)]| {
                 let w = sizes[i].0 as f32 * k;
-                egui::Rect::from_min_size(origin + vec2((total.x - w) / 2., tops[i]), vec2(w, sizes[i].1 as f32 * k))
+                egui::Rect::from_min_size(origin + vec2(lefts[i], tops[i]), vec2(w, sizes[i].1 as f32 * k))
             };
-            let first = tops.partition_point(|t| *t < view.min.y).saturating_sub(1);
+            let first = tops.partition_point(|t| *t < view.min.y).saturating_sub(cols);
             let last = tops.partition_point(|t| *t < view.max.y).max(first + 1);
             let mid = view.min.y + avail.y * 0.4;
-            self.page = tops.partition_point(|t| *t <= mid).saturating_sub(1);
+            self.page = tops.partition_point(|t| *t <= mid).saturating_sub(1) / cols * cols;
             let ppp = ui.ctx().pixels_per_point() as f64;
             let settled = time - self.zoomed_at > 0.15;
             if !settled {
@@ -538,11 +699,20 @@ impl DocView {
             for i in first..last {
                 let r = place(i, &self.sizes);
                 paint.rect_filled(r.expand(1.).translate(vec2(0., 1.)), 1., Color32::from_black_alpha(40));
-                paint.rect_filled(r, 0., Color32::WHITE);
+                let [a, b, c] = self.paper.tint([255; 3]);
+                paint.rect_filled(r, 0., Color32::from_rgb(a, b, c));
                 if let Some(t) = self.tex.get(&i) {
                     paint.image(t.t.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
                 }
-                self.overlays(&paint, i, r, k, *mode);
+                if !self.present {
+                    self.overlays(&paint, i, r, k, *mode, pens.paragraphs);
+                }
+            }
+            if self.present {
+                if resp.clicked() {
+                    self.go(self.page + 1);
+                }
+                return;
             }
             let pos = resp.hover_pos().or(resp.interact_pointer_pos());
             let hit = pos.and_then(|p| (first..last).find(|i| place(*i, &self.sizes).expand(GAP / 2.).contains(p)).map(|i| (i, p)));
@@ -581,6 +751,10 @@ impl DocView {
             }
         });
         self.offset = res.state.offset;
+        // Clicking elsewhere takes the keyboard away from a form field.
+        if self.form_page.is_some() && ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !res.inner_rect.contains(p))) {
+            self.settle();
+        }
         // Ctrl+wheel and touchpad pinch zoom around the pointer.
         let (z, ptr) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
         if z != 1.0 {
@@ -600,12 +774,22 @@ impl DocView {
     fn can_size(&self) -> bool {
         match &self.sel {
             Some(Sel::Item(_, i)) => i.kind == ItemKind::Image,
-            Some(Sel::Annot(_, a)) => a.subtype == AN_STAMP,
+            Some(Sel::Annot(_, a)) => matches!(a.subtype, AN_STAMP | AN_WIDGET),
             None => false,
         }
     }
 
-    fn overlays(&mut self, paint: &egui::Painter, i: usize, f: egui::Rect, k: f32, mode: Mode) {
+    fn overlays(&mut self, paint: &egui::Painter, i: usize, f: egui::Rect, k: f32, mode: Mode, whole: bool) {
+        if let Some((p, a, b)) = self.measure {
+            if p == i {
+                measure(paint, f, k, &a, &b);
+            }
+        }
+        if let Mode::Field(_) = mode {
+            for a in self.get_annots(i).iter().filter(|a| a.subtype == AN_WIDGET) {
+                paint.rect_stroke(screen(f, &a.rect, k), 0., Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
+            }
+        }
         for a in self.get_annots(i).iter().filter(|a| a.subtype == AN_TEXT) {
             let c = f.min + vec2(a.rect.x0 as f32 * k + 10., a.rect.y0 as f32 * k + 10.);
             let r = egui::Rect::from_center_size(c, vec2(20., 20.));
@@ -634,7 +818,7 @@ impl DocView {
             paint.rect(screen(f, r, k), 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside);
         }
         if mode == Mode::Edit && !self.read_only {
-            for it in self.get_items(i).iter() {
+            for it in self.editable(i, whole).iter() {
                 paint.rect_stroke(screen(f, &it.rect, k).expand(1.), 0., Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(14, 124, 116, 70)), StrokeKind::Outside);
             }
         }
@@ -663,7 +847,7 @@ impl DocView {
             return;
         }
         // Resize handles and moving the current selection come first.
-        if started && matches!(m, Mode::Select | Mode::Edit) {
+        if started && matches!(m, Mode::Select | Mode::Edit | Mode::Field(_)) {
             if let Some(s) = self.sel.clone().filter(|s| s.page() == i && !self.read_only) {
                 let r = s.rect();
                 let e = screen(f, &r, k).expand(2.);
@@ -676,7 +860,7 @@ impl DocView {
                         }
                     }
                 }
-                let movable = !matches!(&s, Sel::Annot(_, a) if a.subtype != AN_STAMP && a.subtype != AN_TEXT);
+                let movable = !matches!(&s, Sel::Annot(_, a) if !matches!(a.subtype, AN_STAMP | AN_TEXT | AN_WIDGET));
                 if movable && e.contains(press) {
                     self.drag = Some(Drag::Move(conv(press, i), at));
                     return;
@@ -760,6 +944,28 @@ impl DocView {
                     if r.w() > 1. && r.h() > 1. {
                         self.redactions.entry(pg).or_default().push(r);
                     }
+                } else if m == Mode::Measure {
+                    self.measure = Some((pg, a, b));
+                } else if m.marks() {
+                    let (w, h) = self.sizes[pg];
+                    let r = Rect::new(a.x.clamp(0., w), a.y.clamp(0., h), b.x.clamp(0., w), b.y.clamp(0., h));
+                    if r.w() > 4. && r.h() > 4. {
+                        match m {
+                            Mode::Link => out.push(Act::Link(pg, r)),
+                            Mode::Crop => out.push(Act::Crop(pg, r)),
+                            Mode::Field(f) => out.push(Act::Field(pg, r, f)),
+                            _ if !self.pdf.allows(16) => out.push(Act::Fail("The author of this PDF doesn’t allow copying.".into())),
+                            _ => match self.pdf.render(pg, 200. / 72., true, false) {
+                                Ok(img) => {
+                                    let z = 200. / 72.;
+                                    let c = image::imageops::crop_imm(&img, (r.x0 * z) as u32, (r.y0 * z) as u32, (r.w() * z) as u32, (r.h() * z) as u32).to_image();
+                                    ui.ctx().copy_image(egui::ColorImage::from_rgba_unmultiplied([c.width() as usize, c.height() as usize], c.as_raw()));
+                                    out.push(Act::Say("Copied as a picture. Paste it anywhere.".into()));
+                                }
+                                Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+                            },
+                        }
+                    }
                 } else {
                     let fill = (pens.fill && matches!(m, Mode::Box | Mode::Ellipse)).then_some(pens.light);
                     let (shape, color, width) = match m {
@@ -784,10 +990,11 @@ impl DocView {
         if started && self.drag.is_none() {
             let from = conv(press, i);
             self.sel = None;
-            if m.draws() || m == Mode::Redact {
+            if m.draws() || m.marks() {
+                self.measure = None;
                 self.drag = Some(Drag::Shape(i, vec![from, at]));
             } else if m == Mode::Edit {
-                if let Some(it) = pick(&self.get_items(i), from) {
+                if let Some(it) = pick(&self.editable(i, pens.paragraphs), from) {
                     self.sel = Some(Sel::Item(i, it));
                     self.drag = Some(Drag::Move(from, at));
                 }
@@ -822,7 +1029,7 @@ impl DocView {
                         CursorIcon::Default
                     }
                 }
-                Mode::Edit => match pick(&self.get_items(i), at) {
+                Mode::Edit => match pick(&self.editable(i, pens.paragraphs), at) {
                     Some(it) => {
                         paint.rect(screen(f, &it.rect, k).expand(2.), 0., Color32::from_rgba_unmultiplied(14, 124, 116, 25), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
                         if it.kind == ItemKind::Image { CursorIcon::Grab } else { CursorIcon::Text }
@@ -874,10 +1081,11 @@ impl DocView {
                         }
                     }
                 }
-                Mode::Edit => match pick(&self.get_items(i), at) {
+                Mode::Edit => match pick(&self.editable(i, pens.paragraphs), at) {
                     Some(it) => {
                         if let ItemKind::Text { text, style, .. } = &it.kind {
-                            self.typing = Some(Typing { page: i, at: pt(it.rect.x0, it.rect.y0), buf: text.clone(), style: *style, item: Some(it.clone()), fresh: true });
+                            let para = self.get_paras(i).iter().find(|q| pens.paragraphs && q.as_item().objs == it.objs).cloned();
+                            self.typing = Some(Typing { para, page: i, at: pt(it.rect.x0, it.rect.y0), buf: text.clone(), style: *style, item: Some(it.clone()), fresh: true });
                         }
                         self.sel = Some(Sel::Item(i, it));
                     }
@@ -891,7 +1099,10 @@ impl DocView {
                     }
                 },
                 Mode::AddText => {
-                    self.typing = Some(Typing { page: i, item: None, at: pt(at.x, at.y - pens.text.size * 0.6), buf: String::new(), style: pens.text, fresh: true });
+                    self.typing = Some(Typing { para: None, page: i, item: None, at: pt(at.x, at.y - pens.text.size * 0.6), buf: String::new(), style: pens.text, fresh: true });
+                }
+                Mode::Field(_) => {
+                    self.sel = self.get_annots(i).iter().rev().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).cloned().map(|a| Sel::Annot(i, a));
                 }
                 Mode::Note => out.push(Act::Note { page: i, index: None, at, text: String::new() }),
                 Mode::Stamp => {
@@ -952,15 +1163,16 @@ impl DocView {
         let font = theme::page_font(&t.style, px.max(4.));
         let color = Color32::from_rgb(t.style.color[0], t.style.color[1], t.style.color[2]);
         let at = f.min + vec2(t.at.x as f32 * k, t.at.y as f32 * k);
-        let one_line = t.item.is_some();
+        let one_line = t.item.is_some() && t.para.as_ref().is_none_or(|q| q.line_count() == 1);
+        let wrap = t.para.as_ref().filter(|q| q.line_count() > 1).map(|q| (q.rect.w() as f32 * k + px * 1.2, t.style.size as f32 * k));
         // White text would vanish on a white box.
         let light = t.style.color.iter().all(|c| *c > 200);
         let bg = if light { Color32::from_rgb(60, 66, 64) } else { Color32::WHITE };
-        let mut layout = |ui: &Ui, s: &str, _: f32| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), color));
+        let mut layout = |ui: &Ui, s: &str, _: f32| ui.fonts(|f| match wrap { Some((w, _)) => f.layout(s.to_string(), font.clone(), color, w), None => f.layout_no_wrap(s.to_string(), font.clone(), color) });
         let galley = layout(ui, &t.buf, 0.);
-        let w = (galley.size().x + px * 2.).max(t.item.as_ref().map(|i| i.rect.w() as f32 * k).unwrap_or(120.) + 12.);
+        let w = if let Some((w, _)) = wrap { w } else { 0. }.max(if wrap.is_some() { 0. } else { galley.size().x + px * 2. }).max(t.item.as_ref().map(|i| i.rect.w() as f32 * k).unwrap_or(120.) + 12.);
         let h = galley.size().y.max(px * 1.2);
-        let top = t.item.as_ref().map(|i| f.min.y + (i.rect.y0 + i.rect.y1) as f32 / 2. * k - h / 2.).unwrap_or(at.y);
+        let top = t.item.as_ref().filter(|_| wrap.is_none()).map(|i| f.min.y + (i.rect.y0 + i.rect.y1) as f32 / 2. * k - h / 2.).unwrap_or(at.y);
         let r = egui::Rect::from_min_size(pos2(at.x, top), vec2(w, h));
         ui.painter().rect(r.expand(4.), 3., bg, Stroke::new(2.0_f32, theme::ACCENT), StrokeKind::Outside);
         let id = ui.id().with("typing");
@@ -974,7 +1186,7 @@ impl DocView {
             st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
             st.store(ui.ctx(), id);
         }
-        let (enter, ctrl, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.command, i.key_pressed(Key::Escape)));
+        let (enter, ctrl, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.events.iter().any(|e| matches!(e, Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.command)), i.key_pressed(Key::Escape)));
         if esc {
             self.typing = None;
             self.sel = None;
@@ -984,7 +1196,7 @@ impl DocView {
                 Ok(None) => {}
                 Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
             }
-            if !one_line {
+            if !one_line && wrap.is_none() {
                 out.push(Act::Done);
             }
         }
@@ -1021,7 +1233,9 @@ impl DocView {
             match e {
                 Event::Copy => {
                     let t = self.selected_text();
-                    if !t.is_empty() {
+                    if !self.pdf.allows(16) {
+                        out.push(Act::Fail("The author of this PDF doesn’t allow copying.".into()));
+                    } else if !t.is_empty() {
                         ui.ctx().copy_text(t);
                     }
                 }
@@ -1030,8 +1244,10 @@ impl DocView {
                         out.push(Act::Fail(crate::cli::explain(&e)));
                     }
                 }
-                Event::Key { key: Key::PageDown, pressed: true, .. } => self.go(self.page + 1),
-                Event::Key { key: Key::PageUp, pressed: true, .. } => self.go(self.page.saturating_sub(1)),
+                Event::Key { key: Key::ArrowRight | Key::ArrowDown | Key::Space, pressed: true, .. } if self.present => self.go(self.page + 1),
+                Event::Key { key: Key::ArrowLeft | Key::ArrowUp, pressed: true, .. } if self.present => self.go(self.page.saturating_sub(1)),
+                Event::Key { key: Key::PageDown, pressed: true, .. } => self.go(self.page + if self.two_up { 2 } else { 1 }),
+                Event::Key { key: Key::PageUp, pressed: true, .. } => self.go(self.page.saturating_sub(if self.two_up { 2 } else { 1 })),
                 Event::Key { key: Key::Home, pressed: true, .. } => self.go(0),
                 Event::Key { key: Key::End, pressed: true, .. } => self.go(usize::MAX),
                 Event::Key { key: Key::Escape, pressed: true, .. } => {
@@ -1176,7 +1392,23 @@ fn preview(paint: &egui::Painter, f: egui::Rect, k: f32, v: &[Pt], m: Mode, pens
         Mode::Ellipse => { paint.add(egui::epaint::EllipseShape { center: r.center(), radius: r.size() / 2., fill, stroke: st }); }
         Mode::Line => { paint.line_segment([a, b], st); }
         Mode::Arrow => { paint.arrow(a, b - a, st); }
+        Mode::Measure => measure(paint, f, k, &v[0], &v[v.len() - 1]),
+        Mode::Link | Mode::Crop | Mode::Snapshot | Mode::Field(_) => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(14, 124, 116, 40), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Inside); }
         Mode::Redact => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside); }
         _ => {}
     }
+}
+
+fn measure(paint: &egui::Painter, f: egui::Rect, k: f32, a: &Pt, b: &Pt) {
+    let s = |p: &Pt| f.min + vec2(p.x as f32 * k, p.y as f32 * k);
+    let d = (a.x - b.x).hypot(a.y - b.y) / 72.;
+    let st = Stroke::new(2.0_f32, theme::ACCENT);
+    paint.line_segment([s(a), s(b)], st);
+    for p in [a, b] {
+        paint.circle_filled(s(p), 3.5, theme::ACCENT);
+    }
+    let g = paint.layout_no_wrap(format!("{d:.2} in  ·  {:.1} mm", d * 25.4), egui::FontId::proportional(13.), Color32::WHITE);
+    let at = s(a) + (s(b) - s(a)) / 2. + vec2(10., -28.);
+    paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand(5.), 4., theme::ACCENT);
+    paint.galley(at, g, Color32::WHITE);
 }

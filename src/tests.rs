@@ -292,3 +292,177 @@ fn corpus() {
         println!("{:<26} items {:<4} changed-elsewhere {bad:<6} readback {:<5} substituted {:?} [{font} {:.1}] {text:.40?}", f.file_name().unwrap().to_string_lossy(), items.len(), sq(&q.text(0).unwrap()).contains(&sq(&new)), sub.map_err(|e| e.to_string()), style.size);
     }
 }
+
+fn para_doc() -> Pdf {
+    Pdf::open(&fx("para.pdf"), None).unwrap()
+}
+#[test]
+fn paragraphs_rewrap_and_keep_bold() {
+    let _g = lock();
+    let mut p = para_doc();
+    let para = p.paras(0).unwrap().into_iter().find(|x| x.text.contains("committee")).unwrap();
+    assert_eq!(para.line_count(), 3, "{}", para.text);
+    let n = p.paras(0).unwrap().len();
+    let new = para.text.replace("lazy dog", "extremely lazy and rather elderly dog next door");
+    p.rewrite(0, &[para.rewrite(&new, &para.style)]).unwrap();
+    let q = again(&p);
+    let after = q.paras(0).unwrap();
+    let b = after.iter().find(|x| x.text.contains("elderly")).unwrap();
+    assert_eq!(b.text, new);
+    assert_eq!(after.len(), n);
+    assert!((b.rect.x1 - para.rect.x1).abs() < 4. && b.line_count() >= 3, "{:?} {:?}", b.rect, para.rect);
+    // the emphasised word keeps its own font
+    let font = |p: &Pdf| p.items(0).unwrap().into_iter().find_map(|i| match i.kind { ItemKind::Text { text, font, .. } if text.trim() == "committee" => Some(font), _ => None });
+    assert!(font(&q).is_some() && font(&q) == font(&para_doc()));
+}
+#[test]
+fn unchanged_paragraph_text_lands_where_it_was() {
+    let _g = lock();
+    let mut p = para_doc();
+    let para = p.paras(0).unwrap().into_iter().find(|x| x.text.contains("committee")).unwrap();
+    // change only the last letter's line; widths must match the original typesetting
+    let mut st = para.style;
+    st.color = [0, 0, 200];
+    p.rewrite(0, &[para.rewrite(&para.text, &st)]).unwrap();
+    let b = again(&p).paras(0).unwrap().into_iter().find(|x| x.text.contains("committee")).unwrap();
+    assert_eq!((b.line_count(), &b.text), (para.line_count(), &para.text));
+    assert!((b.rect.x1 - para.rect.x1).abs() < 2. && (b.rect.y1 - para.rect.y1).abs() < 1.);
+}
+#[test]
+fn find_and_replace() {
+    let _g = lock();
+    let mut p = basic();
+    assert_eq!(p.replace_all(0..3, "line", "row", false).unwrap().0, 1);
+    assert_eq!(p.replace_all(0..3, "INVOICE", "Receipt", false).unwrap().0, 1);
+    assert_eq!(p.replace_all(0..3, "INVOICE", "x", true).unwrap().0, 0);
+    let q = again(&p);
+    assert!(q.text(0).unwrap().contains("Receipt number 4471 for March") && q.text(2).unwrap().contains("Public row"));
+}
+
+#[test]
+fn fields_links_bookmarks_files_info() {
+    use crate::structure::*;
+    let _g = lock();
+    let mut p = basic();
+    p.enable_form();
+    p.restructure(|d| {
+        add_field(d, 0, &Rect::new(72., 300., 272., 322.), Field::Text, "city", &[])?;
+        add_field(d, 0, &Rect::new(72., 260., 88., 276.), Field::Check, "agree", &[])?;
+        add_field(d, 0, &Rect::new(72., 220., 200., 240.), Field::Choice, "size", &["S".into(), "Größe L".into()])?;
+        add_link(d, 0, &Rect::new(300., 300., 400., 320.), &Target::Url("example.com/a".into()))?;
+        add_link(d, 0, &Rect::new(300., 200., 400., 220.), &Target::Page(2))?;
+        assert!(add_link(d, 0, &Rect::new(0., 0., 1., 1.), &Target::Url("javascript://x".into())).is_err());
+        add_bookmark(d, None, "One", 0)?;
+        add_bookmark(d, None, "Três", 2)?;
+        add_bookmark(d, Some(0), "Two", 1)?;
+        rename_bookmark(d, 0, "Uno")?;
+        attach(d, "note.txt", b"hello".to_vec())?;
+        attach(d, "../evil.txt", b"x".to_vec())?;
+        set_info(d, &["Tïtle".into(), "Me".into(), String::new(), String::new()])
+    })
+    .unwrap();
+    let at = pt(100., 792. - 311.);
+    assert!(p.field_at(0, at) && p.field_at(0, pt(80., 792. - 268.)));
+    (0..3).for_each(|w| p.form_mouse(0, at, w));
+    p.form_text(0, "Paris");
+    (0..3).for_each(|w| p.form_mouse(0, pt(80., 792. - 268.), w));
+    p.form_blur();
+    assert!(matches!(p.link_at(0, pt(350., 792. - 310.)), Some(LinkTarget::Url(u)) if u == "https://example.com/a"));
+    assert!(matches!(p.link_at(0, pt(350., 792. - 210.)), Some(LinkTarget::Page(2))));
+    let o: Vec<_> = p.outline().into_iter().map(|o| (o.title, o.page)).collect();
+    assert_eq!(o, [("Uno".into(), Some(0)), ("Two".into(), Some(1)), ("Três".into(), Some(2))]);
+    let v = p.save().unwrap();
+    let mut d = lopdf::Document::load_mem(&v).unwrap();
+    assert!(format!("{:?}", d.objects).contains("Paris"));
+    let f = attachments(&d);
+    assert_eq!(f.iter().map(|f| f.0.as_str()).collect::<std::collections::BTreeSet<_>>(), ["evil.txt", "note.txt"].into());
+    assert_eq!(info(&d)[0], "Tïtle");
+    delete_bookmark(&mut d, 1).unwrap();
+    detach(&mut d, 0).unwrap();
+    assert_eq!(attachments(&d).len(), 1);
+    let mut v = vec![];
+    d.save_to(&mut v).unwrap();
+    assert_eq!(Pdf::load(Arc::new(v), None).unwrap().outline().len(), 2);
+}
+#[test]
+fn permissions_are_enforced() {
+    let _g = lock();
+    let v = Arc::new(surgery::lock(&basic().save().unwrap(), "", "boss", lopdf::Permissions::PRINTABLE).unwrap());
+    assert!(Pdf::load(v.clone(), None).unwrap().restricted());
+    assert!(!Pdf::load(v, Some("boss")).unwrap().restricted());
+}
+#[test]
+fn certificate_signature() {
+    let _g = lock();
+    let id = crate::cert::create("Ada Lövelace", "ada@example.com", "secret1").unwrap();
+    let src = std::fs::read(fx("basic.pdf")).unwrap();
+    assert!(crate::cert::sign(&src, &id, "wrong", "", "", true).is_err());
+    let (one, name) = crate::cert::sign(&src, &id, "secret1", "I approve", "Paris", true).unwrap();
+    assert!(one.starts_with(&src) && name.contains("Ada"));
+    let (two, _) = crate::cert::sign(&one, &id, "secret1", "", "", false).unwrap();
+    assert_eq!(Pdf::load(Arc::new(two.clone()), None).unwrap().page_count(), 3);
+    std::fs::write(std::env::temp_dir().join("pw-signed.pdf"), two).unwrap();
+    std::fs::write(std::env::temp_dir().join("pw-id.p12"), id).unwrap();
+}
+#[test]
+fn sheets_and_sizes() {
+    let _g = lock();
+    let p = basic();
+    p.crop(0, 20., 30., 40., 50.).unwrap();
+    p.crop(1, 25., 35., 45., 55.).unwrap();
+    let n = Pdf::load(Arc::new(p.n_up(2, 1, (792., 612.)).unwrap()), None).unwrap();
+    assert_eq!((n.page_count(), n.page_size(0)), (2, (792., 612.)));
+    let r = Pdf::load(Arc::new(p.resized(306., 396.).unwrap()), None).unwrap();
+    assert_eq!((r.page_size(0), r.page_size(1)), ((306., 396.), (396., 306.)));
+    for i in 0..3 {
+        // same picture, scaled and centred
+        let ((w, h), (pw, ph)) = (r.page_size(i), p.page_size(i));
+        let z = (w / pw).min(h / ph);
+        let c = p.chars(i).unwrap();
+        let t = Rect::from_pts(&c.iter().filter(|c| !c.c.is_control() && c.c != ' ').flat_map(|c| c.r.corners()).collect::<Vec<_>>());
+        let (dx, dy) = ((w - pw * z) / 2., (h - ph * z) / 2.);
+        let want = Rect::new(t.x0 * z + dx - 2., t.y0 * z + dy - 2., t.x1 * z + dx + 2., t.y1 * z + dy + 2.);
+        assert!(ink(&r, i, want) > 100, "page {i}");
+        assert_eq!(ink(&r, i, Rect::new(0., 0., w, want.y0.max(0.))), 0, "page {i}");
+    }
+}
+#[test]
+fn edited_paragraph_stays_one_paragraph() {
+    let _g = lock();
+    let mut p = para_doc();
+    let para = p.paras(0).unwrap().into_iter().find(|x| x.text.contains("committee")).unwrap();
+    assert!(para.style.family == Family::Serif);
+    // S is not in the document's font, so a stand-in is drawn after everything else
+    let new = format!("Surprisingly, {}", para.text);
+    assert!(p.rewrite(0, &[para.rewrite(&new, &para.style)]).unwrap());
+    let b = again(&p).paras(0).unwrap().into_iter().find(|x| x.text.contains("committee")).unwrap();
+    assert_eq!(b.text, new);
+    assert_eq!(b.line_count(), 3);
+}
+#[test]
+#[ignore]
+fn corpus_paragraphs() {
+    let _g = lock();
+    for f in std::fs::read_dir(std::env::var("PAGEWRIGHT_CORPUS").unwrap()).unwrap().map(|f| f.unwrap().path()) {
+        let Ok(p) = Pdf::open(&f, None) else { continue };
+        let t = std::time::Instant::now();
+        let paras = p.paras(0).unwrap_or_default();
+        let ms = t.elapsed().as_millis();
+        let (mut ok, mut sub, mut errs) = (0, 0, vec![]);
+        for q in paras.iter().filter(|q| q.text.chars().count() > 12).take(8) {
+            let mut d = Pdf::open(&f, None).unwrap();
+            let k = q.text.find(' ').map(|k| k + 1).unwrap_or(0);
+            let word: String = q.text[k..].split(' ').next().unwrap().into();
+            let new = format!("{}{word} {}", &q.text[..k], &q.text[k..]);
+            match d.rewrite(0, &[q.rewrite(&new, &q.style)]) {
+                Ok(s) => {
+                    let sq = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                    if sq(&again(&d).text(0).unwrap()).contains(&sq(&format!("{word}{word}"))) { ok += 1 } else { errs.push(format!("lost {new:.40}")) }
+                    sub += s as usize;
+                }
+                Err(e) => errs.push(e.to_string()),
+            }
+        }
+        if !paras.is_empty() { println!("{:<16} paras {:<3} multi {:<3} {ms}ms ok {ok} sub {sub} {errs:.1?}", f.file_name().unwrap().to_string_lossy(), paras.len(), paras.iter().filter(|q| q.line_count() > 1).count()); }
+    }
+}

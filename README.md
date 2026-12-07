@@ -2,8 +2,13 @@
 
 Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 
-- **Editor:** change existing text and pictures, add text, pictures, signatures, highlights, drawings, notes and stamps, fill forms, redact, organize pages, search, print.
-- **Tools:** merge, split, extract, remove, rotate, compress, repair, OCR, compare, images/Office to PDF, PDF to images/Word/Excel/PowerPoint/text, protect, unlock, watermark, page numbers, crop, flatten, remove metadata.
+- **Edit:** whole paragraphs that re-wrap, single lines, pictures, links, crop, find and replace.
+- **Comment:** highlight, underline, strike out, draw, notes, stamps, measure, list of all comments.
+- **Forms and sign:** fill in, create fields, drawn/typed/photo signatures, certificate signatures.
+- **Pages:** reorder, rotate, delete, insert, extract. **Protect:** redact (with a private-info finder), passwords, properties, attachments.
+- **View:** two pages, sepia, night, full-screen presenting, bookmarks, read aloud, snapshot.
+- **Ask:** summaries, translation and questions answered by [Ollama](https://ollama.com) on your own computer. Optional.
+- **30 tools** for merging, splitting, compressing, OCR, converting, signing, stamping and protecting in bulk.
 
 ## Install
 Linux: unpack `pagewright-linux-x64.tar.gz`, run `./install.sh` (`--uninstall` removes it).
@@ -28,9 +33,9 @@ Virtual machines without a graphics driver (WinBoat, for example) are fine: the 
 | `src/ui/` | the window (egui) |
 
 ## Known limits
-- Text is edited a line at a time; paragraphs do not re-wrap.
+- A longer paragraph grows downward; the text below it does not move out of the way.
 - New text: Latin, Greek and Cyrillic only.
 - Redacted pages become pictures. Document title and bookmarks are left alone.
-- Signatures are pictures, not digital certificates.
+- Certificate signing supports RSA IDs, without a timestamp server. Signatures are not checked when a PDF is opened.
 - Merging, splitting or extracting a fillable form keeps its answers but not its fields.
 - PDF to PowerPoint makes picture slides. No PDF/A output.

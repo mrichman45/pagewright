@@ -11,6 +11,10 @@ use std::os::raw::{c_char, c_int, c_ulong, c_void};
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+#[path = "para.rs"]
+mod para;
+pub use para::Para;
+
 pub type Rgb = [u8; 3];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -233,6 +237,10 @@ impl Pdf {
     pub fn restricted(&self) -> bool {
         const ALL: c_ulong = 0xF3C;
         self.is_encrypted() && unsafe { FPDF_GetDocPermissions(self.doc) } & ALL != ALL
+    }
+    /// Permission bit from the PDF: 4 print, 16 copy.
+    pub fn allows(&self, bit: c_ulong) -> bool {
+        !self.is_encrypted() || unsafe { FPDF_GetDocPermissions(self.doc) } & bit != 0
     }
     pub fn raw(&self) -> &Arc<Vec<u8>> {
         &self.data
@@ -534,6 +542,14 @@ impl Pdf {
         *self = p;
         Ok(())
     }
+    /// Change the file's structure directly.
+    pub fn restructure(&mut self, f: impl FnOnce(&mut lopdf::Document) -> Result<()>) -> Result<()> {
+        let mut doc = lopdf::Document::load_mem(&self.save()?)?;
+        f(&mut doc)?;
+        let mut v = vec![];
+        doc.save_to(&mut v)?;
+        self.swap(v)
+    }
     /// For each text run: PDFium's matrix, and its letters when they pair one-to-one with codes.
     fn runs(&self, i: usize) -> Result<(Vec<usize>, Vec<usize>, Vec<Mat>, Vec<Vec<String>>)> {
         self.with_text(i, |p, tp| unsafe {
@@ -593,7 +609,7 @@ impl Pdf {
         let after = new.render(i, 1.0, false, false)?;
         let moved = before.enumerate_pixels().filter(|(x, y, a)| {
             let b = after.get_pixel(*x, *y);
-            (0..3).any(|c| a[c].abs_diff(b[c]) > 48) && !touched.iter().any(|r| r.grow(3.).contains(pt(*x as f64, *y as f64)))
+            (0..3).any(|c| a[c].abs_diff(b[c]) > 48) && !touched.iter().chain(&ch.touched).any(|r| r.grow(3.).contains(pt(*x as f64, *y as f64)))
         });
         content::check(moved.count() < 12)?;
         let data = new.data.to_vec();
@@ -633,12 +649,12 @@ impl Pdf {
             let mut ch = content::Changes { blank: picked.iter().copied().collect(), ..Default::default() };
             if text == new && same_face {
                 written = true;
-                ch.draw = picked.iter().map(|n| content::Draw { like: *n, at: runs.at[*n].then(&z), body: None, color }).collect();
+                ch.draw = picked.iter().map(|n| content::Draw { like: *n, at: runs.at[*n].then(&z), body: None, color, plain: false }).collect();
             } else if same_face {
                 let map = pdf.letters(doc, i, page, runs, picked[0], &new);
                 if let Some(body) = content::spell(&new, &map) {
                     written = true;
-                    ch.draw.push(content::Draw { like: picked[0], at: start, body: Some(body), color });
+                    ch.draw.push(content::Draw { like: picked[0], at: start, body: Some(body), color, plain: false });
                 }
             }
             if !written {
@@ -669,7 +685,7 @@ impl Pdf {
     fn shift_text(&mut self, i: usize, objs: &[usize], touched: &[Rect], t: &Mat) -> Result<()> {
         self.surgery(i, touched, |_, _, _, runs| {
             let n = runs.slots(objs)?;
-            Ok(content::Changes { draw: n.iter().map(|k| content::Draw { like: *k, at: runs.at[*k].then(t), body: None, color: None }).collect(), blank: n.into_iter().collect(), ..Default::default() })
+            Ok(content::Changes { draw: n.iter().map(|k| content::Draw { like: *k, at: runs.at[*k].then(t), body: None, color: None, plain: false }).collect(), blank: n.into_iter().collect(), ..Default::default() })
         })
     }
     /// Letter to code, learned from text already drawn in the same font. An embedded font
@@ -1132,6 +1148,40 @@ impl Pdf {
         }
         Ok(())
     }
+    /// Several pages per sheet, or a fold-in-half booklet.
+    pub fn n_up(&self, across: usize, down: usize, sheet: (f64, f64)) -> Result<Vec<u8>> {
+        let d = unsafe { FPDF_ImportNPagesToOne(self.doc, sheet.0 as f32, sheet.1 as f32, across, down) };
+        if d.is_null() {
+            bail!("Those pages could not be combined.");
+        }
+        Self::wrap(d, Arc::new(vec![])).save()
+    }
+    /// Scale every page to fit a new page size, centred.
+    pub fn resized(&self, w: f64, h: f64) -> Result<Vec<u8>> {
+        let out = Pdf::new()?;
+        for i in 0..self.page_count() {
+            let (pw, ph) = self.page_size(i);
+            let (w, h) = if (pw > ph) == (w > h) { (w, h) } else { (h, w) };
+            out.insert_blank(i, w, h)?;
+            let z = (w / pw).min(h / ph);
+            unsafe {
+                let x = FPDF_NewXObjectFromPage(out.doc, self.doc, i as c_int);
+                if x.is_null() {
+                    bail!("Page {} could not be resized.", i + 1);
+                }
+                let o = FPDF_NewFormObjectFromXObject(x);
+                // Copied pages arrive already upright and cropped.
+                let m = Mat::new(z, 0., 0., z, (w - pw * z) / 2., (h - ph * z) / 2.);
+                FPDFPageObj_Transform(o, m.a, m.b, m.c, m.d, m.e, m.f);
+                let r = out.insert(i, o);
+                FPDF_CloseXObject(x);
+                r?;
+            }
+            out.close_pages();
+            self.trim_pages(8);
+        }
+        out.save()
+    }
     /// Copying pages between files leaves the form machinery behind, so burn answers in first.
     pub fn settle_form(&self) -> Result<bool> {
         if !self.has_form() {
@@ -1430,7 +1480,7 @@ fn obj_style(o: H, m: &Mat) -> (Style, String) {
         let family = if flags & 1 != 0 || has(&["mono", "courier", "consol", "code"]) {
             Family::Mono
         } else if !has(&["sans", "arial", "helvet", "calibri", "carlito", "verdana", "inter"])
-            && (flags & 2 != 0 || has(&["times", "serif", "georgia", "roman", "garamond", "cambria", "cmr", "cmb", "minion", "palat", "book"]))
+            && (flags & 2 != 0 || has(&["times", "serif", "georgia", "roman", "garamond", "cambria", "cmr", "cmb", "minion", "palat", "book", "gelasio", "caslon", "baskerville", "didot", "bodoni", "century", "charter", "merriweather", "lora", "playfair", "crimson", "tinos", "termes", "pagella", "bonum", "schola", "sfrm", "nimbusrom", "stix", "constantia", "antiqua", "utopia", "sabon", "bembo", "caladea"]))
         {
             Family::Serif
         } else {

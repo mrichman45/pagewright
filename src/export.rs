@@ -361,3 +361,74 @@ pub fn pptx(pdf: &Pdf, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
     f.extend(parts);
     pack(f)
 }
+
+pub fn csv(pdf: &Pdf) -> Result<Vec<u8>> {
+    let mut s = String::from("\u{feff}");
+    for i in 0..pdf.page_count() {
+        for row in cells(&pdf.chars(i)?) {
+            let r: Vec<String> = row.iter().map(|c| if c.1.contains([',', '"', '\n']) { format!("\"{}\"", c.1.replace('"', "\"\"")) } else { c.1.clone() }).collect();
+            s += &r.join(",");
+            s += "\r\n";
+        }
+        pdf.trim_pages(16);
+    }
+    Ok(s.into_bytes())
+}
+
+/// Paragraphs, headings and pictures in reading order, as one self-contained page.
+pub fn html(pdf: &Pdf, title: &str, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
+    let mut s = format!("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{}</title><style>body{{max-width:46rem;margin:2rem auto;padding:0 1rem;font:1rem/1.5 sans-serif}}img{{max-width:100%}}hr{{border:0;border-top:1px solid #ccc;margin:2rem 0}}</style></head><body>\n", esc(title));
+    let n = pdf.page_count();
+    for i in 0..n {
+        progress(i as f64 / n as f64);
+        if i > 0 {
+            s += "<hr>\n";
+        }
+        let paras = pdf.paras(i)?;
+        let mut sizes: Vec<f64> = paras.iter().flat_map(|p| std::iter::repeat_n(p.style.size, p.text.len() / 20 + 1)).collect();
+        sizes.sort_by(f64::total_cmp);
+        let body = sizes.get(sizes.len() / 2).copied().unwrap_or(12.);
+        let (pw, ph) = pdf.page_size(i);
+        let mut parts: Vec<(f64, String)> = vec![];
+        for p in &paras {
+            let k = p.style.size / body;
+            let tag = if k > 1.6 { "h1" } else if k > 1.25 { "h2" } else if k > 1.08 && p.style.bold { "h3" } else { "p" };
+            let (b, e) = if p.style.bold && tag == "p" { ("<b>", "</b>") } else { ("", "") };
+            parts.push((p.rect.y0, format!("<{tag}>{b}{}{e}</{tag}>\n", esc(&p.text))));
+        }
+        for it in pdf.items(i)?.iter().filter(|t| t.kind == ItemKind::Image && t.rect.w() > 16. && t.rect.h() > 16.) {
+            if it.rect.w() > pw * 0.9 && it.rect.h() > ph * 0.9 && !pdf.text(i)?.trim().is_empty() {
+                continue;
+            }
+            if let Ok(img) = pdf.item_image(i, it) {
+                let mut b = vec![];
+                img.write_to(&mut Cursor::new(&mut b), image::ImageFormat::Png)?;
+                parts.push((it.rect.y0, format!("<p><img alt=\"\" width=\"{:.0}\" src=\"data:image/png;base64,{}\"></p>\n", it.rect.w() * 96. / 72., base64(&b))));
+            }
+        }
+        if paras.is_empty() {
+            for row in cells(&pdf.chars(i)?) {
+                parts.push((row[0].0.y0, format!("<p>{}</p>\n", esc(&row.into_iter().map(|c| c.1).collect::<Vec<_>>().join(" ")))));
+            }
+        } else {
+            // Pictures slot in by height; text keeps the document's own order.
+            let pics = parts.split_off(paras.len());
+            for p in pics {
+                let at = parts.iter().position(|x| x.0 > p.0).unwrap_or(parts.len());
+                parts.insert(at, p);
+            }
+        }
+        s.extend(parts.into_iter().map(|p| p.1));
+        pdf.trim_pages(16);
+    }
+    Ok((s + "</body></html>\n").into_bytes())
+}
+fn base64(d: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    d.chunks(3)
+        .flat_map(|c| {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            [0, 1, 2, 3].map(|k| if k <= c.len() { A[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' })
+        })
+        .collect()
+}

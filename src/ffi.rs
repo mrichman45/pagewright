@@ -128,6 +128,7 @@ api! {
     FPDFBitmap_Destroy(b: H);
     FPDF_RenderPageBitmap(b: H, p: H, x: c_int, y: c_int, w: c_int, h: c_int, rot: c_int, flags: c_int);
     FPDF_ImportPagesByIndex(dst: H, src: H, idx: *const c_int, n: c_ulong, at: c_int) -> c_int;
+    FPDF_ImportNPagesToOne(src: H, w: c_float, h: c_float, x: usize, y: usize) -> H;
     FPDF_CopyViewerPreferences(dst: H, src: H) -> c_int;
     FPDF_MovePages(d: H, idx: *const c_int, n: c_ulong, dest: c_int) -> c_int;
     FPDFPage_New(d: H, i: c_int, w: c_double, h: c_double) -> H;

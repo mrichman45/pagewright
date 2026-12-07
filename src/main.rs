@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ai;
+mod cert;
 mod cli;
 mod content;
 mod engine;
@@ -7,6 +9,8 @@ mod ffi;
 mod geom;
 mod print;
 mod sign;
+mod structure;
+mod speech;
 mod surgery;
 #[cfg(test)]
 mod tests;

@@ -60,7 +60,7 @@ pub fn help() {
     for t in tools::TOOLS {
         let o: Vec<String> = t.opts.iter().map(|o| match o {
             tools::Opt::Choice(k, _, c) => format!("--{k} {}", c.iter().map(|x| format!("{:?}", x.0)).collect::<Vec<_>>().join("|").replace('"', if c.iter().any(|x| x.0.contains(' ')) { "\"" } else { "" })),
-            tools::Opt::Text(k, ..) | tools::Opt::Num(k, ..) | tools::Opt::Pass(k, _) | tools::Opt::Color(k, ..) => format!("--{k}"),
+            tools::Opt::Text(k, ..) | tools::Opt::Num(k, ..) | tools::Opt::Pass(k, _) | tools::Opt::File(k, ..) | tools::Opt::Color(k, ..) => format!("--{k}"),
         }).collect();
         println!("  {:<11} {:<36} {}", t.id, t.about, o.join(" "));
     }

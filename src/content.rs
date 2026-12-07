@@ -400,7 +400,7 @@ impl Page {
             }
             out.extend(b"BT ");
             out.extend(&st.font);
-            out.extend(format!(" {} Tf {} Tc {} Tw {} Tr {} Tm [", st.size, st.tc, st.tw, st.tr, mat(&d.at)).bytes());
+            out.extend(format!(" {} Tf {} Tc {} Tw {} Tr {} Tm [", st.size, if d.plain { 0. } else { st.tc }, if d.plain { 0. } else { st.tw }, st.tr, mat(&d.at)).bytes());
             out.extend(d.body.as_ref().unwrap_or(&s.body));
             out.extend(b"] TJ ET Q\n");
         }
@@ -420,6 +420,8 @@ pub struct Draw {
     /// New TJ array body, or the original text when None
     pub body: Option<Vec<u8>>,
     pub color: Option<[u8; 3]>,
+    /// Ignore the original letter and word spacing
+    pub plain: bool,
 }
 #[derive(Default)]
 pub struct Changes {
@@ -427,6 +429,8 @@ pub struct Changes {
     /// Move by this matrix (applied before the current one), or delete
     pub images: Vec<(usize, Option<Mat>)>,
     pub draw: Vec<Draw>,
+    /// Areas (as displayed) that are expected to look different
+    pub touched: Vec<Rect>,
 }
 
 /// Spell `text` with codes the document already uses for each letter.
@@ -452,13 +456,15 @@ pub fn check(ok: bool) -> Result<()> {
 /// Copy each layer page's drawing onto a page of `doc`, over or under what is there.
 /// `pairs` is (target page, layer page), both zero-based.
 pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], behind: bool) -> Result<()> {
-    let tag = format!("Pw{:x}", doc.max_id);
+    let first = doc.max_id;
     layer.renumber_objects_with(doc.max_id + 1);
     doc.max_id = layer.max_id;
     let from = layer.get_pages();
     let to = doc.get_pages();
     let mut jobs = vec![];
-    for (t, l) in pairs {
+    for (n, (t, l)) in pairs.iter().enumerate() {
+        // Unique per layer, so stacking several on one page never mixes up their fonts.
+        let tag = format!("Pw{first:x}x{n:x}");
         let lid = *from.get(&(*l as u32 + 1)).ok_or_else(|| anyhow!("Missing layer."))?;
         let tid = *to.get(&(*t as u32 + 1)).ok_or_else(|| anyhow!("Page {} is missing.", t + 1))?;
         let mut raw = vec![];
@@ -491,7 +497,7 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
             i = skip(&raw, e);
         }
         out.extend(b"Q\n");
-        jobs.push((tid, out, subs));
+        jobs.push((tid, out, subs, tag));
     }
     let skip_ids: HashSet<ObjectId> = from.values().copied().collect();
     for (id, mut o) in layer.objects {
@@ -502,7 +508,7 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
             doc.objects.insert(id, o);
         }
     }
-    for (tid, out, subs) in jobs {
+    for (tid, out, subs, tag) in jobs {
         // Resources may be shared with other pages, so this page gets its own copy.
         let mut res = Dictionary::new();
         let mut cur = Some(tid);

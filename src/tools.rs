@@ -15,6 +15,8 @@ pub enum Opt {
     Text(&'static str, &'static str, &'static str, &'static str),
     Num(&'static str, &'static str, f64, f64, f64),
     Pass(&'static str, &'static str),
+    /// key, label, extension
+    File(&'static str, &'static str, &'static [&'static str]),
     Color(&'static str, &'static str, &'static str),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +28,7 @@ pub enum Takes {
     TwoPdfs,
     Images,
     Office,
+    Nothing,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Tool {
@@ -41,6 +44,7 @@ pub const IMG_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif"
 pub const OFFICE_EXT: &[&str] = &["doc", "docx", "odt", "rtf", "txt", "ppt", "pptx", "odp", "xls", "xlsx", "ods", "csv", "html", "htm"];
 
 const PAGES: Opt = Opt::Text("pages", "Pages", "", "All pages, or e.g. 1-3, 7, 10-");
+const SHEET: Opt = Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("a4", "A4"), ("legal", "Legal"), ("a3", "A3"), ("a5", "A5")]);
 pub const TOOLS: &[Tool] = &[
     Tool { id: "merge", name: "Merge PDF", about: "Join files in any order", group: 0, takes: Takes::Pdfs, opts: &[] },
     Tool { id: "split", name: "Split PDF", about: "One file into several", group: 0, takes: Takes::EachPdf, opts: &[
@@ -51,6 +55,9 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "remove", name: "Remove pages", about: "Delete pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to remove", "", "e.g. 2, 5-6")] },
     Tool { id: "rotate", name: "Rotate PDF", about: "Turn pages upright", group: 0, takes: Takes::EachPdf, opts: &[
         Opt::Choice("angle", "Turn", &[("90", "90° right"), ("180", "180°"), ("270", "90° left")]), PAGES] },
+    Tool { id: "nup", name: "Pages per sheet", about: "Or a fold-over booklet", group: 0, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("layout", "Layout", &[("2", "2 per sheet"), ("4", "4 per sheet"), ("6", "6 per sheet"), ("9", "9 per sheet"), ("booklet", "Booklet (print both sides, fold)")]), SHEET] },
+    Tool { id: "resize", name: "Resize pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[SHEET] },
     Tool { id: "compress", name: "Compress PDF", about: "Make the file smaller", group: 1, takes: Takes::EachPdf, opts: &[
         Opt::Choice("level", "Strength", &[("balanced", "Balanced (150 dpi)"), ("light", "Light (200 dpi, best quality)"), ("strong", "Strong (96 dpi, smallest)")])] },
     Tool { id: "repair", name: "Repair PDF", about: "Rebuild a damaged file", group: 1, takes: Takes::EachPdf, opts: &[] },
@@ -67,7 +74,18 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "pdf2excel", name: "PDF to Excel", about: "Tables into cells", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2ppt", name: "PDF to PowerPoint", about: "One picture per slide", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2text", name: "PDF to text", about: "Plain text, nothing else", group: 3, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "protect", name: "Protect PDF", about: "Lock with a password", group: 4, takes: Takes::EachPdf, opts: &[Opt::Pass("new_password", "Password"), Opt::Pass("confirm", "Type it again")] },
+    Tool { id: "pdf2html", name: "PDF to HTML", about: "A simple web page", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdf2csv", name: "PDF to CSV", about: "Tables as plain data", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "protect", name: "Protect PDF", about: "Lock with a password", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Pass("new_password", "Password to open"), Opt::Pass("confirm", "Type it again"),
+        Opt::Choice("limit", "Without the owner password", &[("none", "No limits"), ("edit", "No changes"), ("copy", "No changes or copying"), ("all", "No changes, copying or printing")]),
+        Opt::Pass("owner", "Owner password (for limits)")] },
+    Tool { id: "certsign", name: "Certificate sign", about: "Sign with a digital ID", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::File("id", "Digital ID", &["p12", "pfx"]), Opt::Pass("id_password", "ID password"),
+        Opt::Text("reason", "Reason", "", "Optional, e.g. I approve this"), Opt::Text("place", "Location", "", "Optional"),
+        Opt::Choice("show", "Signature box", &[("yes", "On the last page"), ("no", "Invisible")])] },
+    Tool { id: "makeid", name: "Create digital ID", about: "For certificate signing", group: 4, takes: Takes::Nothing, opts: &[
+        Opt::Text("name", "Your name", "", ""), Opt::Text("email", "Email", "", "Optional"), Opt::Pass("new_password", "New password"), Opt::Pass("confirm", "Type it again")] },
     Tool { id: "unlock", name: "Unlock PDF", about: "Remove its password", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "watermark", name: "Watermark", about: "Text across every page", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Text("text", "Text", "CONFIDENTIAL", ""), Opt::Color("color", "Color", "#B03030"),
@@ -78,6 +96,10 @@ pub const TOOLS: &[Tool] = &[
         Opt::Choice("pos", "Position", &[("bc", "Bottom center"), ("br", "Bottom right"), ("bl", "Bottom left"), ("tc", "Top center"), ("tr", "Top right"), ("tl", "Top left")]),
         Opt::Choice("format", "Format", &[("{n}", "1"), ("{n} / {t}", "1 / 10"), ("Page {n} of {t}", "Page 1 of 10")]),
         Opt::Num("start", "Start at", 1., 0., 99999.), Opt::Num("size", "Text size", 11., 6., 40.), PAGES] },
+    Tool { id: "header", name: "Header and footer", about: "Also Bates numbering", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Text("tl", "Top left", "", "{n} page  {t} total  {date}"), Opt::Text("tc", "Top center", "", "{file} file name"), Opt::Text("tr", "Top right", "", "{bates} number across files"),
+        Opt::Text("bl", "Bottom left", "", ""), Opt::Text("bc", "Bottom center", "", ""), Opt::Text("br", "Bottom right", "", ""),
+        Opt::Num("start", "Bates start", 1., 0., 99999999.), Opt::Num("digits", "Bates digits", 6., 1., 12.), Opt::Num("size", "Text size", 10., 5., 40.), PAGES] },
     Tool { id: "crop", name: "Crop PDF", about: "Trim the page margins", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Num("left", "Left (points)", 36., 0., 2000.), Opt::Num("top", "Top (points)", 36., 0., 2000.),
         Opt::Num("right", "Right (points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (points)", 36., 0., 2000.), PAGES] },
@@ -94,7 +116,7 @@ pub fn defaults(t: &Tool) -> BTreeMap<String, String> {
         Opt::Choice(k, _, c) => (k.to_string(), c[0].0.to_string()),
         Opt::Text(k, _, d, _) | Opt::Color(k, _, d) => (k.to_string(), d.to_string()),
         Opt::Num(k, _, d, _, _) => (k.to_string(), d.to_string()),
-        Opt::Pass(k, _) => (k.to_string(), String::new()),
+        Opt::Pass(k, _) | Opt::File(k, ..) => (k.to_string(), String::new()),
     }).collect()
 }
 
@@ -218,6 +240,18 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     let get = |k: &str| opts.get(k).map(String::as_str).unwrap_or("");
     let num = |k: &str| get(k).parse::<f64>().map_err(|_| anyhow!("“{}” is not a number.", get(k)));
     let pw = Some(get("password")).filter(|p| !p.is_empty());
+    if tool.takes == Takes::Nothing {
+        if o.contains_key("confirm") && get("confirm") != get("new_password") { bail!("The two passwords do not match."); }
+        let id = crate::cert::create(get("name"), get("email"), get("new_password"))?;
+        let dir = out.map(Path::to_path_buf).or_else(dirs::document_dir).or_else(dirs::home_dir).unwrap_or_default();
+        std::fs::create_dir_all(&dir)?;
+        let safe: String = get("name").trim().chars().filter(|c| c.is_alphanumeric() || " -_.".contains(*c)).collect();
+        let p = fresh(&dir, &format!("{safe} digital ID"), "p12");
+        write_atomic(&p, &id)?;
+        emit(Event::Output(p));
+        emit(Event::Note("Keep this file and its password safe. Because you made it yourself, other people’s PDF apps will show your name as “not verified” until they choose to trust it.".into()));
+        return Ok(());
+    }
     if inputs.is_empty() {
         bail!("Add a file first.");
     }
@@ -230,6 +264,8 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     }
     let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let count = inputs.len() as f64;
+    let mut bates = get("start").parse::<f64>().unwrap_or(1.) as u64;
+    let sheet = match get("sheet") { "a4" => (595.28, 841.89), "legal" => (612., 1008.), "a3" => (841.89, 1190.55), "a5" => (419.53, 595.28), _ => (612., 792.) };
 
     match tool.takes {
         Takes::Pdfs => {
@@ -296,7 +332,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
             }
             return Ok(());
         }
-        Takes::EachPdf => {}
+        Takes::EachPdf | Takes::Nothing => {}
     }
 
     for (k, f) in inputs.iter().enumerate() {
@@ -426,7 +462,21 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "protect" => {
                     if opts.contains_key("confirm") && o.contains_key("confirm") && get("confirm") != get("new_password") { bail!("The two passwords do not match."); }
-                    done.push((format!("{name} protected"), "pdf", surgery::encrypt(&d.save()?, get("new_password"))?));
+                    let (user, owner, all) = (get("new_password"), get("owner"), lopdf::Permissions::all());
+                    let (edit, copy) = (lopdf::Permissions::MODIFIABLE | lopdf::Permissions::ANNOTABLE | lopdf::Permissions::FILLABLE | lopdf::Permissions::ASSEMBLABLE, lopdf::Permissions::COPYABLE | lopdf::Permissions::COPYABLE_FOR_ACCESSIBILITY);
+                    let allow = match get("limit") {
+                        "edit" => all - edit,
+                        "copy" => all - edit - copy,
+                        "all" => all - edit - copy - lopdf::Permissions::PRINTABLE - lopdf::Permissions::PRINTABLE_IN_HIGH_QUALITY,
+                        _ => all,
+                    };
+                    let data = if get("limit") == "none" { surgery::encrypt(&d.save()?, user)? } else {
+                        if owner.is_empty() { bail!("Limits need an owner password, which is what lifts them again."); }
+                        if owner == user { bail!("Use a different owner password, or the limits would not apply to anyone."); }
+                        notes.push("Well-behaved PDF apps respect these limits, but they are not a hard lock. Only the password to open truly protects the content.".into());
+                        surgery::lock(&d.save()?, user, owner, allow)?
+                    };
+                    done.push((format!("{name} protected"), "pdf", data));
                 }
                 "unlock" => {
                     if !d.is_encrypted() { notes.push(format!("{name} is not locked.")); } else { done.push((format!("{name} unlocked"), "pdf", d.save()?)); }
@@ -464,6 +514,60 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     d.add_labels(&labels, false)?;
                     done.push((format!("{name} numbered"), "pdf", d.save()?));
                 }
+                "certsign" => {
+                    if get("id").is_empty() { bail!("Choose your digital ID (a .p12 or .pfx file). You can make one with Create digital ID."); }
+                    let id = std::fs::read(get("id")).with_context(|| get("id").to_string())?;
+                    // Earlier signatures stay valid only if their bytes are left alone.
+                    let raw = d.raw().to_vec();
+                    let (v, who) = crate::cert::sign(&raw, &id, get("id_password"), get("reason"), get("place"), get("show") == "yes")?;
+                    notes.push(format!("Signed as {who}. Any later change to the file will show the signature as broken."));
+                    done.push((format!("{name} signed"), "pdf", v));
+                }
+                "header" => {
+                    let list = pages()?;
+                    let size = num("size")?;
+                    let (y, mo, da, ..) = crate::cert::civil(crate::cert::now());
+                    let mut labels = vec![];
+                    for (j, i) in list.iter().enumerate() {
+                        let (w, h) = d.page_size(*i);
+                        for pos in ["tl", "tc", "tr", "bl", "bc", "br"] {
+                            let text = get(pos).replace("{n}", &(j + 1).to_string()).replace("{t}", &list.len().to_string()).replace("{date}", &format!("{y}-{mo:02}-{da:02}")).replace("{file}", &name).replace("{bates}", &format!("{bates:0w$}", w = num("digits")? as usize));
+                            if text.trim().is_empty() { continue; }
+                            let st = Style { size, ..Default::default() };
+                            let half = d.text_width(&text, &st) / 2.;
+                            let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
+                            labels.push((*i, Label { at: pt(x, if pos.starts_with('t') { 26. } else { h - 26. }), text, style: st, deg: 0., alpha: 255 }));
+                        }
+                        bates += 1;
+                    }
+                    if labels.is_empty() { bail!("Fill in at least one of the six positions."); }
+                    d.add_labels(&labels, false)?;
+                    done.push((format!("{name} headed"), "pdf", d.save()?));
+                }
+                "resize" => { d.flatten()?; done.push((format!("{name} resized"), "pdf", d.resized(sheet.0, sheet.1)?)); }
+                "nup" => {
+                    d.flatten()?;
+                    let wide = (sheet.1, sheet.0);
+                    let v = match get("layout") {
+                        "booklet" => {
+                            let (w, h) = d.page_size(0);
+                            while d.page_count() % 4 != 0 { d.insert_blank(d.page_count(), w, h)?; }
+                            let n = d.page_count();
+                            let order: Vec<usize> = (0..n / 4).flat_map(|s| [n - 1 - 2 * s, 2 * s, 2 * s + 1, n - 2 - 2 * s]).collect();
+                            let b = Pdf::new()?;
+                            b.import(&d, &order, 0)?;
+                            notes.push("Print on both sides, flipping on the short edge, then fold the stack in half.".into());
+                            b.n_up(2, 1, wide)?
+                        }
+                        "4" => d.n_up(2, 2, sheet)?,
+                        "6" => d.n_up(3, 2, wide)?,
+                        "9" => d.n_up(3, 3, sheet)?,
+                        _ => d.n_up(2, 1, wide)?,
+                    };
+                    done.push((format!("{name} sheets"), "pdf", v));
+                }
+                "pdf2html" => { let v = export::html(&d, &name, &mut step)?; done.push((name.clone(), "html", v)); }
+                "pdf2csv" => { let v = export::csv(&d)?; done.push((name.clone(), "csv", v)); }
                 "crop" => {
                     for i in pages()? { d.crop(i, num("left")?, num("top")?, num("right")?, num("bottom")?)?; }
                     notes.push("Cropping hides the margins; the content there is still in the file. Use Redact to remove something for good.".into());
