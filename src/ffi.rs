@@ -238,8 +238,27 @@ fn api() -> &'static Api {
     API.get().and_then(|r| r.as_ref().ok()).expect("PDFium is not loaded")
 }
 
-fn candidates() -> Vec<PathBuf> {
-    let name = if cfg!(windows) { "pdfium.dll" } else { "libpdfium.so" };
+/// Windows builds carry PDFium inside the exe. It is unpacked once to the user's own
+/// app-data folder, and replaced if that copy is not byte-for-byte ours.
+#[cfg(windows)]
+fn candidates() -> Result<Vec<PathBuf>, String> {
+    const DLL: &[u8] = include_bytes!("../vendor/windows/pdfium.dll");
+    let dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("pagewright");
+    let path = dir.join(format!("pdfium-{}.dll", env!("CARGO_PKG_VERSION")));
+    let good = || std::fs::read(&path).is_ok_and(|d| d == DLL);
+    if !good() {
+        let tmp = dir.join(format!("pdfium-{}.part", std::process::id()));
+        let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, DLL)).and_then(|_| std::fs::rename(&tmp, &path));
+        // Another window may have unpacked it at the same moment.
+        if !good() {
+            return Err(format!("Could not unpack the PDF library to {}: {}", dir.display(), r.err().map(|e| e.to_string()).unwrap_or_default()));
+        }
+    }
+    Ok(vec![path])
+}
+#[cfg(not(windows))]
+fn candidates() -> Result<Vec<PathBuf>, String> {
+    let name = "libpdfium.so";
     let mut v = vec![];
     if let Some(p) = std::env::var_os("PAGEWRIGHT_PDFIUM") {
         v.push(PathBuf::from(p));
@@ -248,20 +267,17 @@ fn candidates() -> Vec<PathBuf> {
         v.push(dir.join(name));
         v.push(dir.join("../lib/pagewright").join(name));
     }
-    if cfg!(not(windows)) {
-        v.push(PathBuf::from("/usr/lib/pagewright").join(name));
-    }
+    v.push(PathBuf::from("/usr/lib/pagewright").join(name));
     if cfg!(debug_assertions) || cfg!(test) {
-        let d = if cfg!(windows) { "vendor/windows" } else { "vendor/linux" };
-        v.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(d).join(name));
+        v.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/linux").join(name));
     }
-    v
+    Ok(v)
 }
 
 /// Load PDFium once. Safe to call repeatedly.
 pub fn init() -> Result<(), String> {
     API.get_or_init(|| unsafe {
-        let tried = candidates();
+        let tried = candidates()?;
         for p in tried.iter().filter(|p| p.exists()) {
             let lib = libloading::Library::new(p).map_err(|e| format!("Could not load {}: {e}", p.display()))?;
             let api = Api::load(Box::leak(Box::new(lib)))?;

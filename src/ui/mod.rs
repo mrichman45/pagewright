@@ -717,7 +717,15 @@ impl App {
                     ui.label("Offline PDF editor and toolbox. Built on PDFium.");
                     ui.add_space(6.);
                     egui::Grid::new("keys").spacing([24., 6.]).show(ui, |ui| for (a, b) in [("Ctrl+O", "Open"), ("Ctrl+S, Ctrl+Shift+S", "Save, Save as"), ("Ctrl+Z, Ctrl+Y", "Undo, Redo"), ("Ctrl+F", "Find"), ("Ctrl+P", "Print"), ("Ctrl+wheel, Ctrl +/-", "Zoom"), ("Ctrl+W", "Close tab"), ("Delete", "Remove what’s selected"), ("Esc", "Back to Select")] { ui.label(RichText::new(a).font(theme::semibold(13.))); ui.label(b); ui.end_row(); });
-                    if ui.button("Close").clicked() { keep = false; }
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() { keep = false; }
+                        if ui.button("Licenses").clicked() {
+                            let p = cfg_dir().join("THIRD-PARTY.txt");
+                            let _ = std::fs::create_dir_all(cfg_dir());
+                            let _ = std::fs::write(&p, include_bytes!("../../THIRD-PARTY.txt"));
+                            let _ = open::that_detached(p);
+                        }
+                    });
                 }
             }
         });

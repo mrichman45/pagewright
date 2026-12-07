@@ -16,8 +16,7 @@ SetCompressor /SOLID lzma
 !define UN "Software\Microsoft\Windows\CurrentVersion\Uninstall\Pagewright"
 Section
   SetOutPath "$INSTDIR"
-  File "${EXE}"
-  File "../vendor/windows/pdfium.dll"
+  File "/oname=pagewright.exe" "${EXE}"
   File "../THIRD-PARTY.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Pagewright.lnk" "$INSTDIR\pagewright.exe"

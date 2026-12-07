@@ -7,13 +7,13 @@ Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 
 ## Install
 Linux: unpack `pagewright-linux-x64.tar.gz`, run `./install.sh` (`--uninstall` removes it).
-Windows: run `Pagewright-Setup.exe`. It is not code-signed, so SmartScreen may ask you to confirm.
+Windows: run `Pagewright.exe` (one file, nothing to install) or `Pagewright-Setup.exe` (adds a Start menu entry). They are not code-signed, so SmartScreen may ask you to confirm.
 
 ## Command line (Linux)
 `pagewright --help` lists every tool, e.g. `pagewright tool compress scan.pdf --level strong`. Originals are never overwritten.
 
 ## Build
-`./build-all.sh` (see the top of that file for packages). Tests: `cargo test`.
+`./build-all.sh windows` makes a single `dist/Pagewright.exe` from Linux, `./build-all.sh linux` the Linux package, and `./build-all.sh` both. Packages needed are listed at the top of the script. Tests: `cargo test`.
 
 ## Code
 | File | Job |
