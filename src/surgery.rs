@@ -1,0 +1,407 @@
+//! Whole-file operations done on the raw PDF structure: passwords, compression, true redaction.
+use crate::engine::Pdf;
+use crate::geom::*;
+use anyhow::{anyhow, bail, Context, Result};
+use image::{imageops::FilterType, DynamicImage, GrayImage, RgbImage};
+use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+use lopdf::{dictionary, Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectId, Permissions, SaveOptions, Stream};
+use rand::Rng;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
+use std::sync::Arc;
+
+fn load(d: &[u8]) -> Result<Document> {
+    Document::load_mem(d).context("This PDF's structure could not be read.")
+}
+fn store(mut doc: Document) -> Result<Vec<u8>> {
+    let mut v = vec![];
+    doc.save_to(&mut v)?;
+    Ok(v)
+}
+
+/// AES-256. The same password opens the file and grants full rights.
+pub fn encrypt(data: &[u8], password: &str) -> Result<Vec<u8>> {
+    if password.is_empty() {
+        bail!("Enter a password.");
+    }
+    if password.len() > 127 {
+        bail!("That password is too long.");
+    }
+    let mut doc = load(data)?;
+    if doc.trailer.get(b"ID").is_err() {
+        let id: [u8; 16] = rand::rng().random();
+        let s = Object::String(id.to_vec(), lopdf::StringFormat::Hexadecimal);
+        doc.trailer.set("ID", Object::Array(vec![s.clone(), s]));
+    }
+    let key: [u8; 32] = rand::rng().random();
+    let f: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+    let v = EncryptionVersion::V5 {
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), f)]),
+        file_encryption_key: &key,
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: password,
+        user_password: password,
+        permissions: Permissions::all(),
+    };
+    let st = EncryptionState::try_from(v).map_err(|e| anyhow!("Encryption failed: {e}"))?;
+    doc.encrypt(&st).map_err(|e| anyhow!("Encryption failed: {e}"))?;
+    let out = store(doc)?;
+    // Never hand back a "protected" file that opens without the password, or not at all.
+    let a = Arc::new(out);
+    if Pdf::load(a.clone(), None).is_ok() || Pdf::load(a.clone(), Some(password)).is_err() {
+        bail!("The protected file failed its check, so it was not saved.");
+    }
+    Ok(Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))
+}
+
+/// After deleting pages: drop form answers, and any page bodies still referenced by
+/// bookmarks or links, that belonged to them.
+pub fn purge_deleted(data: &[u8]) -> Result<Vec<u8>> {
+    let mut doc = load(data)?;
+    let pages: HashSet<ObjectId> = doc.get_pages().into_values().collect();
+    let mut live: HashSet<ObjectId> = HashSet::new();
+    for id in &pages {
+        if let Ok(a) = doc.get_dictionary(*id).and_then(|d| d.get(b"Annots")) {
+            if let Ok((_, Object::Array(a))) = doc.dereference(a) {
+                live.extend(a.iter().filter_map(|o| o.as_reference().ok()));
+            }
+        }
+    }
+    // A field is live if it, or anything below it, is on a page; parents hold shared values.
+    let mut keep = live.clone();
+    for id in &live {
+        let mut cur = *id;
+        for _ in 0..32 {
+            match doc.get_dictionary(cur).and_then(|d| d.get(b"Parent")).and_then(|p| p.as_reference()) {
+                Ok(p) if !pages.contains(&p) => {
+                    keep.insert(p);
+                    cur = p;
+                }
+                _ => break,
+            }
+        }
+    }
+    let name = |d: &Dictionary, k: &[u8]| d.get(k).and_then(|n| n.as_name()).map(|n| n.to_vec()).unwrap_or_default();
+    let dead: HashSet<ObjectId> = doc
+        .objects
+        .iter()
+        .filter(|(id, o)| match o {
+            Object::Dictionary(d) => (name(d, b"Type") == b"Page" && !pages.contains(id)) || ((name(d, b"Subtype") == b"Widget" || d.has(b"FT") || (d.has(b"T") && d.has(b"Kids"))) && !keep.contains(id)),
+            _ => false,
+        })
+        .map(|x| *x.0)
+        .collect();
+    let gone = |x: &Object| x.as_reference().map(|r| dead.contains(&r)).unwrap_or(false);
+    let clean = |d: &mut Dictionary| {
+        for k in [&b"Kids"[..], b"Fields", b"CO"] {
+            if let Ok(Object::Array(a)) = d.get_mut(k) {
+                a.retain(|x| !gone(x));
+            }
+        }
+        if !dead.is_empty() {
+            d.remove(b"XFA");
+        }
+    };
+    for o in doc.objects.values_mut() {
+        match o {
+            Object::Dictionary(d) => {
+                clean(d);
+                if let Ok(Object::Dictionary(f)) = d.get_mut(b"AcroForm") {
+                    clean(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for id in dead {
+        doc.objects.insert(id, Object::Null);
+    }
+    doc.prune_objects();
+    store(doc)
+}
+
+fn ascii85(d: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, mut g, mut n) = (Vec::with_capacity(d.len() * 4 / 5), 0u32, 0);
+    for &c in d {
+        match c {
+            b'~' => break,
+            b'z' if n == 0 => out.extend([0; 4]),
+            b'!'..=b'u' => {
+                g = g.wrapping_mul(85).wrapping_add((c - b'!') as u32);
+                n += 1;
+                if n == 5 {
+                    out.extend(g.to_be_bytes());
+                    (g, n) = (0, 0);
+                }
+            }
+            c if c.is_ascii_whitespace() || c == 0 => {}
+            _ => return None,
+        }
+    }
+    if n > 1 {
+        for _ in n..5 {
+            g = g.wrapping_mul(85).wrapping_add(84);
+        }
+        out.extend(&g.to_be_bytes()[..n - 1]);
+    }
+    Some(out)
+}
+
+pub fn strip_metadata(data: &[u8]) -> Result<Vec<u8>> {
+    let mut doc = load(data)?;
+    doc.trailer.remove(b"Info");
+    for o in doc.objects.values_mut() {
+        match o {
+            Object::Dictionary(d) => {
+                d.remove(b"Metadata");
+                d.remove(b"PieceInfo");
+            }
+            Object::Stream(s) => {
+                s.dict.remove(b"Metadata");
+                s.dict.remove(b"PieceInfo");
+            }
+            _ => {}
+        }
+    }
+    doc.prune_objects();
+    store(doc)
+}
+
+#[derive(Clone, Copy)]
+pub struct Preset {
+    pub dpi: f64,
+    pub quality: u8,
+}
+
+fn components(doc: &Document, d: &Dictionary) -> Option<usize> {
+    let mut cs = d.get(b"ColorSpace").ok()?;
+    cs = doc.dereference(cs).ok()?.1;
+    match cs {
+        Object::Name(n) => match n.as_slice() {
+            b"DeviceGray" | b"G" => Some(1),
+            b"DeviceRGB" | b"RGB" => Some(3),
+            _ => None,
+        },
+        Object::Array(a) => match a.first()?.as_name().ok()? {
+            b"ICCBased" => {
+                let s = doc.dereference(a.get(1)?).ok()?.1.as_stream().ok()?;
+                match s.dict.get(b"N").ok()?.as_i64().ok()? {
+                    1 => Some(1),
+                    3 => Some(3),
+                    _ => None,
+                }
+            }
+            b"CalRGB" => Some(3),
+            b"CalGray" => Some(1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn jpeg(img: &DynamicImage, q: u8) -> Result<Vec<u8>> {
+    let mut v = vec![];
+    img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, q))?;
+    Ok(v)
+}
+
+fn shrink(doc: &Document, s: &Stream, cap: f64, q: u8) -> Option<(Vec<u8>, u32, u32)> {
+    let d = &s.dict;
+    let int = |k: &[u8]| doc.dereference(d.get(k).ok()?).ok()?.1.as_i64().ok();
+    if d.has(b"Decode") || d.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) || int(b"BitsPerComponent")? != 8 {
+        return None;
+    }
+    // A colour-key mask would no longer match after re-encoding.
+    if let Ok(m) = d.get(b"Mask") {
+        if matches!(doc.dereference(m).ok()?.1, Object::Array(_)) {
+            return None;
+        }
+    }
+    let (w, h, n) = (int(b"Width")? as u32, int(b"Height")? as u32, components(doc, d)?);
+    if w < 32 || h < 32 || w as u64 * h as u64 > 400_000_000 {
+        return None;
+    }
+    let mut filters: Vec<Vec<u8>> = match d.get(b"Filter") {
+        Ok(_) => s.filters().ok()?.iter().map(|f| f.to_vec()).collect(),
+        Err(_) => vec![],
+    };
+    let mut body = std::borrow::Cow::Borrowed(&s.content);
+    if filters.first().is_some_and(|f| f == b"ASCII85Decode") && filters.get(1).is_some_and(|f| f == b"DCTDecode") {
+        body = std::borrow::Cow::Owned(ascii85(&s.content)?);
+        filters.remove(0);
+    }
+    let was_jpeg = filters.len() == 1 && filters[0] == b"DCTDecode";
+    let img = if was_jpeg {
+        let i = image::load_from_memory_with_format(&body, image::ImageFormat::Jpeg).ok()?;
+        if i.width() != w || i.height() != h || i.color().channel_count() as usize != n {
+            return None;
+        }
+        i
+    } else if filters.is_empty() || (filters.len() == 1 && filters[0] == b"FlateDecode") {
+        let raw = if filters.is_empty() { s.content.clone() } else { s.decompressed_content().ok()? };
+        let want = w as usize * h as usize * n;
+        if raw.len() < want {
+            return None;
+        }
+        let raw = raw[..want].to_vec();
+        if n == 1 { DynamicImage::ImageLuma8(GrayImage::from_raw(w, h, raw)?) } else { DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw)?) }
+    } else {
+        return None;
+    };
+    let k = (cap / w.max(h) as f64).min(1.0);
+    let img = if k < 0.95 { img.resize_exact(((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1), FilterType::Lanczos3) } else { img };
+    let j = jpeg(&img, q).ok()?;
+    // Lossless pictures (screenshots, charts) only become JPEG when it clearly pays off.
+    let limit = if was_jpeg { 0.92 } else { 0.6 };
+    ((j.len() as f64) < s.content.len() as f64 * limit).then(|| (j, img.width(), img.height()))
+}
+
+/// Returns None when the file is already as small as it will get.
+pub fn compress(data: &[u8], p: Preset, longest_page_pt: f64, progress: &mut dyn FnMut(f64)) -> Result<Option<Vec<u8>>> {
+    let mut doc = load(data)?;
+    let cap = (longest_page_pt / 72.0 * p.dpi).max(400.0);
+    let mut soft: HashSet<ObjectId> = HashSet::new();
+    let mut imgs = vec![];
+    for (id, o) in &doc.objects {
+        if let Object::Stream(s) = o {
+            if s.dict.get(b"Subtype").and_then(|n| n.as_name()).unwrap_or(b"") == b"Image" {
+                imgs.push(*id);
+                for k in [&b"SMask"[..], b"Mask"] {
+                    if let Ok(Object::Reference(r)) = s.dict.get(k) {
+                        soft.insert(*r);
+                    }
+                }
+            }
+        }
+    }
+    let total = imgs.len().max(1) as f64;
+    for (n, id) in imgs.into_iter().enumerate() {
+        progress(n as f64 / total);
+        if soft.contains(&id) {
+            continue;
+        }
+        let Some(Object::Stream(s)) = doc.objects.get(&id) else { continue };
+        if let Some((bytes, w, h)) = shrink(&doc, s, cap, p.quality) {
+            if let Some(Object::Stream(s)) = doc.objects.get_mut(&id) {
+                s.dict.remove(b"DecodeParms");
+                s.dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+                s.dict.set("Width", w as i64);
+                s.dict.set("Height", h as i64);
+                s.dict.set("Length", bytes.len() as i64);
+                s.content = bytes;
+                s.allows_compression = false;
+            }
+        }
+    }
+    doc.prune_objects();
+    doc.renumber_objects();
+    doc.compress();
+    let mut v = vec![];
+    doc.save_with_options(&mut v, SaveOptions::builder().use_object_streams(true).use_xref_streams(true).compression_level(9).build())?;
+    // Make sure nothing was lost before preferring the smaller file.
+    let before = Pdf::load(Arc::new(data.to_vec()), None)?.page_count();
+    let ok = Pdf::load(Arc::new(v.clone()), None).map(|d| d.page_count() == before).unwrap_or(false);
+    Ok((ok && v.len() < data.len()).then_some(v))
+}
+
+/// Permanently remove everything under `areas`. Each affected page becomes a picture of
+/// itself with black boxes, and the original text, images, comments and field values
+/// for that page are deleted from the file.
+pub fn redact(src: &mut Pdf, areas: &BTreeMap<usize, Vec<Rect>>) -> Result<Vec<u8>> {
+    const DPI: f64 = 200.0;
+    src.enable_form();
+    let mut pics = vec![];
+    for (i, rects) in areas.iter().filter(|a| !a.1.is_empty()) {
+        let mut img = src.render_rgb(*i, DPI)?;
+        let k = DPI / 72.0;
+        for r in rects {
+            let (x0, y0) = ((r.x0 * k).floor().max(0.) as u32, (r.y0 * k).floor().max(0.) as u32);
+            let (x1, y1) = (((r.x1 * k).ceil().max(0.) as u32).min(img.width()), ((r.y1 * k).ceil().max(0.) as u32).min(img.height()));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, image::Rgb([0, 0, 0]));
+                }
+            }
+        }
+        pics.push((*i, img, src.page_size(*i)));
+    }
+    let mut doc = load(&src.save()?)?;
+    let ids = doc.get_pages();
+    let mut dead: BTreeSet<ObjectId> = BTreeSet::new();
+    for (i, img, (w, h)) in pics {
+        let id = *ids.get(&(i as u32 + 1)).ok_or_else(|| anyhow!("Page {} is missing.", i + 1))?;
+        let parent = doc.get_dictionary(id)?.get(b"Parent").cloned()?;
+        // Comments and fields hold their own copies of text.
+        if let Ok(a) = doc.get_dictionary(id)?.get(b"Annots").cloned() {
+            if let Object::Array(a) = doc.dereference(&a)?.1.clone() {
+                dead.extend(a.iter().filter_map(|o| o.as_reference().ok()));
+            }
+        }
+        let (iw, ih) = img.dimensions();
+        let j = jpeg(&DynamicImage::ImageRgb8(img.clone()), 88)?;
+        let mut z = flate(img.as_raw())?;
+        let filter: &[u8] = if z.len() <= j.len() {
+            b"FlateDecode"
+        } else {
+            z = j;
+            b"DCTDecode"
+        };
+        let im = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => iw as i64, "Height" => ih as i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => Object::Name(filter.to_vec()) },
+            z,
+        ).with_compression(false));
+        let c = doc.add_object(Stream::new(dictionary! {}, format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q").into_bytes()));
+        doc.objects.insert(id, Object::Dictionary(dictionary! {
+            "Type" => "Page", "Parent" => parent, "MediaBox" => vec![0.into(), 0.into(), Object::Real(w as f32), Object::Real(h as f32)],
+            "Rotate" => 0, "Contents" => c, "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => im } }
+        }));
+    }
+    for id in &dead {
+        let mut cur = Some(*id);
+        for _ in 0..16 {
+            let Some(c) = cur else { break };
+            cur = None;
+            if let Some(Object::Dictionary(d)) = doc.objects.get_mut(&c) {
+                for k in [&b"V"[..], b"DV", b"RV", b"Contents", b"RC", b"AP", b"MK", b"TU"] {
+                    d.remove(k);
+                }
+                cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
+            }
+        }
+    }
+    let gone = |o: &Object| o.as_reference().map(|r| dead.contains(&r)).unwrap_or(false);
+    for o in doc.objects.values_mut() {
+        if let Object::Dictionary(d) = o {
+            for k in [&b"Kids"[..], b"Fields"] {
+                if let Ok(Object::Array(a)) = d.get_mut(k) {
+                    a.retain(|x| !gone(x));
+                }
+            }
+            if let Ok(Object::Dictionary(f)) = d.get_mut(b"AcroForm") {
+                f.remove(b"XFA");
+                if let Ok(Object::Array(a)) = f.get_mut(b"Fields") {
+                    a.retain(|x| !gone(x));
+                }
+            }
+            // XFA forms duplicate every field value; tagged structure can duplicate page text.
+            d.remove(b"XFA");
+            d.remove(b"StructTreeRoot");
+            d.remove(b"MarkInfo");
+        }
+    }
+    for id in &dead {
+        doc.objects.remove(id);
+    }
+    doc.prune_objects();
+    doc.compress();
+    store(doc)
+}
+
+pub fn flate(d: &[u8]) -> Result<Vec<u8>> {
+    let mut e = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
+    e.write_all(d)?;
+    Ok(e.finish()?)
+}

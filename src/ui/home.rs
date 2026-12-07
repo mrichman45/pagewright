@@ -1,0 +1,368 @@
+//! Start screen and the page for running a batch tool.
+use super::{doc::Mode, theme, App, Pick};
+use crate::cli::{Job, Msg};
+use crate::tools::{self, Opt, Takes, Tool, GROUPS, TOOLS};
+use egui::{vec2, Color32, RichText, Sense, Ui};
+use egui_phosphor::regular as ic;
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+
+pub struct Run {
+    rx: mpsc::Receiver<Msg>,
+    child: Arc<Mutex<std::process::Child>>,
+    pub busy: bool,
+    frac: f64,
+    what: String,
+    outputs: Vec<PathBuf>,
+    notes: Vec<String>,
+    error: Option<String>,
+}
+impl Run {
+    pub fn stop(&self) {
+        let _ = self.child.lock().unwrap().kill();
+    }
+}
+pub struct ToolPage {
+    pub tool: &'static Tool,
+    pub files: Vec<PathBuf>,
+    pub opts: BTreeMap<String, String>,
+    pub out: Option<PathBuf>,
+    need_password: bool,
+    missing: Option<&'static str>,
+    pub run: Option<Run>,
+}
+impl ToolPage {
+    pub fn new(tool: &'static Tool) -> Self {
+        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), run: None }
+    }
+    pub fn accepts(&self, p: &std::path::Path) -> bool {
+        let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        self.exts().contains(&e.as_str())
+    }
+    pub fn exts(&self) -> &'static [&'static str] {
+        match self.tool.takes {
+            Takes::Images => tools::IMG_EXT,
+            Takes::Office => tools::OFFICE_EXT,
+            _ => &["pdf"],
+        }
+    }
+    pub fn add(&mut self, files: Vec<PathBuf>) {
+        let ok: Vec<PathBuf> = files.into_iter().filter(|f| self.accepts(f)).collect();
+        self.files.extend(ok);
+        if self.run.as_ref().is_some_and(|r| !r.busy) {
+            self.run = None;
+        }
+    }
+    fn start(&mut self, ctx: &egui::Context) -> std::io::Result<()> {
+        let mut c = Command::new(std::env::current_exe()?);
+        c.arg("--job").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        let mut child = c.spawn()?;
+        // Passwords travel over the pipe, never on the command line.
+        let job = Job { tool: self.tool.id.into(), files: self.files.clone(), out: self.out.clone(), opts: self.opts.clone() };
+        child.stdin.take().unwrap().write_all(&serde_json::to_vec(&job)?)?;
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut ended = false;
+            for m in out.lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Msg>(&l).ok()) {
+                ended |= matches!(m, Msg::Done | Msg::Error(_));
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            }
+            if !ended {
+                let _ = tx.send(Msg::Error("Stopped before it finished.".into()));
+                ctx.request_repaint();
+            }
+        });
+        self.run = Some(Run { rx, child: Arc::new(Mutex::new(child)), busy: true, frac: 0., what: String::new(), outputs: vec![], notes: vec![], error: None });
+        Ok(())
+    }
+}
+
+pub fn icon(id: &str) -> &'static str {
+    match id {
+        "merge" => ic::ARROWS_MERGE,
+        "split" => ic::SCISSORS,
+        "extract" => ic::EXPORT,
+        "remove" => ic::FILE_MINUS,
+        "rotate" => ic::ARROW_CLOCKWISE,
+        "compress" => ic::ARROWS_IN,
+        "repair" => ic::WRENCH,
+        "ocr" => ic::SCAN,
+        "img2pdf" => ic::FILE_IMAGE,
+        "office2pdf" => ic::FILES,
+        "pdf2img" => ic::FILE_JPG,
+        "pdf2word" => ic::FILE_DOC,
+        "pdf2excel" => ic::FILE_XLS,
+        "pdf2ppt" => ic::FILE_PPT,
+        "pdf2text" => ic::FILE_TEXT,
+        "protect" => ic::LOCK,
+        "unlock" => ic::LOCK_OPEN,
+        "watermark" => ic::DROP_HALF,
+        "number" => ic::HASH,
+        "crop" => ic::CROP,
+        "flatten" => ic::STACK,
+        "compare" => ic::GIT_DIFF,
+        _ => ic::BROOM,
+    }
+}
+
+fn card(ui: &mut Ui, glyph: &str, color: Color32, name: &str, about: &str, w: f32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 58.), Sense::click());
+    let v = ui.visuals();
+    let color = if v.dark_mode { color.lerp_to_gamma(Color32::WHITE, 0.35) } else { color };
+    let hot = resp.hovered() || resp.has_focus();
+    ui.painter().rect(r, 8., if hot { v.widgets.hovered.bg_fill } else { v.window_fill }, if hot { egui::Stroke::new(1.0_f32, color) } else { v.widgets.noninteractive.bg_stroke }, egui::StrokeKind::Inside);
+    ui.painter().text(r.left_center() + vec2(26., 0.), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(25.), color);
+    ui.painter().text(r.left_center() + vec2(50., -9.), egui::Align2::LEFT_CENTER, name, theme::semibold(14.), v.text_color());
+    let p = ui.painter().with_clip_rect(r.shrink(6.));
+    p.text(r.left_center() + vec2(50., 10.), egui::Align2::LEFT_CENTER, about, egui::FontId::proportional(12.), theme::muted(ui));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+fn grid(ui: &mut Ui, cells: Vec<(&str, Color32, &str, &str)>) -> Option<usize> {
+    let w = ui.available_width();
+    let cols = ((w + 10.) / 214.).floor().max(1.) as usize;
+    let cw = (w - 10. * (cols as f32 - 1.)) / cols as f32;
+    let mut hit = None;
+    ui.spacing_mut().item_spacing = vec2(10., 10.);
+    for (r, row) in cells.chunks(cols).enumerate() {
+        ui.horizontal(|ui| {
+            for (c, x) in row.iter().enumerate() {
+                if card(ui, x.0, x.1, x.2, x.3, cw) {
+                    hit = Some(r * cols + c);
+                }
+            }
+        });
+    }
+    hit
+}
+
+impl App {
+    pub fn home(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let side = ((ui.available_width() - 1080.) / 2.).max(28.);
+            let area = ui.available_rect_before_wrap();
+            let area = egui::Rect::from_min_max(egui::pos2(area.min.x + side, area.min.y), egui::pos2(area.max.x - side, area.max.y));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 28, bottom: 28 }).show(ui, |ui| {
+                ui.set_max_width(1080.);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary(format!("{}  Open a PDF", ic::FOLDER_OPEN)).min_size(vec2(170., 44.))).clicked() {
+                        self.pick(Pick::Open);
+                    }
+                    ui.add_space(6.);
+                    ui.label(RichText::new("or drop files anywhere. Everything stays on this computer.").color(theme::muted(ui)));
+                });
+                if !self.cfg.recent.is_empty() {
+                    ui.add_space(6.);
+                    let mut open = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Recent").color(theme::muted(ui)));
+                        for p in self.cfg.recent.iter().take(6) {
+                            let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            if ui.add(egui::Button::new(format!("{} {}", ic::FILE_PDF, short(&n, 30)))).on_hover_text(p.display().to_string()).clicked() {
+                                open = Some(p.clone());
+                            }
+                        }
+                    });
+                    if let Some(p) = open {
+                        self.open_path(p, None);
+                    }
+                }
+                ui.add_space(14.);
+                ui.label(RichText::new("Open in the editor").font(theme::semibold(16.)));
+                let quick = [
+                    (ic::PENCIL_SIMPLE, "Edit text and pictures", "Change what’s there", Mode::Edit, false),
+                    (ic::SIGNATURE, "Fill and sign", "Type or draw a signature", Mode::Sign, false),
+                    (ic::HIGHLIGHTER, "Mark up", "Highlight, draw, add notes", Mode::Highlight, false),
+                    (ic::DETECTIVE, "Redact", "Remove details for good", Mode::Redact, false),
+                    (ic::SQUARES_FOUR, "Organize pages", "Drag, rotate, delete", Mode::Select, true),
+                ];
+                if let Some(i) = grid(ui, quick.iter().map(|q| (q.0, theme::ACCENT, q.1, q.2)).collect()) {
+                    self.after_open = Some((quick[i].3, quick[i].4));
+                    self.pick(Pick::Open);
+                }
+                for (g, name) in GROUPS.iter().enumerate() {
+                    ui.add_space(14.);
+                    ui.label(RichText::new(*name).font(theme::semibold(16.)));
+                    let list: Vec<&'static Tool> = TOOLS.iter().filter(|t| t.group == g).collect();
+                    if let Some(i) = grid(ui, list.iter().map(|t| (icon(t.id), theme::GROUP[g], t.name, t.about)).collect()) {
+                        self.tool = Some(ToolPage::new(list[i]));
+                    }
+                }
+            }));
+        });
+    }
+
+    pub fn tool_page(&mut self, ui: &mut Ui) {
+        // A saved, unlocked open document is the likeliest input.
+        let suggestion = self.docs.get(self.last_doc).filter(|d| !d.dirty).and_then(|d| d.path.clone());
+        let Some(t) = &mut self.tool else { return };
+        if let Some(r) = &mut t.run {
+            while let Ok(m) = r.rx.try_recv() {
+                match m {
+                    Msg::Progress(f, w) => (r.frac, r.what) = (f, w),
+                    Msg::Output(p) => r.outputs.push(p),
+                    Msg::Note(n) => r.notes.push(n),
+                    Msg::Error(e) => {
+                        t.need_password |= e.contains(crate::engine::ERR_PASSWORD) || e.contains(crate::engine::ERR_RESTRICTED);
+                        (r.error, r.busy) = (Some(e), false);
+                    }
+                    Msg::Done => r.busy = false,
+                }
+            }
+        }
+        let busy = t.run.as_ref().is_some_and(|r| r.busy);
+        let mut back = false;
+        let mut want = None;
+        let mut open = None;
+        let mut fail = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(680.);
+                ui.add_space(18.);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(format!("{}  All tools", ic::ARROW_LEFT)).frame(false)).clicked() {
+                        back = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon(t.tool.id)).size(30.).color(theme::GROUP[t.tool.group]));
+                        ui.label(RichText::new(t.tool.name).font(theme::semibold(24.)));
+                    });
+                    ui.label(RichText::new(t.tool.about).color(theme::muted(ui)));
+                    if let Some(m) = t.missing {
+                        ui.add_space(6.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(ic::WARNING).size(18.).color(theme::GROUP[2]));
+                            ui.add(egui::Label::new(m).selectable(true));
+                            if ui.button("Check again").clicked() {
+                                t.missing = tools::missing(t.tool.id);
+                            }
+                        });
+                    }
+                    ui.add_space(8.);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::Frame::new().fill(ui.visuals().window_fill).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(8.).inner_margin(12).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let (mut up, mut rm) = (None, None);
+                            let n = t.files.len();
+                            for (i, f) in t.files.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if n > 1 && t.tool.takes != Takes::EachPdf {
+                                        if ui.add_enabled(i > 0, egui::Button::new(ic::CARET_UP)).on_hover_text("Move up").clicked() { up = Some(i); }
+                                        if ui.add_enabled(i + 1 < n, egui::Button::new(ic::CARET_DOWN)).on_hover_text("Move down").clicked() { up = Some(i + 1); }
+                                    }
+                                    ui.label(short(&f.file_name().unwrap_or_default().to_string_lossy(), 60)).on_hover_text(f.display().to_string());
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button(ic::X).on_hover_text("Remove from list").clicked() { rm = Some(i); }
+                                        let s = std::fs::metadata(f).map(|m| tools::human(m.len() as usize)).unwrap_or_default();
+                                        ui.label(RichText::new(s).color(theme::muted(ui)));
+                                    });
+                                });
+                            }
+                            if let Some(i) = up { t.files.swap(i, i - 1); }
+                            if let Some(i) = rm { t.files.remove(i); }
+                            ui.horizontal(|ui| {
+                                let label = match t.tool.takes { Takes::Images => "Add pictures", Takes::Office => "Add documents", Takes::TwoPdfs => "Add the old version, then the new one", _ => "Add PDFs" };
+                                if ui.button(format!("{}  {label}", ic::PLUS)).clicked() { want = Some(Pick::ToolFiles); }
+                                if let Some(s) = suggestion.filter(|s| t.files.is_empty() && t.accepts(s)) {
+                                    if ui.button(format!("Use {}", short(&s.file_name().unwrap_or_default().to_string_lossy(), 34))).clicked() { t.files.push(s); }
+                                } else if n == 0 {
+                                    ui.label(RichText::new("or drop them here").color(theme::muted(ui)));
+                                }
+                            });
+                        });
+                        ui.add_space(6.);
+                        let split_by = t.opts.get("mode").cloned();
+                        egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
+                            for o in t.tool.opts {
+                                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::Color(k, l, _) => (*k, *l) };
+                                if (k == "every" && split_by.as_deref() == Some("ranges")) || (k == "ranges" && split_by.as_deref() == Some("every")) { continue; }
+                                ui.label(label);
+                                let v = t.opts.entry(k.into()).or_default();
+                                match o {
+                                    Opt::Choice(_, _, c) => {
+                                        let cur = c.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("");
+                                        egui::ComboBox::from_id_salt(k).selected_text(cur).width(250.).show_ui(ui, |ui| for x in *c { ui.selectable_value(v, x.0.to_string(), x.1); });
+                                    }
+                                    Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(250.).margin(vec2(8., 6.))); }
+                                    Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(250.).margin(vec2(8., 6.))); }
+                                    Opt::Num(_, _, _, lo, hi) => {
+                                        let mut x: f64 = v.parse().unwrap_or(*lo);
+                                        if ui.add(egui::DragValue::new(&mut x).range(*lo..=*hi).speed(1.).max_decimals(0)).changed() { *v = x.to_string(); }
+                                    }
+                                    Opt::Color(..) => {
+                                        let mut c = tools::parse_color(v);
+                                        if ui.color_edit_button_srgb(&mut c).changed() { *v = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]); }
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            if t.need_password {
+                                ui.label("Current password");
+                                ui.add(egui::TextEdit::singleline(t.opts.entry("password".into()).or_default()).password(true).desired_width(250.).margin(vec2(8., 6.)));
+                                ui.end_row();
+                            }
+                            ui.label("Save in");
+                            ui.horizontal(|ui| {
+                                let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or("Same folder as the original".into());
+                                if ui.button(format!("{}  {s}", ic::FOLDER)).clicked() { want = Some(Pick::ToolDir); }
+                                if t.out.is_some() && ui.button(ic::X).clicked() { t.out = None; }
+                            });
+                            ui.end_row();
+                        });
+                    });
+                    ui.add_space(10.);
+                    ui.horizontal(|ui| {
+                        let ready = !t.files.is_empty() && t.missing.is_none();
+                        if busy {
+                            let r = t.run.as_ref().unwrap();
+                            ui.add(egui::ProgressBar::new(r.frac as f32).desired_width(380.).text(short(&r.what, 46)).fill(theme::ACCENT));
+                            if ui.button("Stop").clicked() { r.stop(); }
+                        } else if ui.add_enabled(ready, theme::primary(t.tool.name).min_size(vec2(170., 40.))).clicked() {
+                            if let Err(e) = t.start(ui.ctx()) { fail = Some(format!("Could not start: {e}")); }
+                        }
+                    });
+                    if let Some(r) = t.run.as_ref().filter(|r| !r.busy) {
+                        ui.add_space(10.);
+                        if let Some(e) = &r.error {
+                            ui.label(RichText::new(format!("{}  {e}", ic::WARNING)).color(theme::GROUP[0]));
+                        }
+                        for p in &r.outputs {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(ic::CHECK).size(18.).color(theme::GROUP[1]));
+                                ui.label(RichText::new(short(&p.file_name().unwrap_or_default().to_string_lossy(), 48)).font(theme::semibold(14.))).on_hover_text(p.display().to_string());
+                                if ui.button("Open").clicked() { open = Some((p.clone(), false)); }
+                                if ui.button("Show in folder").clicked() { open = Some((p.clone(), true)); }
+                            });
+                        }
+                        for n in &r.notes { ui.label(RichText::new(n).color(theme::muted(ui))); }
+                    }
+                });
+            });
+        });
+        if back { self.tool = None; }
+        if let Some(w) = want { self.pick(w); }
+        if let Some(f) = fail { self.fail(f); }
+        if let Some((p, folder)) = open {
+            if folder { let _ = open::that_detached(p.parent().unwrap_or(&p)); }
+            else if p.extension().is_some_and(|e| e == "pdf") { self.open_path(p, None); }
+            else if let Err(e) = open::that_detached(&p) { self.fail(format!("Could not open it: {e}")); }
+        }
+    }
+}
+pub fn short(s: &str, n: usize) -> String {
+    let c: Vec<char> = s.chars().collect();
+    if c.len() <= n { return s.into(); }
+    let k = n / 2 - 1;
+    c[..k].iter().collect::<String>() + "…" + &c[c.len() - k..].iter().collect::<String>()
+}

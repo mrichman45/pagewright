@@ -1,0 +1,1499 @@
+//! Everything that touches one open PDF: rendering, text, page objects, annotations, forms.
+use crate::content;
+use crate::ffi::*;
+use crate::geom::*;
+use anyhow::{anyhow, bail, Result};
+use image::{RgbImage, RgbaImage};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::ptr::null_mut;
+use std::sync::Arc;
+
+pub type Rgb = [u8; 3];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Family {
+    Sans,
+    Serif,
+    Mono,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Style {
+    pub family: Family,
+    pub bold: bool,
+    pub italic: bool,
+    pub size: f64,
+    pub color: Rgb,
+}
+impl Default for Style {
+    fn default() -> Self {
+        Style { family: Family::Sans, bold: false, italic: false, size: 12.0, color: [20, 20, 20] }
+    }
+}
+
+pub struct Label {
+    pub at: Pt,
+    pub text: String,
+    pub style: Style,
+    /// counter-clockwise
+    pub deg: f64,
+    pub alpha: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ch {
+    pub c: char,
+    pub r: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemKind {
+    Text { text: String, style: Style, font: String },
+    Image,
+}
+/// Something on the page that can be edited: a run of text or a picture.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub rect: Rect,
+    pub kind: ItemKind,
+    pub objs: Vec<usize>,
+    baseline: Pt,
+    dir: (f64, f64),
+}
+
+#[derive(Clone, Debug)]
+pub struct Annot {
+    pub index: usize,
+    pub subtype: i32,
+    pub rect: Rect,
+    pub contents: String,
+    pub color: Rgb,
+}
+pub const AN_TEXT: i32 = 1;
+pub const AN_LINK: i32 = 2;
+pub const AN_HIGHLIGHT: i32 = 9;
+pub const AN_UNDERLINE: i32 = 10;
+pub const AN_STRIKE: i32 = 12;
+pub const AN_STAMP: i32 = 13;
+pub const AN_POPUP: i32 = 16;
+pub const AN_WIDGET: i32 = 20;
+
+#[derive(Clone)]
+pub enum Shape {
+    Rect,
+    Ellipse,
+    Line,
+    Arrow,
+    Ink(Vec<Vec<Pt>>),
+    Marker(Vec<Pt>),
+}
+
+pub struct Outline {
+    pub title: String,
+    pub page: Option<usize>,
+    pub depth: usize,
+}
+
+pub enum LinkTarget {
+    Page(usize),
+    Url(String),
+}
+
+struct Runs {
+    text: Vec<usize>,
+    pics: Vec<usize>,
+    at: Vec<Mat>,
+    letters: Vec<Vec<String>>,
+}
+impl Runs {
+    fn slots(&self, objs: &[usize]) -> Result<Vec<usize>> {
+        let v: Vec<usize> = objs.iter().filter_map(|o| self.text.iter().position(|t| t == o)).collect();
+        content::check(!v.is_empty() && v.len() == objs.len())?;
+        Ok(v)
+    }
+    fn pic(&self, obj: usize) -> Result<usize> {
+        self.pics.iter().position(|p| *p == obj).ok_or_else(|| anyhow!("That picture is no longer there."))
+    }
+}
+struct Form {
+    h: H,
+    info: Box<FormFillInfo>,
+}
+
+pub struct Pdf {
+    doc: H,
+    data: Arc<Vec<u8>>,
+    pages: Box<RefCell<HashMap<usize, H>>>,
+    form: Option<Form>,
+    fonts: RefCell<HashMap<(Family, bool, bool, bool), H>>,
+}
+
+const FONT_DATA: [&[u8]; 12] = [
+    include_bytes!("../assets/fonts/LiberationSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/LiberationSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/LiberationSans-Italic.ttf"),
+    include_bytes!("../assets/fonts/LiberationSans-BoldItalic.ttf"),
+    include_bytes!("../assets/fonts/LiberationSerif-Regular.ttf"),
+    include_bytes!("../assets/fonts/LiberationSerif-Bold.ttf"),
+    include_bytes!("../assets/fonts/LiberationSerif-Italic.ttf"),
+    include_bytes!("../assets/fonts/LiberationSerif-BoldItalic.ttf"),
+    include_bytes!("../assets/fonts/LiberationMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/LiberationMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/LiberationMono-Italic.ttf"),
+    include_bytes!("../assets/fonts/LiberationMono-BoldItalic.ttf"),
+];
+const STD_FONTS: [&str; 12] = [
+    "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic",
+    "Times-BoldItalic", "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+];
+fn font_index(f: Family, b: bool, i: bool) -> usize {
+    (match f {
+        Family::Sans => 0,
+        Family::Serif => 4,
+        Family::Mono => 8,
+    }) + b as usize
+        + 2 * i as usize
+}
+/// True when every character is covered by the fonts built into every PDF reader.
+fn is_winansi(s: &str) -> bool {
+    s.chars().all(|c| matches!(c, ' '..='~' | '\u{a1}'..='\u{ff}') || "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".contains(c))
+}
+
+extern "C" fn write_cb(w: *mut FileWrite, d: *const c_void, n: c_ulong) -> c_int {
+    unsafe { (*w).out.extend_from_slice(std::slice::from_raw_parts(d as *const u8, n as usize)) };
+    1
+}
+extern "C" fn ff_invalidate(i: *mut FormFillInfo, _: H, _: f64, _: f64, _: f64, _: f64) {
+    unsafe { (*i).dirty_view = true }
+}
+extern "C" fn ff_cursor(_: *mut FormFillInfo, _: c_int) {}
+extern "C" fn ff_timer(_: *mut FormFillInfo, _: c_int, _: *const c_void) -> c_int {
+    1
+}
+extern "C" fn ff_kill(_: *mut FormFillInfo, _: c_int) {}
+extern "C" fn ff_time(_: *mut FormFillInfo) -> SystemTime {
+    SystemTime::default()
+}
+extern "C" fn ff_change(i: *mut FormFillInfo) {
+    unsafe { (*i).changed = true }
+}
+extern "C" fn ff_page(i: *mut FormFillInfo, _: H, n: c_int) -> H {
+    unsafe { (*(*i).pages).try_borrow().ok().and_then(|m| m.get(&(n as usize)).copied()).unwrap_or(null_mut()) }
+}
+extern "C" fn ff_cur(_: *mut FormFillInfo, _: H) -> H {
+    null_mut()
+}
+extern "C" fn ff_rot(_: *mut FormFillInfo, _: H) -> c_int {
+    0
+}
+extern "C" fn ff_named(_: *mut FormFillInfo, _: *const c_char) {}
+
+pub const ERR_PASSWORD: &str = "This PDF needs a password.";
+pub const ERR_RESTRICTED: &str =
+    "The author of this PDF restricted changes to it. Enter its owner password (Unlock PDF) to edit or convert it.";
+
+impl Pdf {
+    fn wrap(doc: H, data: Arc<Vec<u8>>) -> Pdf {
+        Pdf { doc, data, pages: Box::default(), form: None, fonts: Default::default() }
+    }
+    pub fn new() -> Result<Pdf> {
+        init().map_err(|e| anyhow!(e))?;
+        Ok(Self::wrap(unsafe { FPDF_CreateNewDocument() }, Arc::new(vec![])))
+    }
+    pub fn load(data: Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf> {
+        init().map_err(|e| anyhow!(e))?;
+        let pw = CString::new(password.unwrap_or(""))?;
+        let doc = unsafe { FPDF_LoadMemDocument64(data.as_ptr() as _, data.len(), pw.as_ptr()) };
+        if doc.is_null() {
+            match unsafe { FPDF_GetLastError() } {
+                4 => bail!(ERR_PASSWORD),
+                3 => bail!("This file is not a PDF, or it is too damaged to open. Try Repair PDF."),
+                n => bail!("Could not open this PDF (error {n})."),
+            }
+        }
+        Ok(Self::wrap(doc, data))
+    }
+    pub fn open(path: &std::path::Path, password: Option<&str>) -> Result<Pdf> {
+        let d = std::fs::read(path).map_err(|e| anyhow!("Could not read {}: {e}", path.display()))?;
+        Self::load(Arc::new(d), password)
+    }
+    /// Open for changing. Refuses files whose author restricted editing unless the owner password is given.
+    pub fn open_rw(path: &std::path::Path, password: Option<&str>) -> Result<Pdf> {
+        let p = Self::open(path, password)?;
+        if p.restricted() {
+            bail!(ERR_RESTRICTED);
+        }
+        Ok(p)
+    }
+    pub fn is_encrypted(&self) -> bool {
+        unsafe { FPDF_GetSecurityHandlerRevision(self.doc) >= 0 }
+    }
+    pub fn restricted(&self) -> bool {
+        const ALL: c_ulong = 0xF3C;
+        self.is_encrypted() && unsafe { FPDF_GetDocPermissions(self.doc) } & ALL != ALL
+    }
+    pub fn raw(&self) -> &Arc<Vec<u8>> {
+        &self.data
+    }
+    /// Serialise without any password. Callers re-encrypt when needed.
+    pub fn save(&self) -> Result<Vec<u8>> {
+        let mut w = FileWrite { version: 1, write: write_cb, out: vec![] };
+        // NO_INCREMENTAL, or REMOVE_SECURITY (which also rewrites in full)
+        let flags = if self.is_encrypted() { 3 } else { 2 };
+        if unsafe { FPDF_SaveAsCopy(self.doc, &mut w, flags) } == 0 {
+            bail!("Could not write the PDF.");
+        }
+        Ok(w.out)
+    }
+    pub fn page_count(&self) -> usize {
+        unsafe { FPDF_GetPageCount(self.doc).max(0) as usize }
+    }
+    /// Displayed size in points, rotation included.
+    pub fn page_size(&self, i: usize) -> (f64, f64) {
+        let mut s = PointF::default();
+        unsafe { FPDF_GetPageSizeByIndexF(self.doc, i as c_int, &mut s) };
+        if s.x < 1.0 || s.y < 1.0 {
+            return (612.0, 792.0);
+        }
+        (s.x as f64, s.y as f64)
+    }
+
+    fn page(&self, i: usize) -> Result<H> {
+        if let Some(p) = self.pages.borrow().get(&i) {
+            return Ok(*p);
+        }
+        let p = unsafe { FPDF_LoadPage(self.doc, i as c_int) };
+        if p.is_null() {
+            bail!("Page {} could not be read.", i + 1);
+        }
+        self.pages.borrow_mut().insert(i, p);
+        if let Some(f) = &self.form {
+            unsafe { FORM_OnAfterLoadPage(p, f.h) };
+        }
+        Ok(p)
+    }
+    /// Drop cached page handles, e.g. before pages are moved or after a content change.
+    pub fn close_pages(&self) {
+        if let Some(f) = &self.form {
+            unsafe { FORM_ForceToKillFocus(f.h) };
+        }
+        let all: Vec<H> = self.pages.borrow_mut().drain().map(|x| x.1).collect();
+        for p in all {
+            unsafe {
+                if let Some(f) = &self.form {
+                    FORM_OnBeforeClosePage(p, f.h);
+                }
+                FPDF_ClosePage(p)
+            }
+        }
+    }
+    /// Keep memory bounded while scanning long documents.
+    pub fn trim_pages(&self, keep: usize) {
+        if self.form.is_none() && self.pages.borrow().len() > keep {
+            self.close_pages();
+        }
+    }
+
+    /// Page space -> view space.
+    pub fn view_matrix(&self, i: usize) -> Result<Mat> {
+        let p = self.page(i)?;
+        const S: f64 = 100.0;
+        const L: f64 = 1000.0;
+        let (w, h) = unsafe { (FPDF_GetPageWidthF(p) as f64, FPDF_GetPageHeightF(p) as f64) };
+        let at = |x: f64, y: f64| {
+            let (mut dx, mut dy) = (0, 0);
+            unsafe { FPDF_PageToDevice(p, 0, 0, (w * S).round() as c_int, (h * S).round() as c_int, 0, x, y, &mut dx, &mut dy) };
+            pt(dx as f64 / S, dy as f64 / S)
+        };
+        let (o, x, y) = (at(0.0, 0.0), at(L, 0.0), at(0.0, L));
+        // Page transforms are right-angle rotations at unit scale, so the linear part is exact.
+        let r = |v: f64| (v / L).round();
+        Ok(Mat::new(r(x.x - o.x), r(x.y - o.y), r(y.x - o.x), r(y.y - o.y), o.x, o.y))
+    }
+
+    pub fn render(&self, i: usize, scale: f64, annots: bool, form_hint: bool) -> Result<RgbaImage> {
+        let p = self.page(i)?;
+        let (w, h) = self.page_size(i);
+        let (pw, ph) = (((w * scale).round() as i32).max(1), ((h * scale).round() as i32).max(1));
+        if pw as i64 * ph as i64 > 300_000_000 {
+            bail!("Page {} is too large to render at this size.", i + 1);
+        }
+        let mut buf = vec![255u8; pw as usize * ph as usize * 4];
+        unsafe {
+            let b = FPDFBitmap_CreateEx(pw, ph, 4, buf.as_mut_ptr() as _, pw * 4);
+            if b.is_null() {
+                bail!("Not enough memory to render page {}.", i + 1);
+            }
+            FPDFBitmap_FillRect(b, 0, 0, pw, ph, 0xFFFF_FFFF);
+            let flags = if annots { 0x01 } else { 0 };
+            FPDF_RenderPageBitmap(b, p, 0, 0, pw, ph, 0, flags);
+            if let (Some(f), true) = (&self.form, annots) {
+                FPDF_SetFormFieldHighlightAlpha(f.h, if form_hint { 45 } else { 0 });
+                FPDF_FFLDraw(f.h, b, p, 0, 0, pw, ph, 0, flags);
+            }
+            FPDFBitmap_Destroy(b);
+        }
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Ok(RgbaImage::from_raw(pw as u32, ph as u32, buf).unwrap())
+    }
+    pub fn render_rgb(&self, i: usize, dpi: f64) -> Result<RgbImage> {
+        Ok(image::DynamicImage::ImageRgba8(self.render(i, dpi / 72.0, true, false)?).to_rgb8())
+    }
+
+    // ---------------------------------------------------------------- text
+
+    fn with_text<T>(&self, i: usize, f: impl FnOnce(H, H) -> T) -> Result<T> {
+        let p = self.page(i)?;
+        unsafe {
+            let tp = FPDFText_LoadPage(p);
+            if tp.is_null() {
+                bail!("Could not read the text on page {}.", i + 1);
+            }
+            let r = f(p, tp);
+            FPDFText_ClosePage(tp);
+            Ok(r)
+        }
+    }
+    pub fn chars(&self, i: usize) -> Result<Vec<Ch>> {
+        let m = self.view_matrix(i)?;
+        self.with_text(i, |_, tp| unsafe {
+            (0..FPDFText_CountChars(tp))
+                .map(|k| {
+                    let mut r = RectF::default();
+                    FPDFText_GetLooseCharBox(tp, k, &mut r);
+                    let c = char::from_u32(FPDFText_GetUnicode(tp, k)).unwrap_or('\u{fffd}');
+                    Ch { c, r: m.rect(&Rect::new(r.left as f64, r.bottom as f64, r.right as f64, r.top as f64)) }
+                })
+                .collect()
+        })
+    }
+    pub fn text(&self, i: usize) -> Result<String> {
+        Ok(self.chars(i)?.iter().map(|c| c.c).filter(|c| *c != '\0' && *c != '\r').collect())
+    }
+    /// Character ranges (start, len) matching `what`, ignoring case and line breaks.
+    pub fn find(&self, i: usize, what: &str) -> Result<Vec<(usize, usize)>> {
+        Ok(find_in(&self.chars(i)?, what))
+    }
+
+    // ---------------------------------------------------------------- page objects
+
+    /// Editable text runs and pictures, in drawing order.
+    pub fn items(&self, i: usize) -> Result<Vec<Item>> {
+        let m = self.view_matrix(i)?;
+        self.with_text(i, |p, tp| unsafe {
+            let mut out: Vec<Item> = vec![];
+            for k in 0..FPDFPage_CountObjects(p) {
+                let o = FPDFPage_GetObject(p, k);
+                let ty = FPDFPageObj_GetType(o);
+                let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
+                if (ty != 1 && ty != 3) || FPDFPageObj_GetBounds(o, &mut l, &mut b, &mut r, &mut t) == 0 {
+                    continue;
+                }
+                let rect = m.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64));
+                if ty == 3 {
+                    out.push(Item { rect, kind: ItemKind::Image, objs: vec![k as usize], baseline: pt(0., 0.), dir: (1., 0.) });
+                    continue;
+                }
+                if FPDFTextObj_GetTextRenderMode(o) == 3 {
+                    continue; // invisible OCR layer
+                }
+                let text = obj_text(o, tp);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let om = obj_matrix(o).then(&m);
+                let (style, font) = obj_style(o, &om);
+                let len = om.a.hypot(om.b).max(1e-6);
+                let item = Item {
+                    rect,
+                    kind: ItemKind::Text { text, style, font },
+                    objs: vec![k as usize],
+                    baseline: pt(om.e, om.f),
+                    dir: (om.a / len, om.b / len),
+                };
+                if let Some(prev) = out.last_mut() {
+                    if joins(prev, &item, true) {
+                        merge_into(prev, item);
+                        continue;
+                    }
+                }
+                out.push(item);
+            }
+            out
+        })
+    }
+
+    fn font(&self, st: &Style, embed: bool) -> Result<H> {
+        let key = (st.family, st.bold, st.italic, embed);
+        if let Some(f) = self.fonts.borrow().get(&key) {
+            return Ok(*f);
+        }
+        let n = font_index(st.family, st.bold, st.italic);
+        let f = unsafe {
+            if embed {
+                FPDFText_LoadFont(self.doc, FONT_DATA[n].as_ptr(), FONT_DATA[n].len() as _, 2, 1)
+            } else {
+                let c = CString::new(STD_FONTS[n]).unwrap();
+                FPDFText_LoadStandardFont(self.doc, c.as_ptr())
+            }
+        };
+        if f.is_null() {
+            bail!("Could not load a font.");
+        }
+        self.fonts.borrow_mut().insert(key, f);
+        Ok(f)
+    }
+    fn new_text(&self, text: &str, st: &Style, m: &Mat) -> Result<H> {
+        let f = self.font(st, !is_winansi(text))?;
+        unsafe {
+            let o = FPDFPageObj_CreateTextObj(self.doc, f, 1.0);
+            let w = wide(text);
+            if FPDFText_SetText(o, w.as_ptr()) == 0 {
+                FPDFPageObj_Destroy(o);
+                bail!("That text could not be written.");
+            }
+            FPDFPageObj_SetFillColor(o, st.color[0] as _, st.color[1] as _, st.color[2] as _, 255);
+            set_matrix(o, m);
+            Ok(o)
+        }
+    }
+    pub fn text_width(&self, text: &str, st: &Style) -> f64 {
+        match self.font(st, !is_winansi(text)) {
+            Ok(f) => font_width(f, text) * st.size,
+            Err(_) => text.len() as f64 * st.size * 0.5,
+        }
+    }
+    /// Draw on a scratch document, then lay the result onto page(s) without touching what is there.
+    fn layered(&mut self, pages: &[usize], behind: bool, mut f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
+        let layer = Pdf::new()?;
+        for (k, i) in pages.iter().enumerate() {
+            let (w, h) = self.page_size(*i);
+            layer.insert_blank(k, w, h)?;
+            f(self, &layer, k, *i, &self.view_matrix(*i)?.inv())?;
+            layer.close_pages();
+            self.trim_pages(16);
+        }
+        let mut doc = lopdf::Document::load_mem(&self.save()?)?;
+        let pairs: Vec<(usize, usize)> = pages.iter().copied().zip(0..).collect();
+        content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind)?;
+        let mut v = vec![];
+        doc.save_to(&mut v)?;
+        self.swap(v)
+    }
+    fn insert(&self, i: usize, o: H) -> Result<()> {
+        let p = self.page(i)?;
+        unsafe { FPDFPage_InsertObject(p, o) };
+        self.commit(p)
+    }
+    /// Upright (as displayed) text with its top-left corner at `at`, one object per line.
+    pub fn add_text(&mut self, i: usize, at: Pt, text: &str, st: &Style) -> Result<()> {
+        check_chars(text)?;
+        self.layered(&[i], false, |_, l, k, _, inv| {
+            for (n, line) in text.lines().enumerate().filter(|l| !l.1.trim().is_empty()) {
+                let y = at.y + st.size * (0.92 + 1.2 * n as f64);
+                l.insert(k, l.new_text(line, st, &Mat::new(st.size, 0.0, 0.0, -st.size, at.x, y).then(inv))?)?;
+            }
+            Ok(())
+        })
+    }
+    /// One line of text per page, rotated and centred on a point; see `Label`.
+    pub fn add_labels(&mut self, labels: &[(usize, Label)], behind: bool) -> Result<()> {
+        for l in labels {
+            check_chars(&l.1.text)?;
+        }
+        let pages: Vec<usize> = labels.iter().map(|l| l.0).collect();
+        self.layered(&pages, behind, |_, layer, k, _, inv| {
+            let l = &labels[k].1;
+            let st = &l.style;
+            let w = layer.text_width(&l.text, st);
+            let (s, c) = (-l.deg.to_radians()).sin_cos();
+            let m = Mat::new(st.size, 0.0, 0.0, -st.size, -w / 2.0, st.size * 0.35).then(&Mat::new(c, s, -s, c, l.at.x, l.at.y)).then(inv);
+            let o = layer.new_text(&l.text, st, &m)?;
+            unsafe { FPDFPageObj_SetFillColor(o, st.color[0] as _, st.color[1] as _, st.color[2] as _, l.alpha as _) };
+            layer.insert(k, o)
+        })
+    }
+    fn commit(&self, p: H) -> Result<()> {
+        if unsafe { FPDFPage_GenerateContent(p) } == 0 {
+            bail!("The page could not be updated.");
+        }
+        Ok(())
+    }
+
+    /// Swap in rewritten file contents, keeping form support on.
+    fn swap(&mut self, data: Vec<u8>) -> Result<()> {
+        let mut p = Pdf::load(Arc::new(data), None)?;
+        if self.form.is_some() {
+            p.enable_form();
+        }
+        *self = p;
+        Ok(())
+    }
+    /// For each text run: PDFium's matrix, and its letters when they pair one-to-one with codes.
+    fn runs(&self, i: usize) -> Result<(Vec<usize>, Vec<usize>, Vec<Mat>, Vec<Vec<String>>)> {
+        self.with_text(i, |p, tp| unsafe {
+            let (mut text, mut pics, mut at) = (vec![], vec![], vec![]);
+            let mut slot = HashMap::new();
+            for k in 0..FPDFPage_CountObjects(p) {
+                let o = FPDFPage_GetObject(p, k);
+                match FPDFPageObj_GetType(o) {
+                    1 => {
+                        slot.insert(o, text.len());
+                        text.push(k as usize);
+                        at.push(obj_matrix(o));
+                    }
+                    3 => pics.push(k as usize),
+                    _ => {}
+                }
+            }
+            let mut letters: Vec<Vec<String>> = vec![vec![]; text.len()];
+            let mut last = (null_mut(), 0f64, 0f64);
+            for k in 0..FPDFText_CountChars(tp) {
+                let o = FPDFText_GetTextObject(tp, k);
+                if let (Some(s), Some(c)) = (slot.get(&o), char::from_u32(FPDFText_GetUnicode(tp, k))) {
+                    if FPDFText_IsGenerated(tp, k) != 1 {
+                        let (mut x, mut y) = (0., 0.);
+                        FPDFText_GetCharOrigin(tp, k, &mut x, &mut y);
+                        // One glyph such as "ffi" is reported as several letters in one spot.
+                        match letters[*s].last_mut() {
+                            Some(l) if last == (o, x, y) => l.push(c),
+                            _ => letters[*s].push(c.to_string()),
+                        }
+                        last = (o, x, y);
+                    }
+                }
+            }
+            (text, pics, at, letters)
+        })
+    }
+    /// Rewrite page `i`, then compare it with how it looked: nothing outside `touched` may change.
+    fn surgery(&mut self, i: usize, touched: &[Rect], f: impl FnOnce(&Pdf, &mut lopdf::Document, &content::Page, &Runs) -> Result<content::Changes>) -> Result<()> {
+        // Save first so that both libraries look at the same bytes.
+        let data = self.save()?;
+        self.swap(data)?;
+        let before = self.render(i, 1.0, false, false)?;
+        let mut doc = lopdf::Document::load_mem(&self.data)?;
+        let id = *doc.get_pages().get(&(i as u32 + 1)).ok_or_else(|| anyhow!("Page {} is missing.", i + 1))?;
+        let page = content::Page::read(&doc, id)?;
+        let (text, pics, at, letters) = self.runs(i)?;
+        content::check(page.shows.len() == text.len() && page.images.len() == pics.len())?;
+        let runs = Runs { text, pics, at, letters };
+        let ch = f(self, &mut doc, &page, &runs)?;
+        page.rewrite(&mut doc, &runs.at, &ch)?;
+        doc.prune_objects();
+        let mut v = vec![];
+        doc.save_to(&mut v)?;
+        let new = Pdf::load(Arc::new(v), None)?;
+        content::check(new.page_count() == self.page_count())?;
+        let after = new.render(i, 1.0, false, false)?;
+        let moved = before.enumerate_pixels().filter(|(x, y, a)| {
+            let b = after.get_pixel(*x, *y);
+            (0..3).any(|c| a[c].abs_diff(b[c]) > 48) && !touched.iter().any(|r| r.grow(3.).contains(pt(*x as f64, *y as f64)))
+        });
+        content::check(moved.count() < 12)?;
+        let data = new.data.to_vec();
+        drop(new);
+        self.swap(data)
+    }
+
+    /// Replace the text of a run. Keeps the document's own font when it has every letter
+    /// needed, otherwise switches to a matching one. Returns true if the font was substituted.
+    pub fn edit_text(&mut self, i: usize, item: &Item, new: &str, style: &Style) -> Result<bool> {
+        let ItemKind::Text { style: old, text, .. } = item.kind.clone() else { bail!("Not a text item.") };
+        let new = new.replace(['\n', '\r', '\t'], " ");
+        if new.trim().is_empty() {
+            self.delete_item(i, item)?;
+            return Ok(false);
+        }
+        let view = self.view_matrix(i)?;
+        let same_face = (old.family, old.bold, old.italic) == (style.family, style.bold, style.italic);
+        let scale = if old.size > 0.0 { style.size / old.size } else { 1.0 };
+        let color = (style.color != old.color).then_some(style.color);
+        let (pw, _) = self.page_size(i);
+        // The new text may run anywhere to the right of where the old text started.
+        let reach = item.rect.h() * scale.max(1.) * 1.3;
+        let touched = if item.dir.0 > 0.99 { Rect::new(item.rect.x0 - 2., item.rect.y1 - reach - 2., pw + 1e4, item.rect.y1 + 2. + reach * 0.3) } else { Rect::new(-1e5, -1e5, 1e5, 1e5) };
+        let followers = if item.dir.0 > 0.99 && (text != new || !same_face) { self.followers(i, item)? } else { vec![] };
+        let anchor = view.inv().apply(item.baseline);
+        let z = Mat::new(scale, 0., 0., scale, anchor.x * (1. - scale), anchor.y * (1. - scale));
+        let mut written = false;
+        let mut start = Mat::new(1., 0., 0., 1., 0., 0.);
+        let mut units = 1.0;
+        self.surgery(i, &[item.rect, touched], |pdf, doc, page, runs| {
+            let picked = runs.slots(&item.objs)?;
+            start = runs.at[picked[0]].then(&z);
+            let mut s = 0f32;
+            unsafe { FPDFTextObj_GetFontSize(FPDFPage_GetObject(pdf.page(i)?, item.objs[0] as c_int), &mut s) };
+            units = s as f64;
+            let mut ch = content::Changes { blank: picked.iter().copied().collect(), ..Default::default() };
+            if text == new && same_face {
+                written = true;
+                ch.draw = picked.iter().map(|n| content::Draw { like: *n, at: runs.at[*n].then(&z), body: None, color }).collect();
+            } else if same_face {
+                let map = pdf.letters(doc, i, page, runs, picked[0], &new);
+                if let Some(body) = content::spell(&new, &map) {
+                    written = true;
+                    ch.draw.push(content::Draw { like: picked[0], at: start, body: Some(body), color });
+                }
+            }
+            if !written {
+                check_chars(&new)?;
+            }
+            Ok(ch)
+        })?;
+        if !written {
+            self.layered(&[i], false, |_, l, k, _, _| l.insert(k, l.new_text(&new, style, &Mat::new(units, 0., 0., units, 0., 0.).then(&start))?))?;
+        }
+        // Slide the rest of the line so it neither overlaps nor leaves a hole.
+        if !followers.is_empty() {
+            let items = self.items(i)?;
+            let now = items.iter().rev().find(|x| (x.baseline.x - item.baseline.x).abs() < 0.5 && (x.baseline.y - item.baseline.y).abs() < 0.5);
+            let dx = now.map(|n| n.rect.x1 - item.rect.x1).unwrap_or(0.);
+            if dx.abs() > 0.2 {
+                let same = |a: &Item, b: &Item| (a.rect.x0 - b.rect.x0).abs() < 0.3 && (a.rect.y0 - b.rect.y0).abs() < 0.3 && a.kind == b.kind;
+                let all: Vec<usize> = items.iter().filter(|x| followers.iter().any(|f| same(f, x))).flat_map(|x| x.objs.clone()).collect();
+                if !all.is_empty() {
+                    // Cosmetic: if it can't be done cleanly, the edit itself still stands.
+                    let t = view.then(&Mat::new(1., 0., 0., 1., dx, 0.)).then(&view.inv());
+                    let _ = self.shift_text(i, &all, &[touched], &t);
+                }
+            }
+        }
+        Ok(same_face && !written)
+    }
+    fn shift_text(&mut self, i: usize, objs: &[usize], touched: &[Rect], t: &Mat) -> Result<()> {
+        self.surgery(i, touched, |_, _, _, runs| {
+            let n = runs.slots(objs)?;
+            Ok(content::Changes { draw: n.iter().map(|k| content::Draw { like: *k, at: runs.at[*k].then(t), body: None, color: None }).collect(), blank: n.into_iter().collect(), ..Default::default() })
+        })
+    }
+    /// Letter to code, learned from text already drawn in the same font. An embedded font
+    /// usually carries only the letters its document used, so nothing else is safe.
+    fn letters(&self, doc: &lopdf::Document, i: usize, page: &content::Page, runs: &Runs, n: usize, need: &str) -> HashMap<char, Vec<u8>> {
+        let mut map = HashMap::new();
+        let Some(len) = page.code_len(doc, n) else { return map };
+        let font = page.font_id(n);
+        let learn = |map: &mut HashMap<char, Vec<u8>>, page: &content::Page, runs: &Runs| {
+            for k in 0..page.shows.len() {
+                let same = if font.is_some() { page.font_id(k) == font } else { k == n };
+                let codes: Vec<&[u8]> = page.codes(k).chunks(len).collect();
+                if same && codes.len() == runs.letters[k].len() {
+                    for (c, code) in runs.letters[k].iter().zip(codes) {
+                        let mut one = c.chars();
+                        if let (Some(c), None) = (one.next(), one.next()) {
+                            map.entry(c).or_insert_with(|| code.to_vec());
+                        }
+                    }
+                }
+            }
+        };
+        learn(&mut map, page, runs);
+        if let Some(win) = page.built_in(doc, n) {
+            (b' '..=b'~').filter(|c| !matches!(c, b'\'' | b'`') || win).for_each(|c| {
+                map.entry(c as char).or_insert_with(|| vec![c]);
+            });
+            if win {
+                let high = ('\u{a1}'..='\u{ff}').map(|c| (c, c as u8));
+                let extra = [('€', 0x80), ('‚', 0x82), ('ƒ', 0x83), ('„', 0x84), ('…', 0x85), ('†', 0x86), ('‡', 0x87), ('ˆ', 0x88), ('‰', 0x89), ('Š', 0x8a), ('‹', 0x8b), ('Œ', 0x8c), ('Ž', 0x8e), ('‘', 0x91), ('’', 0x92), ('“', 0x93), ('”', 0x94), ('•', 0x95), ('–', 0x96), ('—', 0x97), ('˜', 0x98), ('™', 0x99), ('š', 0x9a), ('›', 0x9b), ('œ', 0x9c), ('ž', 0x9e), ('Ÿ', 0x9f)];
+                for (c, b) in high.chain(extra) {
+                    map.entry(c).or_insert_with(|| vec![b]);
+                }
+            }
+        }
+        let ids = doc.get_pages();
+        for d in 1..12usize {
+            if need.chars().all(|c| c == ' ' || map.contains_key(&c)) || font.is_none() {
+                break;
+            }
+            for k in [i.checked_sub(d), Some(i + d)].into_iter().flatten().filter(|k| *k < self.page_count()) {
+                let Some(Ok(p)) = ids.get(&(k as u32 + 1)).map(|id| content::Page::read(doc, *id)) else { continue };
+                if let Ok((text, pics, at, letters)) = self.runs(k) {
+                    if p.shows.len() == text.len() {
+                        learn(&mut map, &p, &Runs { text, pics, at, letters });
+                    }
+                }
+            }
+        }
+        map
+    }
+    /// Text directly continuing the same line after `item` (different font or colour).
+    fn followers(&self, i: usize, item: &Item) -> Result<Vec<Item>> {
+        let mut items: Vec<Item> = self.items(i)?.into_iter().filter(|x| x.objs != item.objs && matches!(x.kind, ItemKind::Text { .. })).collect();
+        items.sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
+        let mut tail = item.clone();
+        let mut out = vec![];
+        for it in items {
+            if it.rect.x0 >= tail.rect.x0 && joins(&tail, &it, false) {
+                out.push(it.clone());
+                tail = it;
+            }
+        }
+        Ok(out)
+    }
+    pub fn delete_item(&mut self, i: usize, item: &Item) -> Result<()> {
+        self.surgery(i, &[item.rect], |_, _, _, runs| {
+            if item.kind == ItemKind::Image {
+                return Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, None)], ..Default::default() });
+            }
+            Ok(content::Changes { blank: runs.slots(&item.objs)?.into_iter().collect(), ..Default::default() })
+        })
+    }
+    /// Move and/or scale a run or picture so that its box becomes `to`.
+    pub fn place_item(&mut self, i: usize, item: &Item, to: &Rect) -> Result<()> {
+        let m = self.view_matrix(i)?;
+        let t = m.then(&Mat::fit(&item.rect, to)).then(&m.inv());
+        let touched = [item.rect, *to];
+        if item.kind != ItemKind::Image {
+            return self.shift_text(i, &item.objs, &touched, &t);
+        }
+        self.surgery(i, &touched, |pdf, _, _, runs| {
+            let c = obj_matrix(unsafe { FPDFPage_GetObject(pdf.page(i)?, item.objs[0] as c_int) });
+            Ok(content::Changes { images: vec![(runs.pic(item.objs[0])?, Some(c.then(&t).then(&c.inv())))], ..Default::default() })
+        })
+    }
+    fn image_obj(&self, img: &RgbaImage, jpeg: Option<&[u8]>, m: &Mat) -> Result<H> {
+        unsafe {
+            let o = FPDFPageObj_NewImageObj(self.doc);
+            let ok = if let Some(j) = jpeg {
+                extern "C" fn get(p: *mut c_void, pos: c_ulong, b: *mut u8, n: c_ulong) -> c_int {
+                    let s = unsafe { &*(p as *const &[u8]) };
+                    match s.get(pos as usize..pos as usize + n as usize) {
+                        Some(x) => {
+                            unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), b, x.len()) };
+                            1
+                        }
+                        None => 0,
+                    }
+                }
+                let mut fa = FileAccess { len: j.len() as _, get, param: &j as *const &[u8] as *mut c_void };
+                FPDFImageObj_LoadJpegFileInline(null_mut(), 0, o, &mut fa)
+            } else {
+                let (w, h) = (img.width() as c_int, img.height() as c_int);
+                let alpha = img.pixels().any(|p| p[3] < 255);
+                let mut buf = img.as_raw().clone();
+                buf.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                if !alpha {
+                    buf = buf.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                }
+                let (fmt, bpp) = if alpha { (4, 4) } else { (2, 3) };
+                // PDFium expects 4-byte aligned rows.
+                let stride = (w * bpp + 3) & !3;
+                let mut al = vec![0u8; stride as usize * h as usize];
+                for (d, s) in al.chunks_exact_mut(stride as usize).zip(buf.chunks_exact((w * bpp) as usize)) {
+                    d[..s.len()].copy_from_slice(s);
+                }
+                let b = FPDFBitmap_CreateEx(w, h, fmt, al.as_mut_ptr() as _, stride);
+                let ok = FPDFImageObj_SetBitmap(null_mut(), 0, o, b);
+                FPDFBitmap_Destroy(b);
+                ok
+            };
+            if ok == 0 {
+                FPDFPageObj_Destroy(o);
+                bail!("That picture could not be added.");
+            }
+            set_matrix(o, m);
+            Ok(o)
+        }
+    }
+    pub fn add_image(&mut self, i: usize, img: &RgbaImage, jpeg: Option<&[u8]>, to: &Rect) -> Result<()> {
+        self.layered(&[i], false, |_, l, k, _, inv| l.insert(k, l.image_obj(img, jpeg, &Mat::new(to.w(), 0., 0., -to.h(), to.x0, to.y1).then(inv))?))
+    }
+    /// Faster, and fine for a page this app has just created.
+    pub fn add_image_new_page(&self, i: usize, img: &RgbaImage, jpeg: Option<&[u8]>, to: &Rect) -> Result<()> {
+        self.insert(i, self.image_obj(img, jpeg, &Mat::new(to.w(), 0., 0., -to.h(), to.x0, to.y1).then(&self.view_matrix(i)?.inv()))?)
+    }
+    /// Picture behind an item, as displayed.
+    pub fn item_image(&self, i: usize, item: &Item) -> Result<RgbaImage> {
+        let p = self.page(i)?;
+        unsafe {
+            let o = FPDFPage_GetObject(p, item.objs[0] as c_int);
+            let b = FPDFImageObj_GetRenderedBitmap(self.doc, p, o);
+            if b.is_null() {
+                bail!("That picture could not be read.");
+            }
+            let r = bitmap_rgba(b);
+            FPDFBitmap_Destroy(b);
+            r
+        }
+    }
+
+    // ---------------------------------------------------------------- annotations
+
+    pub fn annots(&self, i: usize) -> Result<Vec<Annot>> {
+        let m = self.view_matrix(i)?;
+        let p = self.page(i)?;
+        let key = CString::new("Contents").unwrap();
+        unsafe {
+            let mut v = vec![];
+            for k in 0..FPDFPage_GetAnnotCount(p) {
+                let a = FPDFPage_GetAnnot(p, k);
+                if a.is_null() {
+                    continue;
+                }
+                let mut r = RectF::default();
+                FPDFAnnot_GetRect(a, &mut r);
+                let n = FPDFAnnot_GetStringValue(a, key.as_ptr(), null_mut(), 0) as usize;
+                let mut b = vec![0u16; n / 2 + 1];
+                FPDFAnnot_GetStringValue(a, key.as_ptr(), b.as_mut_ptr(), n as _);
+                let (mut cr, mut cg, mut cb, mut ca) = (0, 0, 0, 0);
+                FPDFAnnot_GetColor(a, 0, &mut cr, &mut cg, &mut cb, &mut ca);
+                v.push(Annot {
+                    index: k as usize,
+                    subtype: FPDFAnnot_GetSubtype(a),
+                    rect: m.rect(&Rect::new(r.left as f64, r.bottom as f64, r.right as f64, r.top as f64)),
+                    contents: from_wide(&b),
+                    color: [cr as u8, cg as u8, cb as u8],
+                });
+                FPDFPage_CloseAnnot(a);
+            }
+            Ok(v)
+        }
+    }
+    fn new_annot(&self, i: usize, sub: i32, view: &Rect, f: impl FnOnce(H) -> Result<()>) -> Result<()> {
+        let inv = self.view_matrix(i)?.inv();
+        let p = self.page(i)?;
+        unsafe {
+            let a = FPDFPage_CreateAnnot(p, sub);
+            if a.is_null() {
+                bail!("Could not add that here.");
+            }
+            set_rect(a, &inv.rect(view));
+            FPDFAnnot_SetFlags(a, 4); // print
+            let r = f(a);
+            FPDFPage_CloseAnnot(a);
+            r
+        }
+    }
+    /// Highlight, underline or strike out the given text boxes.
+    pub fn add_markup(&self, i: usize, sub: i32, rects: &[Rect], color: Rgb) -> Result<()> {
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let inv = self.view_matrix(i)?.inv();
+        let all = rects.iter().skip(1).fold(rects[0], |a, r| a.union(r));
+        self.new_annot(i, sub, &all, |a| unsafe {
+            FPDFAnnot_SetColor(a, 0, color[0] as _, color[1] as _, color[2] as _, 255);
+            for r in rects {
+                let c = [pt(r.x0, r.y0), pt(r.x1, r.y0), pt(r.x0, r.y1), pt(r.x1, r.y1)].map(|p| inv.apply(p));
+                let q = Quad {
+                    x1: c[0].x as f32, y1: c[0].y as f32, x2: c[1].x as f32, y2: c[1].y as f32,
+                    x3: c[2].x as f32, y3: c[2].y as f32, x4: c[3].x as f32, y4: c[3].y as f32,
+                };
+                FPDFAnnot_AppendAttachmentPoints(a, &q);
+            }
+            Ok(())
+        })?;
+        self.reload(i)
+    }
+    pub fn add_note(&self, i: usize, at: Pt, text: &str, color: Rgb) -> Result<()> {
+        self.new_annot(i, AN_TEXT, &Rect::new(at.x, at.y, at.x + 20., at.y + 20.), |a| unsafe {
+            FPDFAnnot_SetColor(a, 0, color[0] as _, color[1] as _, color[2] as _, 255);
+            set_string(a, "Contents", text);
+            Ok(())
+        })
+    }
+    pub fn set_note(&self, i: usize, index: usize, text: &str) -> Result<()> {
+        self.with_annot(i, index, |a| set_string(a, "Contents", text))
+    }
+    fn with_annot(&self, i: usize, index: usize, f: impl FnOnce(H)) -> Result<()> {
+        let p = self.page(i)?;
+        unsafe {
+            let a = FPDFPage_GetAnnot(p, index as c_int);
+            if a.is_null() {
+                bail!("That item is no longer on the page.");
+            }
+            f(a);
+            FPDFPage_CloseAnnot(a);
+        }
+        Ok(())
+    }
+    pub fn add_shape(&self, i: usize, shape: &Shape, a: Pt, b: Pt, color: Rgb, width: f64, fill: Option<Rgb>) -> Result<()> {
+        let inv = self.view_matrix(i)?.inv();
+        let pts: Vec<Pt> = match shape {
+            Shape::Ink(s) => s.concat(),
+            Shape::Marker(s) => s.clone(),
+            _ => vec![a, b],
+        };
+        if pts.is_empty() {
+            return Ok(());
+        }
+        let head = if matches!(shape, Shape::Arrow) { (width * 4.0).max(9.0) } else { 0.0 };
+        let bounds = Rect::from_pts(&pts).grow(width / 2.0 + 1.0 + head * 0.6);
+        self.new_annot(i, AN_STAMP, &bounds, |an| unsafe {
+            let path = |p: Pt| {
+                let q = inv.apply(p);
+                FPDFPageObj_CreateNewPath(q.x as f32, q.y as f32)
+            };
+            let line = |o: H, p: Pt| {
+                let q = inv.apply(p);
+                FPDFPath_LineTo(o, q.x as f32, q.y as f32);
+            };
+            let stroke = |o: H, alpha: u32| {
+                FPDFPageObj_SetStrokeColor(o, color[0] as _, color[1] as _, color[2] as _, alpha);
+                FPDFPageObj_SetStrokeWidth(o, width as f32);
+                FPDFPageObj_SetLineJoin(o, 1);
+                FPDFPageObj_SetLineCap(o, 1);
+                if let Some(f) = fill {
+                    FPDFPageObj_SetFillColor(o, f[0] as _, f[1] as _, f[2] as _, 255);
+                }
+                FPDFPath_SetDrawMode(o, if fill.is_some() { 2 } else { 0 }, 1);
+            };
+            let mut objs = vec![];
+            match shape {
+                Shape::Rect => {
+                    let r = Rect::from_pts(&pts).corners();
+                    let o = path(r[0]);
+                    r[1..].iter().for_each(|p| line(o, *p));
+                    FPDFPath_Close(o);
+                    stroke(o, 255);
+                    objs.push(o);
+                }
+                Shape::Ellipse => {
+                    let r = Rect::from_pts(&pts);
+                    let (cx, cy, rx, ry) = ((r.x0 + r.x1) / 2., (r.y0 + r.y1) / 2., r.w() / 2., r.h() / 2.);
+                    const K: f64 = 0.5523;
+                    let o = path(pt(cx + rx, cy));
+                    for q in [[1., K, K, 1., 0., 1.], [-K, 1., -1., K, -1., 0.], [-1., -K, -K, -1., 0., -1.], [K, -1., 1., -K, 1., 0.]] {
+                        let c = [0, 2, 4].map(|n| inv.apply(pt(cx + q[n] * rx, cy + q[n + 1] * ry)));
+                        FPDFPath_BezierTo(o, c[0].x as f32, c[0].y as f32, c[1].x as f32, c[1].y as f32, c[2].x as f32, c[2].y as f32);
+                    }
+                    FPDFPath_Close(o);
+                    stroke(o, 255);
+                    objs.push(o);
+                }
+                Shape::Line | Shape::Arrow => {
+                    let o = path(a);
+                    let len = (b.x - a.x).hypot(b.y - a.y).max(0.01);
+                    let (ux, uy) = ((b.x - a.x) / len, (b.y - a.y) / len);
+                    let base = pt(b.x - ux * head, b.y - uy * head);
+                    line(o, if head > 0. { base } else { b });
+                    stroke(o, 255);
+                    objs.push(o);
+                    if head > 0. {
+                        let h = path(b);
+                        line(h, pt(base.x - uy * head * 0.45, base.y + ux * head * 0.45));
+                        line(h, pt(base.x + uy * head * 0.45, base.y - ux * head * 0.45));
+                        FPDFPath_Close(h);
+                        FPDFPageObj_SetFillColor(h, color[0] as _, color[1] as _, color[2] as _, 255);
+                        FPDFPath_SetDrawMode(h, 2, 0);
+                        objs.push(h);
+                    }
+                }
+                Shape::Ink(strokes) => {
+                    for s in strokes.iter().filter(|s| !s.is_empty()) {
+                        let o = path(s[0]);
+                        if s.len() == 1 {
+                            line(o, pt(s[0].x + 0.1, s[0].y));
+                        }
+                        s[1..].iter().for_each(|p| line(o, *p));
+                        stroke(o, 255);
+                        objs.push(o);
+                    }
+                }
+                Shape::Marker(s) => {
+                    let o = path(s[0]);
+                    s[1..].iter().for_each(|p| line(o, *p));
+                    stroke(o, 255);
+                    let mode = CString::new("Multiply").unwrap();
+                    FPDFPageObj_SetBlendMode(o, mode.as_ptr());
+                    objs.push(o);
+                }
+            }
+            append_all(an, objs)
+        })?;
+        self.reload(i)
+    }
+    /// Movable picture on top of the page (signatures).
+    pub fn add_stamp_image(&self, i: usize, img: &RgbaImage, to: &Rect) -> Result<()> {
+        let m = Mat::new(to.w(), 0., 0., -to.h(), to.x0, to.y1).then(&self.view_matrix(i)?.inv());
+        let o = self.image_obj(img, None, &m)?;
+        self.new_annot(i, AN_STAMP, to, |a| append_all(a, vec![o]))?;
+        self.reload(i)
+    }
+    /// Rubber-stamp style label, e.g. APPROVED.
+    pub fn add_stamp_text(&self, i: usize, at: Pt, text: &str, color: Rgb) -> Result<()> {
+        check_chars(text)?;
+        let st = Style { bold: true, size: 20., color, ..Default::default() };
+        let w = self.text_width(text, &st);
+        let r = Rect::new(at.x - w / 2. - 12., at.y - 18., at.x + w / 2. + 12., at.y + 18.);
+        let inv = self.view_matrix(i)?.inv();
+        let t = self.new_text(text, &st, &Mat::new(st.size, 0., 0., -st.size, r.x0 + 12., at.y + 7.).then(&inv))?;
+        self.new_annot(i, AN_STAMP, &r, |a| unsafe {
+            let c = r.grow(-2.0).corners().map(|p| inv.apply(p));
+            let o = FPDFPageObj_CreateNewPath(c[0].x as f32, c[0].y as f32);
+            c[1..].iter().for_each(|p| {
+                FPDFPath_LineTo(o, p.x as f32, p.y as f32);
+            });
+            FPDFPath_Close(o);
+            FPDFPageObj_SetStrokeColor(o, color[0] as _, color[1] as _, color[2] as _, 255);
+            FPDFPageObj_SetStrokeWidth(o, 2.5);
+            FPDFPageObj_SetLineJoin(o, 1);
+            FPDFPath_SetDrawMode(o, 0, 1);
+            append_all(a, vec![o, t])
+        })?;
+        self.reload(i)
+    }
+    /// Moving works by changing the annotation's rectangle; its drawing scales to fit.
+    pub fn place_annot(&self, i: usize, index: usize, to: &Rect) -> Result<()> {
+        let inv = self.view_matrix(i)?.inv();
+        self.with_annot(i, index, |a| set_rect(a, &inv.rect(to)))?;
+        self.reload(i)
+    }
+    pub fn delete_annot(&self, i: usize, index: usize) -> Result<()> {
+        let p = self.page(i)?;
+        if unsafe { FPDFPage_RemoveAnnot(p, index as c_int) } == 0 {
+            bail!("That item could not be removed.");
+        }
+        self.reload(i)
+    }
+    fn reload(&self, _i: usize) -> Result<()> {
+        self.close_pages();
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- pages
+
+    pub fn rotate(&self, pages: &[usize], quarter: i32) -> Result<()> {
+        for i in pages {
+            let p = self.page(*i)?;
+            unsafe { FPDFPage_SetRotation(p, (FPDFPage_GetRotation(p) + quarter).rem_euclid(4)) };
+        }
+        self.close_pages();
+        Ok(())
+    }
+    pub fn delete_pages(&self, pages: &[usize]) -> Result<()> {
+        let mut v = pages.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        if v.len() >= self.page_count() {
+            bail!("A PDF needs at least one page.");
+        }
+        self.close_pages();
+        v.iter().rev().for_each(|i| unsafe { FPDFPage_Delete(self.doc, *i as c_int) });
+        Ok(())
+    }
+    /// `dest` is the index the first moved page will have afterwards.
+    pub fn move_pages(&self, pages: &[usize], dest: usize) -> Result<()> {
+        self.close_pages();
+        let v: Vec<c_int> = pages.iter().map(|p| *p as c_int).collect();
+        if unsafe { FPDF_MovePages(self.doc, v.as_ptr(), v.len() as _, dest as c_int) } == 0 {
+            bail!("Those pages could not be moved.");
+        }
+        Ok(())
+    }
+    pub fn insert_blank(&self, at: usize, w: f64, h: f64) -> Result<()> {
+        self.close_pages();
+        let p = unsafe { FPDFPage_New(self.doc, at as c_int, w, h) };
+        if p.is_null() {
+            bail!("Could not add a page.");
+        }
+        unsafe {
+            FPDFPage_GenerateContent(p);
+            FPDF_ClosePage(p)
+        };
+        Ok(())
+    }
+    pub fn import(&self, src: &Pdf, pages: &[usize], at: usize) -> Result<()> {
+        self.close_pages();
+        let v: Vec<c_int> = pages.iter().map(|p| *p as c_int).collect();
+        if unsafe { FPDF_ImportPagesByIndex(self.doc, src.doc, v.as_ptr(), v.len() as _, at as c_int) } == 0 {
+            bail!("Those pages could not be copied.");
+        }
+        Ok(())
+    }
+    pub fn extract(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        let d = Pdf::new()?;
+        d.import(self, pages, 0)?;
+        unsafe { FPDF_CopyViewerPreferences(d.doc, self.doc) };
+        d.save()
+    }
+    /// Crop by margins measured on the displayed page, in points.
+    pub fn crop(&self, i: usize, l: f64, t: f64, r: f64, b: f64) -> Result<()> {
+        let (w, h) = self.page_size(i);
+        if w - l - r < 10. || h - t - b < 10. {
+            bail!("Those margins would leave nothing of page {}.", i + 1);
+        }
+        let c = self.view_matrix(i)?.inv().rect(&Rect::new(l, t, w - r, h - b));
+        unsafe { FPDFPage_SetCropBox(self.page(i)?, c.x0 as f32, c.y0 as f32, c.x1 as f32, c.y1 as f32) };
+        Ok(())
+    }
+    /// Burn annotations and form fields into the page.
+    pub fn flatten(&self) -> Result<()> {
+        for i in 0..self.page_count() {
+            if unsafe { FPDFPage_Flatten(self.page(i)?, 0) } == 0 {
+                bail!("Page {} could not be flattened.", i + 1);
+            }
+            self.close_pages();
+        }
+        Ok(())
+    }
+    /// Copying pages between files leaves the form machinery behind, so burn answers in first.
+    pub fn settle_form(&self) -> Result<bool> {
+        if !self.has_form() {
+            return Ok(false);
+        }
+        self.flatten()?;
+        Ok(true)
+    }
+    /// Lay the first page of each `src` over the matching page, stretched to fit.
+    pub fn overlay(&mut self, list: &[(usize, Pdf)]) -> Result<()> {
+        let pages: Vec<usize> = list.iter().map(|l| l.0).collect();
+        self.layered(&pages, false, |me, l, k, i, inv| {
+            let src = &list[k].1;
+            let ((w, h), (sw, sh)) = (me.page_size(i), src.page_size(0));
+            unsafe {
+                let x = FPDF_NewXObjectFromPage(l.doc, src.doc, 0);
+                if x.is_null() {
+                    bail!("Could not combine pages.");
+                }
+                let o = FPDF_NewFormObjectFromXObject(x);
+                let m = Mat::new(w / sw, 0., 0., -h / sh, 0., h).then(inv);
+                FPDFPageObj_Transform(o, m.a, m.b, m.c, m.d, m.e, m.f);
+                let r = l.insert(k, o);
+                FPDF_CloseXObject(x);
+                r
+            }
+        })
+    }
+
+    // ---------------------------------------------------------------- navigation
+
+    pub fn outline(&self) -> Vec<Outline> {
+        fn walk(d: H, b: H, depth: usize, out: &mut Vec<Outline>) {
+            let mut c = unsafe { FPDFBookmark_GetFirstChild(d, b) };
+            while !c.is_null() && out.len() < 5000 && depth < 12 {
+                unsafe {
+                    let mut t = vec![0u16; 512];
+                    FPDFBookmark_GetTitle(c, t.as_mut_ptr() as _, 1024);
+                    let mut dest = FPDFBookmark_GetDest(d, c);
+                    if dest.is_null() {
+                        let a = FPDFBookmark_GetAction(c);
+                        if !a.is_null() {
+                            dest = FPDFAction_GetDest(d, a);
+                        }
+                    }
+                    let page = if dest.is_null() { -1 } else { FPDFDest_GetDestPageIndex(d, dest) };
+                    out.push(Outline { title: from_wide(&t), page: usize::try_from(page).ok(), depth });
+                }
+                walk(d, c, depth + 1, out);
+                c = unsafe { FPDFBookmark_GetNextSibling(d, c) };
+            }
+        }
+        let mut v = vec![];
+        walk(self.doc, null_mut(), 0, &mut v);
+        v
+    }
+    pub fn link_at(&self, i: usize, at: Pt) -> Option<LinkTarget> {
+        let q = self.view_matrix(i).ok()?.inv().apply(at);
+        let p = self.page(i).ok()?;
+        unsafe {
+            let l = FPDFLink_GetLinkAtPoint(p, q.x, q.y);
+            if l.is_null() {
+                return None;
+            }
+            let a = FPDFLink_GetAction(l);
+            let mut dest = FPDFLink_GetDest(self.doc, l);
+            if dest.is_null() && !a.is_null() {
+                dest = FPDFAction_GetDest(self.doc, a);
+            }
+            if !dest.is_null() {
+                return usize::try_from(FPDFDest_GetDestPageIndex(self.doc, dest)).ok().map(LinkTarget::Page);
+            }
+            if a.is_null() {
+                return None;
+            }
+            let mut b = vec![0u8; 4096];
+            let n = FPDFAction_GetURIPath(self.doc, a, b.as_mut_ptr() as _, 4096) as usize;
+            let s = String::from_utf8_lossy(&b[..n.min(4096).saturating_sub(1)]).to_string();
+            let ok = ["http://", "https://", "mailto:"].iter().any(|x| s.to_lowercase().starts_with(x));
+            ok.then_some(LinkTarget::Url(s))
+        }
+    }
+
+    // ---------------------------------------------------------------- forms
+
+    pub fn has_form(&self) -> bool {
+        unsafe { FPDF_GetFormType(self.doc) > 0 }
+    }
+    pub fn enable_form(&mut self) {
+        if self.form.is_some() || !self.has_form() {
+            return;
+        }
+        self.close_pages();
+        let mut info = Box::new(FormFillInfo {
+            version: 1,
+            release: None,
+            invalidate: ff_invalidate,
+            output_selected: None,
+            set_cursor: ff_cursor,
+            set_timer: ff_timer,
+            kill_timer: ff_kill,
+            local_time: ff_time,
+            on_change: Some(ff_change),
+            get_page: ff_page,
+            get_current_page: ff_cur,
+            get_rotation: ff_rot,
+            named_action: ff_named,
+            text_focus: None,
+            uri_action: None,
+            goto_action: None,
+            js: null_mut(),
+            tail: [null_mut(); 24],
+            changed: false,
+            dirty_view: false,
+            pages: &*self.pages,
+        });
+        let h = unsafe { FPDFDOC_InitFormFillEnvironment(self.doc, &mut *info) };
+        if !h.is_null() {
+            unsafe { FPDF_SetFormFieldHighlightColor(h, 0, 0xFFB89D) };
+            self.form = Some(Form { h, info });
+        }
+    }
+    pub fn field_at(&self, i: usize, at: Pt) -> bool {
+        let (Some(f), Ok(m), Ok(p)) = (&self.form, self.view_matrix(i), self.page(i)) else { return false };
+        let q = m.inv().apply(at);
+        unsafe { FPDFPage_HasFormFieldAtPoint(f.h, p, q.x, q.y) >= 0 }
+    }
+    /// what: 0 move, 1 press, 2 release
+    pub fn form_mouse(&self, i: usize, at: Pt, what: u8) {
+        let (Some(f), Ok(m), Ok(p)) = (&self.form, self.view_matrix(i), self.page(i)) else { return };
+        let q = m.inv().apply(at);
+        unsafe {
+            match what {
+                0 => FORM_OnMouseMove(f.h, p, 0, q.x, q.y),
+                1 => FORM_OnLButtonDown(f.h, p, 0, q.x, q.y),
+                _ => FORM_OnLButtonUp(f.h, p, 0, q.x, q.y),
+            };
+        }
+    }
+    pub fn form_text(&self, i: usize, t: &str) {
+        if let (Some(f), Ok(p)) = (&self.form, self.page(i)) {
+            for u in t.encode_utf16() {
+                unsafe { FORM_OnChar(f.h, p, u as c_int, 0) };
+            }
+        }
+    }
+    /// Windows virtual key code. Modifiers: 1 shift, 2 ctrl.
+    pub fn form_key(&self, i: usize, vk: i32, mods: i32) {
+        if let (Some(f), Ok(p)) = (&self.form, self.page(i)) {
+            unsafe {
+                FORM_OnKeyDown(f.h, p, vk, mods);
+                if matches!(vk, 8 | 9 | 13 | 27) {
+                    FORM_OnChar(f.h, p, vk, mods);
+                }
+            }
+        }
+    }
+    pub fn form_select_all(&self, i: usize) {
+        if let (Some(f), Ok(p)) = (&self.form, self.page(i)) {
+            unsafe { FORM_SelectAllText(f.h, p) };
+        }
+    }
+    pub fn form_paste(&self, i: usize, t: &str) {
+        if let (Some(f), Ok(p)) = (&self.form, self.page(i)) {
+            let w = wide(t);
+            unsafe { FORM_ReplaceSelection(f.h, p, w.as_ptr()) };
+        }
+    }
+    pub fn form_blur(&self) {
+        if let Some(f) = &self.form {
+            unsafe { FORM_ForceToKillFocus(f.h) };
+        }
+    }
+    /// (value changed, needs repaint) since the last call.
+    pub fn form_poll(&mut self) -> (bool, bool) {
+        match &mut self.form {
+            Some(f) => (std::mem::take(&mut f.info.changed), std::mem::take(&mut f.info.dirty_view)),
+            None => (false, false),
+        }
+    }
+}
+
+impl Drop for Pdf {
+    fn drop(&mut self) {
+        self.close_pages();
+        unsafe {
+            for f in self.fonts.borrow().values() {
+                FPDFFont_Close(*f);
+            }
+            if let Some(f) = self.form.take() {
+                FPDFDOC_ExitFormFillEnvironment(f.h);
+            }
+            FPDF_CloseDocument(self.doc);
+        }
+    }
+}
+
+pub fn find_in(chars: &[Ch], what: &str) -> Vec<(usize, usize)> {
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let need: Vec<char> = what.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(low).collect();
+    if need.is_empty() {
+        return vec![];
+    }
+    let mut hay: Vec<(char, usize)> = vec![];
+    for (i, c) in chars.iter().enumerate() {
+        if c.c.is_whitespace() {
+            if hay.last().is_some_and(|h| h.0 != ' ') {
+                hay.push((' ', i));
+            }
+        } else if !c.c.is_control() {
+            hay.push((low(c.c), i));
+        }
+    }
+    let mut v = vec![];
+    let mut k = 0;
+    while k + need.len() <= hay.len() {
+        if hay[k..k + need.len()].iter().map(|h| h.0).eq(need.iter().copied()) {
+            let (a, b) = (hay[k].1, hay[k + need.len() - 1].1);
+            v.push((a, b + 1 - a));
+            k += need.len();
+        } else {
+            k += 1;
+        }
+    }
+    v
+}
+
+fn check_chars(t: &str) -> Result<()> {
+    if let Some(c) = t.chars().find(|c| {
+        let n = *c as u32;
+        (0x590..0x1e00).contains(&n) || (0x2e80..0xfb00).contains(&n) || n >= 0xfb50
+    }) {
+        bail!("“{c}” is not supported yet. Pagewright can write Latin, Greek and Cyrillic text.");
+    }
+    Ok(())
+}
+fn font_width(f: H, t: &str) -> f64 {
+    t.chars()
+        .map(|c| {
+            let mut w = 0f32;
+            unsafe { FPDFFont_GetGlyphWidth(f, c as u32, 1.0, &mut w) };
+            w as f64
+        })
+        .sum()
+}
+fn font_name(f: H) -> String {
+    let mut b = [0 as c_char; 256];
+    unsafe {
+        if f.is_null() || FPDFFont_GetBaseFontName(f, b.as_mut_ptr(), 256) == 0 {
+            return String::new();
+        }
+        b[255] = 0;
+        std::ffi::CStr::from_ptr(b.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+fn obj_text(o: H, tp: H) -> String {
+    unsafe {
+        let n = FPDFTextObj_GetText(o, tp, null_mut(), 0) as usize;
+        let mut b = vec![0u16; n / 2 + 1];
+        FPDFTextObj_GetText(o, tp, b.as_mut_ptr(), n as _);
+        from_wide(&b)
+    }
+}
+fn obj_matrix(o: H) -> Mat {
+    let mut m = MatrixF::default();
+    unsafe { FPDFPageObj_GetMatrix(o, &mut m) };
+    Mat::new(m.a as f64, m.b as f64, m.c as f64, m.d as f64, m.e as f64, m.f as f64)
+}
+fn set_matrix(o: H, m: &Mat) {
+    let m = MatrixF { a: m.a as f32, b: m.b as f32, c: m.c as f32, d: m.d as f32, e: m.e as f32, f: m.f as f32 };
+    unsafe { FPDFPageObj_SetMatrix(o, &m) };
+}
+fn set_rect(a: H, r: &Rect) {
+    let r = RectF { left: r.x0 as f32, bottom: r.y0 as f32, right: r.x1 as f32, top: r.y1 as f32 };
+    unsafe { FPDFAnnot_SetRect(a, &r) };
+}
+fn set_string(a: H, k: &str, v: &str) {
+    let (k, v) = (CString::new(k).unwrap(), wide(v));
+    unsafe { FPDFAnnot_SetStringValue(a, k.as_ptr(), v.as_ptr()) };
+}
+fn append_all(a: H, objs: Vec<H>) -> Result<()> {
+    for o in objs {
+        if unsafe { FPDFAnnot_AppendObject(a, o) } == 0 {
+            bail!("Could not draw that here.");
+        }
+    }
+    Ok(())
+}
+fn obj_style(o: H, m: &Mat) -> (Style, String) {
+    unsafe {
+        let f = FPDFTextObj_GetFont(o);
+        let name = font_name(f);
+        let low = name.to_lowercase();
+        let flags = FPDFFont_GetFlags(f).max(0);
+        let has = |l: &[&str]| l.iter().any(|x| low.contains(x));
+        let family = if flags & 1 != 0 || has(&["mono", "courier", "consol", "code"]) {
+            Family::Mono
+        } else if !has(&["sans", "arial", "helvet", "calibri", "carlito", "verdana", "inter"])
+            && (flags & 2 != 0 || has(&["times", "serif", "georgia", "roman", "garamond", "cambria", "cmr", "cmb", "minion", "palat", "book"]))
+        {
+            Family::Serif
+        } else {
+            Family::Sans
+        };
+        let mut size = 0f32;
+        FPDFTextObj_GetFontSize(o, &mut size);
+        let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);
+        FPDFPageObj_GetFillColor(o, &mut r, &mut g, &mut b, &mut a);
+        let st = Style {
+            family,
+            bold: has(&["bold", "black", "heavy", "cmbx"]) || FPDFFont_GetWeight(f) >= 600,
+            italic: flags & 64 != 0 || has(&["italic", "oblique", "cmti"]),
+            size: size as f64 * m.c.hypot(m.d),
+            color: [r as u8, g as u8, b as u8],
+        };
+        (st, name)
+    }
+}
+/// Does `b` continue the line that `a` is on? With `same_style`, only if it also looks the same.
+fn joins(a: &Item, b: &Item, same_style: bool) -> bool {
+    let (ItemKind::Text { style: s, font: f, text: ta }, ItemKind::Text { style: t, font: g, text: tb }) = (&a.kind, &b.kind) else { return false };
+    if same_style && (f != g || s.color != t.color || (s.size - t.size).abs() > 0.1) {
+        return false;
+    }
+    let sz = s.size.max(t.size).max(1.0);
+    if a.dir.0 < 0.99 || b.dir.0 < 0.99 {
+        return false;
+    }
+    let gap = b.rect.x0 - a.rect.x1;
+    // A trailing or leading space explains part of the gap.
+    let slack = if ta.ends_with(' ') || tb.starts_with(' ') { 0.4 } else { 0.0 };
+    (a.baseline.y - b.baseline.y).abs() < sz * 0.15 && gap > -0.35 * sz && gap < (0.9 + slack) * sz
+}
+fn merge_into(a: &mut Item, b: Item) {
+    let gap = b.rect.x0 - a.rect.x1;
+    let (ItemKind::Text { text, style, .. }, ItemKind::Text { text: t2, .. }) = (&mut a.kind, b.kind) else { return };
+    if gap > style.size * 0.14 && !text.ends_with(' ') && !t2.starts_with(' ') {
+        text.push(' ');
+    }
+    text.push_str(&t2);
+    a.rect = a.rect.union(&b.rect);
+    a.objs.extend(b.objs);
+}
+unsafe fn bitmap_rgba(b: H) -> Result<RgbaImage> {
+    let (w, h, st) = (FPDFBitmap_GetWidth(b) as usize, FPDFBitmap_GetHeight(b) as usize, FPDFBitmap_GetStride(b) as usize);
+    let d = std::slice::from_raw_parts(FPDFBitmap_GetBuffer(b) as *const u8, st * h);
+    let f = FPDFBitmap_GetFormat(b);
+    let n = match f {
+        1 => 1,
+        2 => 3,
+        3..=5 => 4,
+        _ => bail!("Unsupported picture format."),
+    };
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for px in d[y * st..y * st + w * n].chunks_exact(n) {
+            match n {
+                1 => out.extend([px[0], px[0], px[0], 255]),
+                3 => out.extend([px[2], px[1], px[0], 255]),
+                _ => out.extend([px[2], px[1], px[0], if f == 3 { 255 } else { px[3] }]),
+            }
+        }
+    }
+    RgbaImage::from_raw(w as u32, h as u32, out).ok_or_else(|| anyhow!("Unreadable picture."))
+}

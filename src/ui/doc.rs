@@ -1,0 +1,1182 @@
+//! One open document: page canvas, selection, editing gestures, undo.
+use super::theme;
+use crate::engine::*;
+use crate::geom::*;
+use crate::surgery;
+use anyhow::Result;
+use egui::{pos2, vec2, Color32, CursorIcon, Event, Key, Pos2, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
+use image::RgbaImage;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Select,
+    Edit,
+    AddText,
+    Image,
+    Highlight,
+    Underline,
+    Strike,
+    Pen,
+    Marker,
+    Box,
+    Ellipse,
+    Line,
+    Arrow,
+    Note,
+    Sign,
+    Stamp,
+    Redact,
+}
+impl Mode {
+    pub fn markup(self) -> Option<i32> {
+        match self {
+            Mode::Highlight => Some(AN_HIGHLIGHT),
+            Mode::Underline => Some(AN_UNDERLINE),
+            Mode::Strike => Some(AN_STRIKE),
+            _ => None,
+        }
+    }
+    pub fn draws(self) -> bool {
+        matches!(self, Mode::Pen | Mode::Marker | Mode::Box | Mode::Ellipse | Mode::Line | Mode::Arrow)
+    }
+}
+
+pub struct Armed {
+    pub img: RgbaImage,
+    pub jpeg: Option<Vec<u8>>,
+    pub tex: TextureHandle,
+}
+pub struct Pens {
+    pub ink: Rgb,
+    pub light: Rgb,
+    pub width: f64,
+    pub fill: bool,
+    pub text: Style,
+    pub stamp: String,
+    pub image: Option<Armed>,
+    pub signature: Option<Armed>,
+}
+
+pub enum Act {
+    Say(String),
+    Fail(String),
+    Note { page: usize, index: Option<usize>, at: Pt, text: String },
+    NeedSignature,
+    NeedImage,
+    Url(String),
+    Done,
+}
+
+#[derive(Clone)]
+pub enum Sel {
+    Item(usize, Item),
+    Annot(usize, Annot),
+}
+impl Sel {
+    fn rect(&self) -> Rect {
+        match self {
+            Sel::Item(_, i) => i.rect,
+            Sel::Annot(_, a) => a.rect,
+        }
+    }
+    fn page(&self) -> usize {
+        match self {
+            Sel::Item(p, _) | Sel::Annot(p, _) => *p,
+        }
+    }
+}
+enum Drag {
+    Text,
+    Shape(usize, Vec<Pt>),
+    Move(Pt, Pt),
+    /// fixed corner, current corner
+    Size(Pt, Pt),
+    Form(usize),
+}
+pub struct Typing {
+    pub page: usize,
+    pub item: Option<Item>,
+    pub at: Pt,
+    pub buf: String,
+    pub style: Style,
+    fresh: bool,
+}
+#[derive(PartialEq, Clone, Copy)]
+pub enum Fit {
+    Width,
+    Page,
+    Free,
+}
+#[derive(PartialEq, Clone, Copy)]
+pub enum Side {
+    None,
+    Pages,
+    Outline,
+}
+#[derive(Default)]
+pub struct Search {
+    pub open: bool,
+    pub focus: bool,
+    pub text: String,
+    ran: String,
+    next_page: usize,
+    pub hits: Vec<(usize, usize, usize)>,
+    pub at: usize,
+}
+struct Tex {
+    t: TextureHandle,
+    scale: f64,
+}
+
+pub struct DocView {
+    pub id: u64,
+    pub pdf: Pdf,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub password: Option<String>,
+    pub read_only: bool,
+    pub dirty: bool,
+    pub sizes: Vec<(f64, f64)>,
+    undo: Vec<Arc<Vec<u8>>>,
+    redo: Vec<Arc<Vec<u8>>>,
+    cur: Arc<Vec<u8>>,
+    purge: bool,
+    form_changed: bool,
+    pub zoom: f32,
+    pub fit: Fit,
+    offset: Vec2,
+    jump: Option<Vec2>,
+    pub page: usize,
+    goto: Option<(usize, f64)>,
+    tex: HashMap<usize, Tex>,
+    stale: BTreeSet<usize>,
+    zoomed_at: f64,
+    thumbs: HashMap<usize, TextureHandle>,
+    chars: HashMap<usize, Rc<Vec<Ch>>>,
+    items: HashMap<usize, Rc<Vec<Item>>>,
+    annots: HashMap<usize, Rc<Vec<Annot>>>,
+    pub text_sel: Option<(usize, usize, usize)>,
+    pub sel: Option<Sel>,
+    drag: Option<Drag>,
+    pub typing: Option<Typing>,
+    pub redactions: BTreeMap<usize, Vec<Rect>>,
+    pub search: Search,
+    pub picked: BTreeSet<usize>,
+    page_drag: Option<usize>,
+    pub side: Side,
+    pub outline: Vec<Outline>,
+    pub grid: bool,
+    /// False while a dialog is open, so keys meant for it never reach the page.
+    pub keys_on: bool,
+    form_page: Option<usize>,
+}
+
+const GAP: f32 = 16.0;
+const PX: f32 = 96.0 / 72.0;
+const UNDO_BYTES: usize = 600 << 20;
+
+impl DocView {
+    pub fn new(id: u64, data: Arc<Vec<u8>>, path: Option<PathBuf>, password: Option<String>) -> Result<DocView> {
+        let first = Pdf::load(data, password.as_deref())?;
+        let read_only = first.restricted();
+        let encrypted = first.is_encrypted();
+        let mut pdf = if encrypted && !read_only { Pdf::load(Arc::new(first.save()?), None)? } else { first };
+        pdf.enable_form();
+        let cur = pdf.raw().clone();
+        let title = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or("Untitled.pdf".into());
+        let outline = pdf.outline();
+        let mut d = DocView {
+            id, pdf, path, title, read_only, dirty: false, sizes: vec![], undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
+            password: password.filter(|_| encrypted),
+            offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
+            items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
+            picked: BTreeSet::new(), page_drag: None, side: Side::Pages, outline, grid: false, keys_on: true, form_page: None,
+        };
+        d.measure();
+        Ok(d)
+    }
+    fn measure(&mut self) {
+        self.sizes = (0..self.pdf.page_count()).map(|i| self.pdf.page_size(i)).collect();
+        self.page = self.page.min(self.sizes.len().saturating_sub(1));
+    }
+    fn refresh(&mut self, page: Option<usize>) {
+        self.measure();
+        self.sel = None;
+        self.text_sel = None;
+        self.search.ran.clear();
+        match page {
+            Some(p) => {
+                self.stale.insert(p);
+                self.thumbs.remove(&p);
+                self.chars.remove(&p);
+                self.items.remove(&p);
+                self.annots.remove(&p);
+            }
+            None => {
+                self.tex.clear();
+                self.thumbs.clear();
+                self.chars.clear();
+                self.items.clear();
+                self.annots.clear();
+                self.picked.retain(|p| *p < self.sizes.len());
+            }
+        }
+    }
+    fn push(&mut self, new: Arc<Vec<u8>>) {
+        let old = std::mem::replace(&mut self.cur, new);
+        self.undo.push(old);
+        self.redo.clear();
+        while self.undo.len() > 100 || (self.undo.len() > 1 && self.undo.iter().map(|u| u.len()).sum::<usize>() > UNDO_BYTES) {
+            self.undo.remove(0);
+        }
+        self.dirty = true;
+    }
+    /// Form typing is handled inside PDFium; fold it into our own history.
+    pub fn settle(&mut self) {
+        self.pdf.form_blur();
+        let (c, _) = self.pdf.form_poll();
+        if c || self.form_changed {
+            self.form_changed = false;
+            if let Ok(v) = self.pdf.save() {
+                self.push(Arc::new(v));
+            }
+        }
+        if let Some(p) = self.form_page.take() {
+            self.stale.insert(p);
+            self.thumbs.remove(&p);
+        }
+    }
+    /// Run an edit as one undoable step. If it fails halfway, the document is put back.
+    pub fn op<T>(&mut self, page: Option<usize>, f: impl FnOnce(&mut Pdf) -> Result<T>) -> Result<T> {
+        if self.read_only {
+            anyhow::bail!(ERR_RESTRICTED);
+        }
+        self.settle();
+        let r = f(&mut self.pdf).and_then(|t| Ok((t, self.pdf.save()?)));
+        match r {
+            Ok((t, v)) => {
+                self.push(Arc::new(v));
+                self.refresh(page);
+                Ok(t)
+            }
+            Err(e) => {
+                let c = self.cur.clone();
+                let _ = self.load(c);
+                Err(e)
+            }
+        }
+    }
+    fn load(&mut self, data: Arc<Vec<u8>>) -> Result<()> {
+        let mut p = Pdf::load(data.clone(), None)?;
+        p.enable_form();
+        self.form_page = None;
+        self.pdf = p;
+        self.cur = data;
+        self.refresh(None);
+        self.outline = self.pdf.outline();
+        Ok(())
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || self.form_changed
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn step(&mut self, back: bool) {
+        self.typing = None;
+        self.settle();
+        let Some(d) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return };
+        let old = self.cur.clone();
+        if self.load(d).is_ok() {
+            if back { self.redo.push(old) } else { self.undo.push(old) }
+            self.dirty = true;
+        }
+    }
+    /// Bytes ready for disk, password re-applied.
+    pub fn bytes(&mut self) -> Result<Vec<u8>> {
+        self.settle();
+        let mut v = (*self.cur).clone();
+        if self.purge {
+            v = surgery::purge_deleted(&v)?;
+        }
+        match &self.password {
+            Some(p) if !self.read_only => surgery::encrypt(&v, p),
+            _ => Ok(v),
+        }
+    }
+    pub fn apply_redactions(&mut self) -> Result<()> {
+        if self.read_only {
+            anyhow::bail!(ERR_RESTRICTED);
+        }
+        self.settle();
+        let areas = std::mem::take(&mut self.redactions);
+        match surgery::redact(&mut self.pdf, &areas) {
+            Ok(v) => {
+                let v = Arc::new(v);
+                self.push(v.clone());
+                self.load(v)
+            }
+            Err(e) => {
+                self.redactions = areas;
+                Err(e)
+            }
+        }
+    }
+    pub fn delete_pages(&mut self, pages: &[usize]) -> Result<()> {
+        self.op(None, |p| p.delete_pages(pages))?;
+        self.purge = true;
+        // keep redaction marks on the pages they were drawn on
+        let old = std::mem::take(&mut self.redactions);
+        for (p, r) in old {
+            if !pages.contains(&p) {
+                self.redactions.insert(p - pages.iter().filter(|x| **x < p).count(), r);
+            }
+        }
+        self.picked.clear();
+        Ok(())
+    }
+    /// Structural changes would leave pending marks on the wrong page.
+    pub fn pages_op(&mut self, f: impl FnOnce(&mut Pdf) -> Result<()>) -> Result<()> {
+        if !self.redactions.is_empty() {
+            anyhow::bail!("Apply or clear your redaction marks before rearranging pages.");
+        }
+        self.op(None, f)
+    }
+    pub fn target_pages(&self) -> Vec<usize> {
+        if self.picked.is_empty() { vec![self.page] } else { self.picked.iter().copied().collect() }
+    }
+    pub fn go(&mut self, p: usize) {
+        self.goto = Some((p.min(self.sizes.len().saturating_sub(1)), 0.));
+    }
+    pub fn set_zoom(&mut self, z: f32, time: f64) {
+        let z = z.clamp(0.1, 6.0);
+        let k = z / self.zoom;
+        self.jump = Some(vec2(self.offset.x * k, self.offset.y * k));
+        self.zoom = z;
+        self.fit = Fit::Free;
+        self.zoomed_at = time;
+    }
+
+    fn get_chars(&mut self, p: usize) -> Rc<Vec<Ch>> {
+        self.chars.entry(p).or_insert_with(|| Rc::new(self.pdf.chars(p).unwrap_or_default())).clone()
+    }
+    fn get_items(&mut self, p: usize) -> Rc<Vec<Item>> {
+        self.items.entry(p).or_insert_with(|| Rc::new(self.pdf.items(p).unwrap_or_default())).clone()
+    }
+    fn get_annots(&mut self, p: usize) -> Rc<Vec<Annot>> {
+        self.annots.entry(p).or_insert_with(|| Rc::new(self.pdf.annots(p).unwrap_or_default())).clone()
+    }
+    pub fn selected_text(&mut self) -> String {
+        let Some((p, a, b)) = self.text_sel else { return String::new() };
+        let c = self.get_chars(p);
+        c.get(a..=b.min(c.len().saturating_sub(1))).map(|s| s.iter().map(|c| c.c).filter(|c| !matches!(c, '\0' | '\r')).collect()).unwrap_or_default()
+    }
+    /// One box per line for a run of characters.
+    fn line_rects(&mut self, p: usize, a: usize, b: usize) -> Vec<Rect> {
+        let c = self.get_chars(p);
+        let mut v: Vec<Rect> = vec![];
+        for ch in c.iter().take(b + 1).skip(a).filter(|c| !c.c.is_control() && c.r.h() > 0.01) {
+            match v.last_mut() {
+                Some(r) if (ch.r.y1.min(r.y1) - ch.r.y0.max(r.y0)) > 0.4 * ch.r.h().min(r.h()) && ch.r.x0 < r.x1 + ch.r.h() * 3. && ch.r.x0 > r.x0 - 1. => *r = r.union(&ch.r),
+                _ => v.push(ch.r),
+            }
+        }
+        v
+    }
+    fn char_near(&mut self, p: usize, at: Pt, exact: bool) -> Option<usize> {
+        let c = self.get_chars(p);
+        let d = |r: &Rect| ((r.x0 - at.x).max(at.x - r.x1).max(0.), (r.y0 - at.y).max(at.y - r.y1).max(0.));
+        let (i, r) = c.iter().enumerate().filter(|c| !c.1.c.is_control() && c.1.r.h() > 0.01).min_by(|a, b| {
+            let (a, b) = (d(&a.1.r), d(&b.1.r));
+            (a.0 + a.1 * 8.).total_cmp(&(b.0 + b.1 * 8.))
+        })?;
+        let (dx, dy) = d(&r.r);
+        (!exact || (dx < 4. && dy < 3.)).then_some(i)
+    }
+    pub fn markup(&mut self, kind: i32, color: Rgb) -> Result<()> {
+        let Some((p, a, b)) = self.text_sel else { return Ok(()) };
+        let r = self.line_rects(p, a, b);
+        self.op(Some(p), |d| d.add_markup(p, kind, &r, color))
+    }
+    pub fn delete_selected(&mut self) -> Result<()> {
+        match self.sel.take() {
+            Some(Sel::Item(p, i)) => self.op(Some(p), |d| d.delete_item(p, &i)),
+            Some(Sel::Annot(p, a)) => self.op(Some(p), |d| d.delete_annot(p, a.index)),
+            None => Ok(()),
+        }
+    }
+    pub fn finish_typing(&mut self) -> Result<Option<String>> {
+        let Some(t) = self.typing.take() else { return Ok(None) };
+        match &t.item {
+            Some(it) => {
+                let ItemKind::Text { text, style, .. } = &it.kind else { return Ok(None) };
+                if *text == t.buf && *style == t.style {
+                    return Ok(None);
+                }
+                let sub = self.op(Some(t.page), |d| d.edit_text(t.page, it, &t.buf, &t.style))?;
+                Ok(sub.then(|| "The original font doesn’t include some of those letters, so a similar font was used.".into()))
+            }
+            None if t.buf.trim().is_empty() => Ok(None),
+            None => self.op(Some(t.page), |d| d.add_text(t.page, t.at, &t.buf, &t.style)).map(|_| None),
+        }
+    }
+
+    pub fn search_step(&mut self, ctx: &egui::Context) {
+        let s = &mut self.search;
+        if s.text != s.ran {
+            s.ran = s.text.clone();
+            s.hits.clear();
+            s.at = 0;
+            s.next_page = if s.text.is_empty() { usize::MAX } else { 0 };
+        }
+        let n = self.sizes.len();
+        let t = std::time::Instant::now();
+        while self.search.next_page < n && t.elapsed().as_millis() < 12 {
+            let p = self.search.next_page;
+            let first = self.search.hits.is_empty();
+            let found = self.pdf.find(p, &self.search.text).unwrap_or_default();
+            self.search.hits.extend(found.into_iter().map(|(a, l)| (p, a, l)));
+            self.search.next_page += 1;
+            self.pdf.trim_pages(24);
+            if first && !self.search.hits.is_empty() {
+                self.show_hit();
+            }
+        }
+        if self.search.next_page < n {
+            ctx.request_repaint();
+        }
+    }
+    pub fn searching(&self) -> bool {
+        self.search.next_page < self.sizes.len()
+    }
+    pub fn next_hit(&mut self, dir: i64) {
+        let n = self.search.hits.len() as i64;
+        if n > 0 {
+            self.search.at = (self.search.at as i64 + dir).rem_euclid(n) as usize;
+            self.show_hit();
+        }
+    }
+    fn show_hit(&mut self) {
+        if let Some(&(p, a, _)) = self.search.hits.get(self.search.at) {
+            let y = self.get_chars(p).get(a).map(|c| c.r.y0).unwrap_or(0.);
+            self.goto = Some((p, (y - 120.).max(0.)));
+        }
+    }
+
+    fn texture(&mut self, ctx: &egui::Context, i: usize, scale: f64, settled: bool, budget: &mut i32) {
+        let ok = self.tex.get(&i).is_some_and(|t| (t.scale - scale).abs() < 1e-3) && !self.stale.contains(&i);
+        if ok || (self.tex.contains_key(&i) && !settled && !self.stale.contains(&i)) {
+            return;
+        }
+        if *budget <= 0 {
+            ctx.request_repaint();
+            return;
+        }
+        *budget -= 1;
+        let (w, h) = self.sizes[i];
+        let s = scale.min(6000. / w.max(h));
+        if let Ok(img) = self.pdf.render(i, s, true, !self.read_only) {
+            let c = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let t = ctx.load_texture(format!("p{}-{i}", self.id), c, egui::TextureOptions::LINEAR);
+            self.tex.insert(i, Tex { t, scale });
+        }
+        self.stale.remove(&i);
+    }
+
+    pub fn canvas(&mut self, ui: &mut Ui, mode: &mut Mode, pens: &mut Pens, out: &mut Vec<Act>) {
+        let avail = ui.available_size();
+        let maxw = self.sizes.iter().map(|s| s.0).fold(1., f64::max) as f32;
+        let time = ui.input(|i| i.time);
+        match self.fit {
+            Fit::Width => self.zoom = ((avail.x - 2. * GAP - 14.) / (maxw * PX)).clamp(0.1, 2.0),
+            Fit::Page => {
+                let s = self.sizes[self.page];
+                self.zoom = ((avail.x - 2. * GAP) / (s.0 as f32 * PX)).min((avail.y - 2. * GAP) / (s.1 as f32 * PX)).clamp(0.1, 6.0)
+            }
+            Fit::Free => {}
+        }
+        let k = self.zoom * PX;
+        let mut tops = Vec::with_capacity(self.sizes.len());
+        let mut y = GAP;
+        for s in &self.sizes {
+            tops.push(y);
+            y += s.1 as f32 * k + GAP;
+        }
+        let total = vec2((maxw * k + 2. * GAP).max(avail.x - 14.), y);
+        let mut area = egui::ScrollArea::both().id_salt(self.id).auto_shrink(false).scroll_source_fix();
+        if let Some((p, yy)) = self.goto.take() {
+            area = area.vertical_scroll_offset((tops[p] - GAP + yy as f32 * k).max(0.));
+        } else if let Some(j) = self.jump.take() {
+            area = area.scroll_offset(j.max(Vec2::ZERO));
+        }
+        let res = area.show_viewport(ui, |ui, view| {
+            let (full, resp) = ui.allocate_exact_size(total, Sense::click_and_drag());
+            let origin = full.min;
+            let place = |i: usize, sizes: &[(f64, f64)]| {
+                let w = sizes[i].0 as f32 * k;
+                egui::Rect::from_min_size(origin + vec2((total.x - w) / 2., tops[i]), vec2(w, sizes[i].1 as f32 * k))
+            };
+            let first = tops.partition_point(|t| *t < view.min.y).saturating_sub(1);
+            let last = tops.partition_point(|t| *t < view.max.y).max(first + 1);
+            let mid = view.min.y + avail.y * 0.4;
+            self.page = tops.partition_point(|t| *t <= mid).saturating_sub(1);
+            let ppp = ui.ctx().pixels_per_point() as f64;
+            let settled = time - self.zoomed_at > 0.15;
+            if !settled {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
+            }
+            let mut budget = 2;
+            for i in first..last {
+                self.texture(ui.ctx(), i, k as f64 * ppp, settled, &mut budget);
+            }
+            self.tex.retain(|i, _| *i + 2 >= first && *i <= last + 1);
+            let paint = ui.painter_at(ui.clip_rect());
+            for i in first..last {
+                let r = place(i, &self.sizes);
+                paint.rect_filled(r.expand(1.).translate(vec2(0., 1.)), 1., Color32::from_black_alpha(40));
+                paint.rect_filled(r, 0., Color32::WHITE);
+                if let Some(t) = self.tex.get(&i) {
+                    paint.image(t.t.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                }
+                self.overlays(&paint, i, r, k, *mode);
+            }
+            let pos = resp.hover_pos().or(resp.interact_pointer_pos());
+            let hit = pos.and_then(|p| (first..last).find(|i| place(*i, &self.sizes).expand(GAP / 2.).contains(p)).map(|i| (i, p)));
+            let to_view = |i: usize, p: Pos2, s: &[(f64, f64)]| {
+                let q = (p - place(i, s).min) / k;
+                pt(q.x as f64, q.y as f64)
+            };
+            let sizes = self.sizes.clone();
+            if let Some((i, p)) = hit {
+                let frame = place(i, &sizes);
+                self.gestures(ui, &resp, i, p, frame, to_view(i, p, &sizes), k, mode, pens, out, &paint, &|q, pg| to_view(pg, q, &sizes));
+            } else if resp.drag_stopped() {
+                self.drag = None;
+            }
+            if let Some(s) = &self.sel {
+                let (pg, r) = (s.page(), s.rect());
+                let f = place(pg, &sizes);
+                let r = match &self.drag {
+                    Some(Drag::Move(a, b)) => r.shift(b.x - a.x, b.y - a.y),
+                    Some(Drag::Size(a, b)) => Rect::new(a.x, a.y, b.x, b.y),
+                    _ => r,
+                };
+                if self.typing.is_none() {
+                    let e = screen(f, &r, k).expand(2.);
+                    paint.rect_stroke(e, 0., Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
+                    if self.can_size() {
+                        for c in [e.min, e.max, e.right_top(), e.left_bottom()] {
+                            paint.rect(egui::Rect::from_center_size(c, vec2(8., 8.)), 1., Color32::WHITE, Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Middle);
+                        }
+                    }
+                }
+            }
+            if let Some(t) = &self.typing {
+                let f = place(t.page, &sizes);
+                self.typing_box(ui, f, k, out);
+            }
+        });
+        self.offset = res.state.offset;
+        // Ctrl+wheel and touchpad pinch zoom around the pointer.
+        let (z, ptr) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        if z != 1.0 {
+            if let Some(p) = ptr.filter(|p| res.inner_rect.contains(*p)) {
+                let new = (self.zoom * z).clamp(0.1, 6.0);
+                let f = new / self.zoom;
+                let c = p - res.inner_rect.min;
+                self.jump = Some((self.offset + c) * f - c);
+                self.zoom = new;
+                self.fit = Fit::Free;
+                self.zoomed_at = time;
+                ui.ctx().request_repaint();
+            }
+        }
+        self.keys(ui, out);
+    }
+    fn can_size(&self) -> bool {
+        match &self.sel {
+            Some(Sel::Item(_, i)) => i.kind == ItemKind::Image,
+            Some(Sel::Annot(_, a)) => a.subtype == AN_STAMP,
+            None => false,
+        }
+    }
+
+    fn overlays(&mut self, paint: &egui::Painter, i: usize, f: egui::Rect, k: f32, mode: Mode) {
+        for a in self.get_annots(i).iter().filter(|a| a.subtype == AN_TEXT) {
+            let c = f.min + vec2(a.rect.x0 as f32 * k + 10., a.rect.y0 as f32 * k + 10.);
+            let r = egui::Rect::from_center_size(c, vec2(20., 20.));
+            paint.rect(r, 4., Color32::from_rgb(a.color[0], a.color[1], a.color[2]), Stroke::new(1.0_f32, Color32::from_black_alpha(110)), StrokeKind::Inside);
+            for y in [-4., 0., 4.] {
+                paint.hline(c.x - 5.0..=c.x + 5.0, c.y + y, Stroke::new(1.2_f32, Color32::from_black_alpha(170)));
+            }
+        }
+        if self.search.open {
+            let hits: Vec<_> = self.search.hits.iter().enumerate().filter(|h| h.1 .0 == i).map(|(n, h)| (n, *h)).collect();
+            for (n, (_, a, l)) in hits {
+                for r in self.line_rects(i, a, a + l.max(1) - 1) {
+                    let c = if n == self.search.at { Color32::from_rgba_unmultiplied(255, 120, 0, 120) } else { Color32::from_rgba_unmultiplied(255, 210, 0, 90) };
+                    paint.rect_filled(screen(f, &r, k), 2., c);
+                }
+            }
+        }
+        if let Some((p, a, b)) = self.text_sel {
+            if p == i {
+                for r in self.line_rects(i, a, b) {
+                    paint.rect_filled(screen(f, &r, k), 0., Color32::from_rgba_unmultiplied(14, 124, 116, 70));
+                }
+            }
+        }
+        for r in self.redactions.get(&i).into_iter().flatten() {
+            paint.rect(screen(f, r, k), 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside);
+        }
+        if mode == Mode::Edit && !self.read_only {
+            for it in self.get_items(i).iter() {
+                paint.rect_stroke(screen(f, &it.rect, k).expand(1.), 0., Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(14, 124, 116, 70)), StrokeKind::Outside);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gestures(&mut self, ui: &mut Ui, resp: &egui::Response, i: usize, p: Pos2, f: egui::Rect, at: Pt, k: f32, mode: &mut Mode, pens: &mut Pens, out: &mut Vec<Act>, paint: &egui::Painter, conv: &dyn Fn(Pos2, usize) -> Pt) {
+        let m = if self.read_only { Mode::Select } else { *mode };
+        let press = ui.input(|x| x.pointer.press_origin()).unwrap_or(p);
+        let started = resp.drag_started_by(egui::PointerButton::Primary);
+        let report = |out: &mut Vec<Act>, r: Result<()>| {
+            if let Err(e) = r {
+                out.push(Act::Fail(crate::cli::explain(&e)));
+            }
+        };
+        // Clicking away from a text box commits it.
+        if (resp.clicked() || started) && self.typing.is_some() {
+            match self.finish_typing() {
+                Ok(Some(s)) => out.push(Act::Say(s)),
+                Ok(None) => {}
+                Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+            }
+            if m == Mode::AddText {
+                out.push(Act::Done);
+            }
+            return;
+        }
+        // Resize handles and moving the current selection come first.
+        if started && matches!(m, Mode::Select | Mode::Edit) {
+            if let Some(s) = self.sel.clone().filter(|s| s.page() == i && !self.read_only) {
+                let r = s.rect();
+                let e = screen(f, &r, k).expand(2.);
+                if self.can_size() {
+                    let c = r.corners();
+                    for (h, opp) in [(e.min, c[2]), (e.right_top(), c[3]), (e.max, c[0]), (e.left_bottom(), c[1])] {
+                        if h.distance(press) < 10. {
+                            self.drag = Some(Drag::Size(opp, at));
+                            return;
+                        }
+                    }
+                }
+                let movable = !matches!(&s, Sel::Annot(_, a) if a.subtype != AN_STAMP && a.subtype != AN_TEXT);
+                if movable && e.contains(press) {
+                    self.drag = Some(Drag::Move(conv(press, i), at));
+                    return;
+                }
+            }
+        }
+        let mut finished = None;
+        if let Some(d) = &mut self.drag {
+            match d {
+                Drag::Move(_, b) => {
+                    *b = self.sel.as_ref().map(|s| conv(p, s.page())).unwrap_or(at);
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                }
+                Drag::Size(a, b) => {
+                    // Keep proportions unless Shift is held.
+                    let r = self.sel.as_ref().map(|s| s.rect()).unwrap_or_default();
+                    *b = at;
+                    if !ui.input(|x| x.modifiers.shift) && r.w() > 0. && r.h() > 0. {
+                        let z = ((at.x - a.x).abs() / r.w()).max((at.y - a.y).abs() / r.h()).max(0.02);
+                        *b = pt(a.x + (at.x - a.x).signum() * r.w() * z, a.y + (at.y - a.y).signum() * r.h() * z);
+                    }
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+                }
+                Drag::Shape(pg, v) => {
+                    let q = conv(p, *pg);
+                    if matches!(m, Mode::Pen | Mode::Marker) {
+                        if v.last().is_none_or(|l| (l.x - q.x).hypot(l.y - q.y) * k as f64 > 1.2) {
+                            v.push(q);
+                        }
+                        if m == Mode::Marker && ui.input(|x| x.modifiers.shift) {
+                            *v = vec![v[0], pt(q.x, v[0].y)];
+                        }
+                    } else {
+                        v.truncate(1);
+                        v.push(q);
+                    }
+                }
+                Drag::Form(pg) => self.pdf.form_mouse(*pg, conv(p, *pg), 0),
+                Drag::Text => {}
+            }
+            if resp.drag_stopped() {
+                finished = self.drag.take();
+            }
+        }
+        if let Some(Drag::Text) = self.drag {
+            if let Some((pg, a, _)) = self.text_sel {
+                if let (Some(b), true) = (self.char_near(i, at, false), pg == i) {
+                    let start = self.char_near(pg, conv(press, pg), false).unwrap_or(a);
+                    self.text_sel = Some((pg, start.min(b), start.max(b)));
+                }
+            }
+        }
+        match finished {
+            Some(Drag::Text) => {
+                if let Some(kind) = m.markup() {
+                    let r = self.markup(kind, if kind == AN_HIGHLIGHT { pens.light } else { pens.ink });
+                    report(out, r);
+                    self.text_sel = None;
+                }
+            }
+            Some(Drag::Move(a, b)) => {
+                let d = (b.x - a.x, b.y - a.y);
+                if d.0.hypot(d.1) > 0.5 {
+                    self.put_selected(|r| r.shift(d.0, d.1), out);
+                }
+            }
+            Some(Drag::Size(a, b)) => {
+                if (a.x - b.x).abs() > 2. && (a.y - b.y).abs() > 2. {
+                    self.put_selected(|_| Rect::new(a.x, a.y, b.x, b.y), out);
+                }
+            }
+            Some(Drag::Form(pg)) => {
+                self.pdf.form_mouse(pg, conv(p, pg), 2);
+                self.after_form(pg);
+            }
+            Some(Drag::Shape(pg, v)) if v.len() > 1 => {
+                let (a, b) = (v[0], v[v.len() - 1]);
+                if m == Mode::Redact {
+                    let (w, h) = self.sizes[pg];
+                    let r = Rect::new(a.x.clamp(0., w), a.y.clamp(0., h), b.x.clamp(0., w), b.y.clamp(0., h));
+                    if r.w() > 1. && r.h() > 1. {
+                        self.redactions.entry(pg).or_default().push(r);
+                    }
+                } else {
+                    let fill = (pens.fill && matches!(m, Mode::Box | Mode::Ellipse)).then_some(pens.light);
+                    let (shape, color, width) = match m {
+                        Mode::Pen => (Shape::Ink(vec![v]), pens.ink, pens.width),
+                        Mode::Marker => (Shape::Marker(v), pens.light, pens.width.max(2.) * 5.),
+                        Mode::Ellipse => (Shape::Ellipse, pens.ink, pens.width),
+                        Mode::Line => (Shape::Line, pens.ink, pens.width),
+                        Mode::Arrow => (Shape::Arrow, pens.ink, pens.width),
+                        _ => (Shape::Rect, pens.ink, pens.width),
+                    };
+                    let r = self.op(Some(pg), |d| d.add_shape(pg, &shape, a, b, color, width, fill));
+                    report(out, r);
+                }
+            }
+            _ => {}
+        }
+        if let Some(Drag::Shape(pg, v)) = &self.drag {
+            if *pg == i || v.len() > 1 {
+                preview(paint, f, k, v, m, pens);
+            }
+        }
+        if started && self.drag.is_none() {
+            let from = conv(press, i);
+            self.sel = None;
+            if m.draws() || m == Mode::Redact {
+                self.drag = Some(Drag::Shape(i, vec![from, at]));
+            } else if m == Mode::Edit {
+                if let Some(it) = pick(&self.get_items(i), from) {
+                    self.sel = Some(Sel::Item(i, it));
+                    self.drag = Some(Drag::Move(from, at));
+                }
+            } else if m == Mode::Select && !self.read_only && self.pdf.field_at(i, from) {
+                self.form_page = Some(i);
+                self.pdf.form_mouse(i, from, 0);
+                self.pdf.form_mouse(i, from, 1);
+                self.drag = Some(Drag::Form(i));
+            } else if let (Mode::Select, Some(a)) = (m, self.annot_at(i, from).filter(|a| !self.read_only && matches!(a.subtype, AN_STAMP | AN_TEXT))) {
+                self.sel = Some(Sel::Annot(i, a));
+                self.drag = Some(Drag::Move(from, at));
+            } else if m == Mode::Select || m.markup().is_some() {
+                self.text_sel = self.char_near(i, from, false).map(|c| (i, c, c));
+                self.drag = Some(Drag::Text);
+            }
+        }
+        // ---- hover feedback
+        if self.drag.is_none() && resp.hovered() {
+            let icon = match m {
+                Mode::Select => {
+                    let over_sel = self.sel.as_ref().is_some_and(|s| s.page() == i && s.rect().contains(at));
+                    if self.pdf.field_at(i, at) {
+                        self.pdf.form_mouse(i, at, 0);
+                        CursorIcon::PointingHand
+                    } else if over_sel {
+                        CursorIcon::Grab
+                    } else if self.pdf.link_at(i, at).is_some() || self.annot_at(i, at).is_some() {
+                        CursorIcon::PointingHand
+                    } else if self.char_near(i, at, true).is_some() {
+                        CursorIcon::Text
+                    } else {
+                        CursorIcon::Default
+                    }
+                }
+                Mode::Edit => match pick(&self.get_items(i), at) {
+                    Some(it) => {
+                        paint.rect(screen(f, &it.rect, k).expand(2.), 0., Color32::from_rgba_unmultiplied(14, 124, 116, 25), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
+                        if it.kind == ItemKind::Image { CursorIcon::Grab } else { CursorIcon::Text }
+                    }
+                    None => CursorIcon::Default,
+                },
+                Mode::AddText => CursorIcon::Text,
+                x if x.markup().is_some() => CursorIcon::Text,
+                _ => CursorIcon::Crosshair,
+            };
+            ui.ctx().set_cursor_icon(icon);
+            let armed = match m { Mode::Image => &pens.image, Mode::Sign => &pens.signature, _ => &None };
+            if let Some(a) = armed {
+                let r = screen(f, &armed_rect(a, at, m, self.sizes[i]), k);
+                paint.image(a.tex.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::from_white_alpha(170));
+            }
+        }
+        // ---- clicks
+        if resp.double_clicked() && m == Mode::Select {
+            if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_TEXT && !self.read_only) {
+                out.push(Act::Note { page: i, index: Some(a.index), at, text: a.contents });
+            } else if let Some(c) = self.char_near(i, at, true) {
+                let ch = self.get_chars(i);
+                let word = |x: &Ch| x.c.is_alphanumeric() || matches!(x.c, '\'' | '’' | '_');
+                let (mut a, mut b) = (c, c);
+                while a > 0 && word(&ch[a - 1]) { a -= 1; }
+                while b + 1 < ch.len() && word(&ch[b + 1]) { b += 1; }
+                self.text_sel = Some((i, a, b));
+            }
+        } else if resp.clicked() {
+            self.text_sel = None;
+            match m {
+                Mode::Select => {
+                    self.sel = None;
+                    if !self.read_only && self.pdf.field_at(i, at) {
+                        self.form_page = Some(i);
+                        (0..3).for_each(|w| self.pdf.form_mouse(i, at, w));
+                        self.after_form(i);
+                    } else {
+                        self.settle();
+                        if let Some(a) = self.annot_at(i, at).filter(|_| !self.read_only) {
+                            self.sel = Some(Sel::Annot(i, a));
+                        } else {
+                            match self.pdf.link_at(i, at) {
+                                Some(LinkTarget::Page(p)) => self.go(p),
+                                Some(LinkTarget::Url(u)) => out.push(Act::Url(u)),
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                Mode::Edit => match pick(&self.get_items(i), at) {
+                    Some(it) => {
+                        if let ItemKind::Text { text, style, .. } = &it.kind {
+                            self.typing = Some(Typing { page: i, at: pt(it.rect.x0, it.rect.y0), buf: text.clone(), style: *style, item: Some(it.clone()), fresh: true });
+                        }
+                        self.sel = Some(Sel::Item(i, it));
+                    }
+                    None => {
+                        self.sel = None;
+                        if self.get_items(i).is_empty() && !self.get_chars(i).is_empty() {
+                            out.push(Act::Say("The text on this page is a scan or embedded artwork, so it can’t be edited directly. You can still add text on top.".into()));
+                        } else if self.get_items(i).iter().all(|x| x.kind == ItemKind::Image) && !self.get_items(i).is_empty() {
+                            out.push(Act::Say("This page is a picture. OCR PDF can make it searchable.".into()));
+                        }
+                    }
+                },
+                Mode::AddText => {
+                    self.typing = Some(Typing { page: i, item: None, at: pt(at.x, at.y - pens.text.size * 0.6), buf: String::new(), style: pens.text, fresh: true });
+                }
+                Mode::Note => out.push(Act::Note { page: i, index: None, at, text: String::new() }),
+                Mode::Stamp => {
+                    let r = self.op(Some(i), |d| d.add_stamp_text(i, at, &pens.stamp, pens.ink));
+                    report(out, r);
+                }
+                Mode::Sign | Mode::Image => {
+                    let armed = if m == Mode::Sign { &pens.signature } else { &pens.image };
+                    let Some(a) = armed else {
+                        out.push(if m == Mode::Sign { Act::NeedSignature } else { Act::NeedImage });
+                        return;
+                    };
+                    let r = armed_rect(a, at, m, self.sizes[i]);
+                    let done = if m == Mode::Sign { self.op(Some(i), |d| d.add_stamp_image(i, &a.img, &r)) } else { self.op(Some(i), |d| d.add_image(i, &a.img, a.jpeg.as_deref(), &r)) };
+                    let ok = done.is_ok();
+                    report(out, done);
+                    if ok {
+                        // Leave it selected so it can be nudged straight away.
+                        self.sel = if m == Mode::Sign { self.get_annots(i).last().cloned().map(|a| Sel::Annot(i, a)) } else { self.get_items(i).last().cloned().map(|a| Sel::Item(i, a)) };
+                        *mode = if m == Mode::Sign { Mode::Select } else { Mode::Edit };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn after_form(&mut self, p: usize) {
+        let (c, d) = self.pdf.form_poll();
+        self.form_changed |= c;
+        self.dirty |= c;
+        if c || d {
+            self.stale.insert(p);
+        }
+    }
+    fn annot_at(&mut self, i: usize, at: Pt) -> Option<Annot> {
+        self.get_annots(i).iter().rev().find(|a| !matches!(a.subtype, AN_LINK | AN_POPUP | AN_WIDGET) && a.rect.grow(1.).contains(at)).cloned()
+    }
+    fn put_selected(&mut self, f: impl FnOnce(&Rect) -> Rect, out: &mut Vec<Act>) {
+        let Some(s) = self.sel.clone() else { return };
+        let (p, to) = (s.page(), f(&s.rect()));
+        let r = match &s {
+            Sel::Item(_, i) => self.op(Some(p), |d| d.place_item(p, i, &to)),
+            Sel::Annot(_, a) => self.op(Some(p), |d| d.place_annot(p, a.index, &to)),
+        };
+        match r {
+            Ok(()) => {
+                self.sel = match s {
+                    Sel::Item(_, i) => self.get_items(p).iter().find(|x| x.objs == i.objs).cloned().map(|x| Sel::Item(p, x)),
+                    Sel::Annot(_, a) => self.get_annots(p).iter().find(|x| x.index == a.index).cloned().map(|x| Sel::Annot(p, x)),
+                }
+            }
+            Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+        }
+    }
+    fn typing_box(&mut self, ui: &mut Ui, f: egui::Rect, k: f32, out: &mut Vec<Act>) {
+        let Some(t) = &mut self.typing else { return };
+        let px = t.style.size as f32 * k;
+        let font = theme::page_font(&t.style, px.max(4.));
+        let color = Color32::from_rgb(t.style.color[0], t.style.color[1], t.style.color[2]);
+        let at = f.min + vec2(t.at.x as f32 * k, t.at.y as f32 * k);
+        let one_line = t.item.is_some();
+        // White text would vanish on a white box.
+        let light = t.style.color.iter().all(|c| *c > 200);
+        let bg = if light { Color32::from_rgb(60, 66, 64) } else { Color32::WHITE };
+        let mut layout = |ui: &Ui, s: &str, _: f32| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), color));
+        let galley = layout(ui, &t.buf, 0.);
+        let w = (galley.size().x + px * 2.).max(t.item.as_ref().map(|i| i.rect.w() as f32 * k).unwrap_or(120.) + 12.);
+        let h = galley.size().y.max(px * 1.2);
+        let top = t.item.as_ref().map(|i| f.min.y + (i.rect.y0 + i.rect.y1) as f32 / 2. * k - h / 2.).unwrap_or(at.y);
+        let r = egui::Rect::from_min_size(pos2(at.x, top), vec2(w, h));
+        ui.painter().rect(r.expand(4.), 3., bg, Stroke::new(2.0_f32, theme::ACCENT), StrokeKind::Outside);
+        let id = ui.id().with("typing");
+        let edit = if one_line { egui::TextEdit::singleline(&mut t.buf) } else { egui::TextEdit::multiline(&mut t.buf).desired_rows(1) };
+        let resp = ui.put(r, edit.id(id).frame(false).margin(egui::Margin::ZERO).layouter(&mut layout).desired_width(w));
+        if t.fresh {
+            t.fresh = false;
+            resp.request_focus();
+            let end = t.buf.chars().count();
+            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+            st.store(ui.ctx(), id);
+        }
+        let (enter, ctrl, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.command, i.key_pressed(Key::Escape)));
+        if esc {
+            self.typing = None;
+            self.sel = None;
+        } else if enter && (one_line || ctrl) {
+            match self.finish_typing() {
+                Ok(Some(s)) => out.push(Act::Say(s)),
+                Ok(None) => {}
+                Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+            }
+            if !one_line {
+                out.push(Act::Done);
+            }
+        }
+    }
+    fn keys(&mut self, ui: &mut Ui, out: &mut Vec<Act>) {
+        if !self.keys_on || ui.ctx().memory(|m| m.focused().is_some()) || self.typing.is_some() {
+            return;
+        }
+        let ev = ui.input(|i| i.events.clone());
+        for e in ev {
+            if let Some(p) = self.form_page {
+                match &e {
+                    Event::Text(t) => self.pdf.form_text(p, t),
+                    Event::Paste(t) => self.pdf.form_paste(p, t),
+                    Event::Key { key, pressed: true, modifiers: m, .. } => {
+                        let vk = match key {
+                            Key::Backspace => 8, Key::Tab => 9, Key::Enter => 13, Key::End => 35, Key::Home => 36, Key::ArrowLeft => 37,
+                            Key::ArrowUp => 38, Key::ArrowRight => 39, Key::ArrowDown => 40, Key::Delete => 46,
+                            Key::A if m.command => { self.pdf.form_select_all(p); 0 }
+                            Key::Escape => { self.settle(); return; }
+                            _ => 0,
+                        };
+                        if vk > 0 {
+                            self.pdf.form_key(p, vk, m.shift as i32 | (m.command as i32) << 1);
+                        }
+                    }
+                    _ => continue,
+                }
+                self.after_form(p);
+                // Deselection and caret moves do not always ask for a repaint.
+                self.stale.insert(p);
+                continue;
+            }
+            match e {
+                Event::Copy => {
+                    let t = self.selected_text();
+                    if !t.is_empty() {
+                        ui.ctx().copy_text(t);
+                    }
+                }
+                Event::Key { key: Key::Delete | Key::Backspace, pressed: true, .. } if self.sel.is_some() => {
+                    if let Err(e) = self.delete_selected() {
+                        out.push(Act::Fail(crate::cli::explain(&e)));
+                    }
+                }
+                Event::Key { key: Key::PageDown, pressed: true, .. } => self.go(self.page + 1),
+                Event::Key { key: Key::PageUp, pressed: true, .. } => self.go(self.page.saturating_sub(1)),
+                Event::Key { key: Key::Home, pressed: true, .. } => self.go(0),
+                Event::Key { key: Key::End, pressed: true, .. } => self.go(usize::MAX),
+                Event::Key { key: Key::Escape, pressed: true, .. } => {
+                    self.sel = None;
+                    self.text_sel = None;
+                    self.search.open = false;
+                    out.push(Act::Done);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Thumbnails: one column in the sidebar, a full grid when organizing.
+    pub fn thumbnails(&mut self, ui: &mut Ui, big: bool, out: &mut Vec<Act>) {
+        let tw = if big { 170. } else { 128. };
+        let cell = vec2(tw + 20., tw * 1.3 + 34.);
+        let cols = if big { ((ui.available_width() - 10.) / cell.x).floor().max(1.) as usize } else { 1 };
+        let n = self.sizes.len();
+        let rows = n.div_ceil(cols);
+        let mut drop_at = None;
+        let mut budget = 2;
+        let current = self.page;
+        egui::ScrollArea::vertical().id_salt((self.id, big)).auto_shrink(false).show_rows(ui, cell.y, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    if !big {
+                        ui.add_space(((ui.available_width() - cell.x) / 2.).max(0.));
+                    }
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    for i in row * cols..((row + 1) * cols).min(n) {
+                        let (r, resp) = ui.allocate_exact_size(cell, Sense::click_and_drag());
+                        if !self.thumbs.contains_key(&i) && budget > 0 {
+                            budget -= 1;
+                            let s = self.sizes[i];
+                            if let Ok(img) = self.pdf.render(i, (tw as f64 * 1.5) / s.0.max(s.1 / 1.3), true, false) {
+                                let c = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                                self.thumbs.insert(i, ui.ctx().load_texture(format!("t{}-{i}", self.id), c, egui::TextureOptions::LINEAR));
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        let on = self.picked.contains(&i);
+                        if on {
+                            ui.painter().rect_filled(r.shrink(2.), 6., ui.visuals().selection.bg_fill);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r.shrink(2.), 6., ui.visuals().widgets.hovered.bg_fill);
+                        }
+                        let s = self.sizes[i];
+                        let z = (tw as f64 / s.0).min(tw as f64 * 1.3 / s.1);
+                        let pr = egui::Rect::from_center_size(pos2(r.center().x, r.min.y + 8. + tw * 0.65), vec2((s.0 * z) as f32, (s.1 * z) as f32));
+                        ui.painter().rect_filled(pr, 0., Color32::WHITE);
+                        if let Some(t) = self.thumbs.get(&i) {
+                            ui.painter().image(t.id(), pr, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                        }
+                        let here = i == current && !big;
+                        ui.painter().rect_stroke(pr, 0., Stroke::new(if here { 2.0_f32 } else { 1.0 }, if here { theme::ACCENT } else { Color32::from_black_alpha(50) }), StrokeKind::Outside);
+                        ui.painter().text(pos2(r.center().x, r.max.y - 13.), egui::Align2::CENTER_CENTER, i + 1, egui::FontId::proportional(12.), ui.visuals().text_color());
+                        if resp.clicked() {
+                            let m = ui.input(|x| x.modifiers);
+                            if m.shift && !self.picked.is_empty() {
+                                let a = *self.picked.first().unwrap();
+                                self.picked = (a.min(i)..=a.max(i)).collect();
+                            } else if m.command {
+                                if !self.picked.remove(&i) { self.picked.insert(i); }
+                            } else {
+                                self.picked = [i].into();
+                            }
+                            if !big { self.go(i); }
+                        }
+                        if resp.double_clicked() && big {
+                            self.grid = false;
+                            self.go(i);
+                        }
+                        if resp.drag_started() && !self.read_only {
+                            self.page_drag = Some(i);
+                            if !self.picked.contains(&i) { self.picked = [i].into(); }
+                        }
+                        if let (Some(_), Some(p)) = (self.page_drag, ui.input(|x| x.pointer.hover_pos()).filter(|p| r.contains(*p))) {
+                            let after = if big { p.x > r.center().x } else { p.y > r.center().y };
+                            drop_at = Some(i + after as usize);
+                            let st = Stroke::new(3.0_f32, theme::ACCENT);
+                            if big { ui.painter().vline(if after { r.max.x } else { r.min.x }, r.y_range(), st); } else { ui.painter().hline(r.x_range(), if after { r.max.y } else { r.min.y }, st); }
+                        }
+                    }
+                });
+            }
+        });
+        if self.page_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            if ui.input(|i| i.pointer.any_released()) {
+                self.page_drag = None;
+                if let Some(d) = drop_at {
+                    let pages: Vec<usize> = self.picked.iter().copied().collect();
+                    let dest = d - pages.iter().filter(|p| **p < d).count();
+                    if pages.iter().enumerate().any(|(k, p)| *p != dest + k) {
+                        match self.pages_op(|p| p.move_pages(&pages, dest)) {
+                            Ok(()) => self.picked = (dest..dest + pages.len()).collect(),
+                            Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+trait ScrollFix {
+    fn scroll_source_fix(self) -> Self;
+}
+impl ScrollFix for egui::ScrollArea {
+    /// Dragging must draw and select, not scroll.
+    fn scroll_source_fix(self) -> Self {
+        self.drag_to_scroll(false)
+    }
+}
+
+fn screen(f: egui::Rect, r: &Rect, k: f32) -> egui::Rect {
+    egui::Rect::from_min_max(f.min + vec2(r.x0 as f32 * k, r.y0 as f32 * k), f.min + vec2(r.x1 as f32 * k, r.y1 as f32 * k))
+}
+/// Text wins over pictures, and small pictures over page-sized backgrounds.
+fn pick(items: &[Item], at: Pt) -> Option<Item> {
+    let hits: Vec<&Item> = items.iter().filter(|i| i.rect.grow(2.).contains(at)).collect();
+    let area = |i: &&&Item| (i.rect.w() * i.rect.h() * 100.) as i64;
+    hits.iter().filter(|i| i.kind != ItemKind::Image).min_by_key(area).or_else(|| hits.iter().min_by_key(area)).map(|i| (*i).clone())
+}
+fn armed_rect(a: &Armed, at: Pt, m: Mode, page: (f64, f64)) -> Rect {
+    let (w, h) = (a.img.width() as f64, a.img.height() as f64);
+    let z = if m == Mode::Sign { (page.0 * 0.28 / w).min(60. / h) } else { (0.75f64).min(page.0 * 0.5 / w).min(page.1 * 0.5 / h) };
+    Rect::new(at.x - w * z / 2., at.y - h * z / 2., at.x + w * z / 2., at.y + h * z / 2.)
+}
+fn preview(paint: &egui::Painter, f: egui::Rect, k: f32, v: &[Pt], m: Mode, pens: &Pens) {
+    let s = |p: &Pt| f.min + vec2(p.x as f32 * k, p.y as f32 * k);
+    let col = |c: Rgb| Color32::from_rgb(c[0], c[1], c[2]);
+    let st = Stroke::new(pens.width as f32 * k, col(pens.ink));
+    let (a, b) = (s(&v[0]), s(&v[v.len() - 1]));
+    let r = egui::Rect::from_two_pos(a, b);
+    let fill = if pens.fill { col(pens.light) } else { Color32::TRANSPARENT };
+    match m {
+        Mode::Pen => { paint.line(v.iter().map(s).collect(), st); }
+        Mode::Marker => { paint.line(v.iter().map(s).collect(), Stroke::new(pens.width.max(2.) as f32 * 5. * k, col(pens.light).gamma_multiply(0.5))); }
+        Mode::Box => { paint.rect(r, 0., fill, st, StrokeKind::Middle); }
+        Mode::Ellipse => { paint.add(egui::epaint::EllipseShape { center: r.center(), radius: r.size() / 2., fill, stroke: st }); }
+        Mode::Line => { paint.line_segment([a, b], st); }
+        Mode::Arrow => { paint.arrow(a, b - a, st); }
+        Mode::Redact => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside); }
+        _ => {}
+    }
+}
