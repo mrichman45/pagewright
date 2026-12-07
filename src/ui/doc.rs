@@ -201,6 +201,11 @@ pub struct DocView {
     pub search: Search,
     pub picked: BTreeSet<usize>,
     page_drag: Option<usize>,
+    /// Where files from another program are being held over the window
+    pub file_over: Option<Pos2>,
+    /// The thumbnail area, and each visible thumbnail's box, from the last frame
+    pub thumb_area: Option<(egui::Rect, bool)>,
+    thumb_boxes: Vec<(usize, egui::Rect)>,
     pub side: Side,
     pub outline: Vec<Outline>,
     pub grid: bool,
@@ -237,7 +242,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -1261,6 +1266,15 @@ impl DocView {
         }
     }
 
+    /// Page index that something dropped at `p` should get, if `p` is over the thumbnails.
+    pub fn drop_slot(&self, p: Pos2) -> Option<usize> {
+        let (area, big) = self.thumb_area.filter(|a| a.0.contains(p) && !self.read_only)?;
+        // Nearest thumbnail, so gaps and the empty space after the last page count too.
+        let d = |r: &egui::Rect| (r.distance_to_pos(p) * 100.) as i64;
+        let (i, r) = self.thumb_boxes.iter().filter(|b| b.1.intersects(area)).min_by_key(|b| d(&b.1))?;
+        let after = if p.y > r.max.y { true } else if p.y < r.min.y { false } else if big { p.x > r.center().x } else { p.y > r.center().y };
+        Some(i + after as usize)
+    }
     /// Thumbnails: one column in the sidebar, a full grid when organizing.
     pub fn thumbnails(&mut self, ui: &mut Ui, big: bool, out: &mut Vec<Act>) {
         let tw = if big { 170. } else { 128. };
@@ -1268,10 +1282,21 @@ impl DocView {
         let cols = if big { ((ui.available_width() - 10.) / cell.x).floor().max(1.) as usize } else { 1 };
         let n = self.sizes.len();
         let rows = n.div_ceil(cols);
-        let mut drop_at = None;
+        let area = ui.available_rect_before_wrap();
+        self.thumb_area = Some((area, big));
+        self.thumb_boxes.clear();
+        let held = self.file_over.or(ui.input(|x| x.pointer.hover_pos()).filter(|_| self.page_drag.is_some())).filter(|p| area.contains(*p));
         let mut budget = 2;
         let current = self.page;
         egui::ScrollArea::vertical().id_salt((self.id, big)).auto_shrink(false).show_rows(ui, cell.y, rows, |ui, range| {
+            // Holding near an edge scrolls, to reach pages out of view.
+            if let Some(p) = held {
+                let push = if p.y < area.min.y + 45. { 14. } else if p.y > area.max.y - 45. { -14. } else { 0. };
+                if push != 0. {
+                    ui.scroll_with_delta(vec2(0., push));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                }
+            }
             for row in range {
                 ui.horizontal(|ui| {
                     if !big {
@@ -1325,16 +1350,31 @@ impl DocView {
                             self.page_drag = Some(i);
                             if !self.picked.contains(&i) { self.picked = [i].into(); }
                         }
-                        if let (Some(_), Some(p)) = (self.page_drag, ui.input(|x| x.pointer.hover_pos()).filter(|p| r.contains(*p))) {
-                            let after = if big { p.x > r.center().x } else { p.y > r.center().y };
-                            drop_at = Some(i + after as usize);
-                            let st = Stroke::new(3.0_f32, theme::ACCENT);
-                            if big { ui.painter().vline(if after { r.max.x } else { r.min.x }, r.y_range(), st); } else { ui.painter().hline(r.x_range(), if after { r.max.y } else { r.min.y }, st); }
-                        }
+                        self.thumb_boxes.push((i, r));
                     }
                 });
             }
         });
+        let drop_at = held.and_then(|p| self.drop_slot(p));
+        if let Some(s) = drop_at {
+            let st = Stroke::new(3.0_f32, theme::ACCENT);
+            let paint = ui.painter_at(area);
+            let spot = |k: usize| self.thumb_boxes.iter().find(|b| b.0 == k).map(|b| b.1);
+            // Draw on the side of whichever neighbour is nearest to the pointer.
+            let p = held.unwrap();
+            let before = s.checked_sub(1).and_then(spot).map(|r| (r, true));
+            let after = spot(s).map(|r| (r, false));
+            if let Some((r, end)) = [before, after].into_iter().flatten().min_by_key(|x| (x.0.distance_to_pos(p) * 100.) as i64) {
+                if big { paint.vline(if end { r.max.x } else { r.min.x }, r.y_range(), st); } else { paint.hline(r.x_range(), if end { r.max.y } else { r.min.y }, st); }
+            }
+            if self.file_over.is_some() {
+                let t = if s == 0 { "Insert before page 1".to_string() } else { format!("Insert after page {s}") };
+                let g = paint.layout_no_wrap(t, egui::FontId::proportional(13.), Color32::WHITE);
+                let at = pos2((area.center().x - g.size().x / 2.).max(area.min.x + 6.), area.min.y + 8.);
+                paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand(6.), 5., theme::ACCENT);
+                paint.galley(at, g, Color32::WHITE);
+            }
+        }
         if self.page_drag.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             if ui.input(|i| i.pointer.any_released()) {

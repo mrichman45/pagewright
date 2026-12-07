@@ -2724,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "pagewright"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2741,17 +2741,20 @@ dependencies = [
  "open",
  "p12-keystore",
  "rand 0.9.5",
+ "raw-window-handle",
  "regex-lite",
  "rfd",
  "rsa",
  "serde",
  "serde_json",
  "sha2",
+ "smithay-clipboard",
  "softbuffer",
  "ttf-parser",
  "windows-sys 0.59.0",
  "winit",
  "winresource",
+ "x11rb",
  "zip",
 ]
 
@@ -3550,8 +3553,6 @@ dependencies = [
 [[package]]
 name = "smithay-clipboard"
 version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71704c03f739f7745053bde45fa203a46c58d25bc5c4efba1d9a60e9dba81226"
 dependencies = [
  "libc",
  "smithay-client-toolkit 0.20.0",

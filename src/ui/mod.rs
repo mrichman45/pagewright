@@ -1,4 +1,5 @@
 mod doc;
+mod drops;
 mod home;
 mod soft;
 pub mod theme;
@@ -109,6 +110,7 @@ pub struct App {
     tab: Tab,
     voice: Option<speech::Voice>,
     match_case: bool,
+    drops: drops::Drops,
 }
 
 fn to_tex(ctx: &egui::Context, name: &str, img: &RgbaImage) -> egui::TextureHandle {
@@ -124,7 +126,7 @@ fn viewport() -> Result<egui::ViewportBuilder, String> {
 
 pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
     let opts = eframe::NativeOptions { viewport: viewport()?, ..Default::default() };
-    eframe::run_native("pagewright", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, files))))).map_err(|e| format!("Could not open a window: {e}"))
+    eframe::run_native("pagewright", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, files, drops::Drops::new(&cc.egui_ctx, cc)))))).map_err(|e| format!("Could not open a window: {e}"))
 }
 /// Same window without any graphics driver.
 pub fn run_software(files: Vec<PathBuf>) -> Result<(), String> {
@@ -132,7 +134,7 @@ pub fn run_software(files: Vec<PathBuf>) -> Result<(), String> {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, files: Vec<PathBuf>) -> App {
+    fn new(ctx: &egui::Context, files: Vec<PathBuf>, drops: drops::Drops) -> App {
         theme::fonts(ctx);
         // Ctrl +/- zooms the page, not the whole interface.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -149,7 +151,7 @@ impl App {
         let mut a = App {
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), image: None, signature },
-            modal: None, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false,
+            modal: None, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
         };
         if let Err(e) = crate::ffi::init() {
             a.fail(e);
@@ -258,17 +260,7 @@ impl App {
                 }
             }
             Pick::InsertPdf => {
-                let r = Pdf::open_rw(&files[0], None);
-                if let Some(src) = self.check(r) {
-                    let had_form = src.settle_form().unwrap_or(false);
-                    let n = src.page_count();
-                    if let Some(d) = self.doc() {
-                        let at = d.target_pages().last().map(|p| p + 1).unwrap_or(0);
-                        let r = d.pages_op(|p| p.import(&src, &(0..n).collect::<Vec<_>>(), at));
-                        if r.is_ok() { d.picked = (at..at + n).collect(); }
-                        if self.check(r).is_some() && had_form { self.say("That file was a form. Its answers were kept, but the fields can’t be filled here."); }
-                    }
-                }
+                if let Some(at) = self.doc().map(|d| d.target_pages().last().map(|p| p + 1).unwrap_or(0)) { self.insert_files(&files, at); }
             }
             Pick::SaveAs(id) => {
                 let r = self.by_id(id).map(|d| d.bytes().and_then(|b| tools::write_atomic(&files[0], &b)));
@@ -286,6 +278,44 @@ impl App {
                 });
                 if let Some(Some(())) = r.map(|r| self.check(r)) { self.say(format!("Saved {}", files[0].display())); }
             }
+        }
+    }
+    /// Put every page of these PDFs (or pictures, one page each) in front of page `at`.
+    fn insert_files(&mut self, files: &[PathBuf], at: usize) {
+        let mut form = false;
+        let built = || -> Result<Pdf> {
+            let all = Pdf::new()?;
+            for f in files {
+                let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let ext = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                let n = all.page_count();
+                if tools::IMG_EXT.contains(&ext.as_str()) {
+                    let (img, jpg) = tools::load_image(f)?;
+                    let z = 0.75f64.min(1000. / img.width().max(img.height()) as f64);
+                    let (w, h) = (img.width() as f64 * z, img.height() as f64 * z);
+                    all.insert_blank(n, w, h)?;
+                    all.add_image_new_page(n, &img, jpg.as_deref(), &Rect::new(0., 0., w, h))?;
+                    all.close_pages();
+                } else {
+                    let src = Pdf::open_rw(f, None).map_err(|e| anyhow::anyhow!("{name}: {}{}", cli::explain(&e), if e.to_string() == ERR_PASSWORD { " Use Unlock PDF first." } else { "" }))?;
+                    form |= src.settle_form()?;
+                    all.import(&src, &(0..src.page_count()).collect::<Vec<_>>(), n)?;
+                }
+            }
+            Ok(all)
+        };
+        let mut built = built;
+        let r = built();
+        let Some(src) = self.check(r) else { return };
+        let n = src.page_count();
+        let Some(d) = self.doc() else { return };
+        let r = d.pages_op(|p| p.import(&src, &(0..n).collect::<Vec<_>>(), at));
+        if r.is_ok() {
+            d.picked = (at..at + n).collect();
+            if !d.grid { d.go(at); }
+        }
+        if self.check(r).is_some() {
+            self.say(format!("Inserted {n} page{} as page {}.{}", if n == 1 { "" } else { "s" }, at + 1, if form { " It was a form: its answers were kept, but the fields can’t be filled here." } else { "" }));
         }
     }
     pub fn open_path(&mut self, path: PathBuf, password: Option<String>) {
@@ -404,6 +434,23 @@ impl App {
         }
     }
 
+    fn take_drop(&mut self, now: drops::Now) {
+        if let Some(d) = self.doc() { d.file_over = now.hover; }
+        if now.dropped.is_empty() { return; }
+        let ext = |p: &Path| p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let pages = |p: &Path| ext(p) == "pdf" || tools::IMG_EXT.contains(&ext(p).as_str());
+        // Onto the page thumbnails: insert there.
+        let slot = now.at.and_then(|at| self.doc().and_then(|d| d.drop_slot(at)));
+        if let Some(slot) = slot {
+            let files: Vec<PathBuf> = now.dropped.into_iter().filter(|p| pages(p)).collect();
+            if files.is_empty() { return self.fail("Drop PDFs or pictures here to insert them as pages."); }
+            return self.insert_files(&files, slot);
+        }
+        if let (Some(t), None) = (&mut self.tool, self.active) { return t.add(now.dropped); }
+        for p in now.dropped {
+            if self.active.is_some() && tools::IMG_EXT.contains(&ext(&p).as_str()) { self.picked(Pick::Image, vec![p]); } else { self.open_path(p, None); }
+        }
+    }
     fn shortcuts(&mut self) {
         let c = Modifiers::COMMAND;
         let s = c | Modifiers::SHIFT;
@@ -1049,16 +1096,9 @@ impl eframe::App for App {
 impl App {
     fn frame(&mut self, ctx: &egui::Context) {
         while let Ok((w, f)) = self.rx.try_recv() { self.picked(w, f); }
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
-            match &mut self.tool {
-                Some(t) if self.active.is_none() => t.add(dropped),
-                _ => for p in dropped {
-                    let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-                    if self.active.is_some() && tools::IMG_EXT.contains(&e.as_str()) { self.picked(Pick::Image, vec![p]); } else { self.open_path(p, None); }
-                },
-            }
-        }
+        let now = self.drops.poll(ctx);
+        if self.modal.is_none() { self.take_drop(now); }
+        if let Some(d) = self.doc() { d.thumb_area = None; }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.docs.iter_mut().for_each(|d| d.settle());
             if self.docs.iter().any(|d| d.dirty || d.typing.is_some() || !d.redactions.is_empty()) {

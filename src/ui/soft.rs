@@ -298,7 +298,7 @@ impl Runner {
         });
         self.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         // Fading and sliding would only cost frames here.
-        self.app = Some(App::new(&self.ctx, std::mem::take(&mut self.files)));
+        self.app = Some(App::new(&self.ctx, std::mem::take(&mut self.files), super::drops::Drops::new(&self.ctx, &*window)));
         self.ctx.all_styles_mut(|s| s.animation_time = 0.0);
         self.win = Some(Win { window, surface, state, info });
         Ok(())

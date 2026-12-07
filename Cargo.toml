@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -12,6 +12,7 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "x11"
 egui = "0.31"
 egui-winit = { version = "0.31", default-features = false, features = ["clipboard", "links", "x11", "wayland"] }
 winit = "0.30"
+raw-window-handle = "0.6"
 softbuffer = "0.4"
 egui-phosphor = "0.9"
 rfd = "0.15"
@@ -32,8 +33,16 @@ rsa = "0.9"
 sha2 = { version = "0.10", features = ["oid"] }
 p12-keystore = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-clipboard = "0.7.3"
+x11rb = "0.13"
+
+[patch.crates-io]
+# Reports files dragged in on Wayland, which the window library does not.
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_Memory"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = "0.1"
