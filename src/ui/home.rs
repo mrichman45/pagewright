@@ -398,7 +398,7 @@ impl ToolPage {
 }
 
 /// Where this program is. After an update while it runs, Linux calls the old file "… (deleted)"; the new one sits in its place.
-fn this_app() -> std::io::Result<PathBuf> {
+pub fn this_app() -> std::io::Result<PathBuf> {
     let p = std::env::current_exe()?;
     Ok(match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
         Some(s) if !p.exists() => s.into(),

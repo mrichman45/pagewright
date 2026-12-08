@@ -1,6 +1,7 @@
 //! Paragraph-level editing: groups lines into paragraphs and re-wraps them after a change,
 //! keeping bold, italic and colours on the words that had them.
 use super::*;
+use crate::script::{breaks, cjk, rtl, shaped};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
@@ -161,10 +162,16 @@ impl Pdf {
             let new = text.chars().filter(|c| !c.is_control()).map(|c| (c, like));
             if let Some(l) = lines.iter_mut().rev().take(6).find(|l| it.rect.x0 > l.tail.rect.x0 && joins(&l.tail, &it, false)) {
                 let gap = it.rect.x0 - l.tail.rect.x1;
+                if rtl(text) && l.chars.iter().any(|c| rtl(&c.0.to_string())) {
+                    // Reads from the right, so what stands further right comes first.
+                    let space = (gap > style.size * 0.14 && !text.ends_with(' ') && l.chars.first().is_some_and(|c| c.0 != ' ')).then_some((' ', like));
+                    l.chars.splice(..0, new.chain(space));
+                } else {
                 if gap > style.size * 0.14 && l.chars.last().is_some_and(|c| c.0 != ' ') && !text.starts_with(' ') {
                     l.chars.push((' ', l.tail.objs[0]));
                 }
                 l.chars.extend(new);
+                }
                 l.rect = l.rect.union(&it.rect);
                 l.objs.extend(&it.objs);
                 l.tail = it;
@@ -199,7 +206,8 @@ impl Pdf {
                 let (mut chars, mut starts) = (vec![], vec![]);
                 for l in &lines {
                     if let Some(last) = chars.last().copied() as Option<(char, usize)> {
-                        if last.0 != ' ' && last.0 != '-' {
+                        let tight = cjk(last.0) && l.chars.first().is_some_and(|c| cjk(c.0));
+                        if last.0 != ' ' && last.0 != '-' && !tight {
                             chars.push((' ', last.1));
                         }
                     }
@@ -262,6 +270,33 @@ impl Pdf {
                 let blank: Vec<usize> = p.lines[k..].iter().flat_map(|l| l.objs.clone()).collect();
                 ch.blank.extend(runs.slots(&blank)?);
                 let chars = &e.chars[p.starts[k].min(e.chars.len())..];
+                if chars.iter().any(|c| shaped(c.0)) {
+                    // Joined and right-to-left writing is laid out line by line in one look.
+                    let mut s = e.style.unwrap_or(p.style);
+                    if e.style.is_none() { s.size = p.style.size; }
+                    let text: String = chars.iter().map(|c| c.0).collect();
+                    check_chars(&text)?;
+                    let left = p.lines.iter().map(|l| l.rect.x0).fold(f64::MAX, f64::min);
+                    let room = if p.lines.len() > 1 { p.rect.w() + 1. } else { f64::MAX };
+                    let lead = if p.lines.len() > 1 { (p.lines[p.lines.len() - 1].base - p.lines[0].base) / (p.lines.len() - 1) as f64 } else { s.size / scale * 1.4 } * scale * e.spacing;
+                    let rows = pdf.wrap_text(&text, &s, room);
+                    let (mut x0, mut x1) = (p.rect.x0, p.rect.x1);
+                    for (n, r) in rows.iter().enumerate().filter(|r| !r.1.trim().is_empty()) {
+                        let w = pdf.text_width(r, &s);
+                        let x = match e.align {
+                            Some(Align::Center) => (left + p.rect.x1 - w) / 2.,
+                            Some(Align::Right) => p.rect.x1 - w,
+                            Some(Align::Left) => left,
+                            _ if rtl(&text) => p.rect.x1 - w,
+                            _ => left,
+                        };
+                        (x0, x1) = (x0.min(x), x1.max(x + w));
+                        subs.push(Sub { text: r.clone(), style: s, at: pt(x, p.lines[k].base + lead * n as f64) });
+                    }
+                    grown = p.lines[k].base + lead * rows.len().saturating_sub(1) as f64 - p.lines[p.lines.len() - 1].base;
+                    ch.touched.push(Rect::new(x0 - 3., p.lines[k].rect.y0.min(p.lines[k].base - s.size * 1.3), x1 + s.size, (p.lines[k].base + lead * rows.len() as f64).max(p.rect.y1) + 2.));
+                    continue;
+                }
                 let mut faces: HashMap<usize, Face> = HashMap::new();
                 for like in chars.iter().map(|c| c.1).collect::<BTreeSet<_>>() {
                     let need: String = chars.iter().filter(|c| c.1 == like).map(|c| c.0).chain([' ']).filter(|c| *c != '\n').collect();
@@ -273,6 +308,8 @@ impl Pdf {
                     w: f64,
                     sub: bool,
                     brk: bool,
+                    /// No space after it
+                    tight: bool,
                 }
                 let look = |f: &Face| {
                     let mut s = f.style;
@@ -286,17 +323,28 @@ impl Pdf {
                 let em = |f: &Face| f.size * f.hscale * scale;
                 let mut words = vec![];
                 for (n, para) in chars.split(|c| c.0 == '\n').enumerate() {
-                    for (m, w) in para.split(|c| c.0 == ' ').enumerate() {
+                    let mut parts: Vec<(&[(char, usize)], bool)> = vec![];
+                    for w in para.split(|c| c.0 == ' ') {
+                        let mut a = 0;
+                        for k in 1..w.len() {
+                            if breaks(w[k - 1].0, w[k].0) {
+                                parts.push((&w[a..k], true));
+                                a = k;
+                            }
+                        }
+                        parts.push((&w[a..], false));
+                    }
+                    for (m, (w, tight)) in parts.into_iter().enumerate() {
                         let sub = w.iter().any(|c| swap_face || !faces[&c.1].map.contains_key(&c.0));
                         if sub {
                             check_chars(&w.iter().map(|c| c.0).collect::<String>())?;
                         }
                         let width = w.iter().map(|c| if sub { pdf.text_width(&c.0.to_string(), &look(&faces[&c.1])) } else { faces[&c.1].widths[&c.0] * em(&faces[&c.1]) }).sum();
-                        words.push(Word { c: w.to_vec(), w: width, sub, brk: n > 0 && m == 0 });
+                        words.push(Word { c: w.to_vec(), w: width, sub, brk: n > 0 && m == 0, tight });
                     }
                 }
                 let space = |like: usize| { let f = &faces[&like]; f.widths[&' '] * em(f) };
-                let gap_of = |w: &Word| space(w.c.last().map(|c| c.1).unwrap_or(chars.first().map(|c| c.1).unwrap_or(p.chars[0].1)));
+                let gap_of = |w: &Word| if w.tight { 0. } else { space(w.c.last().map(|c| c.1).unwrap_or(chars.first().map(|c| c.1).unwrap_or(p.chars[0].1))) };
                 // --- wrap
                 let left = p.lines.get(1).map(|l| l.rect.x0).unwrap_or(p.lines[0].rect.x0);
                 let x_of = |n: usize| if n == 0 { p.lines[0].start } else { p.lines.get(1).map(|l| l.start).unwrap_or(left) };
@@ -347,6 +395,7 @@ impl Pdf {
                             ch.draw.push(content::Draw { like: f.slot, at: Mat::new(m.a * scale, m.b * scale, m.c * scale, m.d * scale, o.x, o.y), body: Some(body), color, plain: true });
                         }
                     };
+                    let mut joined: Option<(f64, Style)> = None;
                     for (j, w) in row.iter().enumerate() {
                         if w.sub {
                             flush(&mut seg, &mut ch);
@@ -355,7 +404,11 @@ impl Pdf {
                                 let b = a + w.c[a..].iter().take_while(|c| c.1 == w.c[a].1).count();
                                 let (text, style) = (w.c[a..b].iter().map(|c| c.0).collect::<String>(), look(&faces[&w.c[a].1]));
                                 let width = pdf.text_width(&text, &style);
-                                subs.push(Sub { text, style, at: pt(x, base) });
+                                match subs.last_mut() {
+                                    Some(l) if a == 0 && joined == Some((x, style)) => l.text += &text,
+                                    _ => subs.push(Sub { text, style, at: pt(x, base) }),
+                                }
+                                joined = Some((x + width, style));
                                 x += width;
                                 a = b;
                             }
@@ -374,7 +427,7 @@ impl Pdf {
                             let g = gap_of(w) + extra;
                             if let Some((like, _, body)) = &mut seg {
                                 let f = &faces[like];
-                                let drawn = f.map.get(&' ').map(|c| { body.extend(content::spell(" ", &HashMap::from([(' ', c.clone())])).unwrap()); f.widths[&' '] * em(f) }).unwrap_or(0.);
+                                let drawn = f.map.get(&' ').filter(|_| !w.tight).map(|c| { body.extend(content::spell(" ", &HashMap::from([(' ', c.clone())])).unwrap()); f.widths[&' '] * em(f) }).unwrap_or(0.);
                                 body.extend(format!(" {:.2} ", -(g - drawn) / em(f) * 1000.).bytes());
                             }
                             x += g;

@@ -262,11 +262,127 @@ pub fn unanswered(doc: &Document) -> Vec<String> {
     fields(doc).into_iter().filter(|f| f.flags & 2 != 0 && f.flags & 1 == 0 && f.kind != b"Sig" && (f.value.trim().is_empty() || (f.kind == b"Btn" && f.value == "Off"))).map(|f| f.name).collect()
 }
 pub fn calculates(doc: &Document) -> bool {
-    doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).is_some_and(|f| f.has(b"CO"))
+    doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).is_some_and(|f| f.has(b"CO")) || fields(doc).iter().any(|f| [&b"F"[..], b"V"].iter().any(|k| field_js(doc, f.id, k).is_some()))
+}
+fn js_text(doc: &Document, a: &Dictionary) -> Option<String> {
+    Some(match doc.dereference(a.get(b"JS").ok()?).ok()?.1 {
+        Object::Stream(s) => { let v = s.decompressed_content().unwrap_or_else(|_| s.content.clone()); String::from_utf8(v).unwrap_or_else(|e| untext(&Object::String(e.into_bytes(), lopdf::StringFormat::Literal))) }
+        o => untext(o),
+    })
+}
+/// The script a field runs to calculate (C), format (F) or check (V)
+fn field_js(doc: &Document, id: ObjectId, k: &[u8]) -> Option<String> {
+    let d = doc.get_dictionary(id).ok()?;
+    let kid = || doc.dereference(d.get(b"Kids").ok()?).ok()?.1.as_array().ok()?.first().and_then(|k| doc.get_dictionary(k.as_reference().ok()?).ok());
+    js_text(doc, dict(doc, dict(doc, d, b"AA").or_else(|| dict(doc, kid()?, b"AA"))?, k)?)
+}
+/// Values by field name
+pub type Values = std::collections::HashMap<String, String>;
+pub fn values(doc: &Document) -> Values {
+    fields(doc).into_iter().map(|f| (f.name, f.value)).collect()
+}
+/// Name and script of the button that is box number `index` on page `i`
+pub fn button_js(doc: &Document, i: usize, index: usize) -> Option<(String, String)> {
+    let p = doc.get_dictionary(page_id(doc, i).ok()?).ok()?;
+    let id = doc.dereference(p.get(b"Annots").ok()?).ok()?.1.as_array().ok()?.get(index)?.as_reference().ok()?;
+    let d = doc.get_dictionary(id).ok()?;
+    let a = dict(doc, d, b"A").or_else(|| dict(doc, dict(doc, d, b"AA")?, b"U"))?;
+    let up = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
+    Some((fields(doc).into_iter().find(|f| f.id == id || Some(f.id) == up)?.name, js_text(doc, a)?))
+}
+/// Run a form's own scripts and put their answers in. Returns whether anything changed, and what they had to say.
+fn run_scripts(doc: &mut Document, last: &Values, press: Option<(String, String)>) -> Result<(bool, Vec<String>)> {
+    use crate::formjs as js;
+    let all = fields(doc);
+    let form = doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).cloned().unwrap_or_default();
+    let mut shared = vec![];
+    if let Some(n) = doc.catalog().ok().and_then(|c| dict(doc, dict(doc, c, b"Names")?, b"JavaScript")) {
+        fn walk(doc: &Document, n: &Dictionary, deep: usize, out: &mut Vec<String>) {
+            let list = |k: &[u8]| n.get(k).and_then(|a| doc.dereference(a)).and_then(|a| a.1.as_array()).cloned().unwrap_or_default();
+            out.extend(list(b"Names").iter().skip(1).step_by(2).filter_map(|a| js_text(doc, doc.dereference(a).ok()?.1.as_dict().ok()?)));
+            if deep < 8 {
+                list(b"Kids").iter().filter_map(|k| doc.dereference(k).ok()?.1.as_dict().ok()).for_each(|k| walk(doc, k, deep + 1, out));
+            }
+        }
+        walk(doc, n, 0, &mut shared);
+    }
+    let kind = |f: &FieldInfo| match (f.kind.as_slice(), f.flags) {
+        (b"Btn", n) if n & (1 << 16) != 0 => "button",
+        (b"Btn", n) if n & (1 << 15) != 0 => "radiobutton",
+        (b"Btn", _) => "checkbox",
+        (b"Ch", n) if n & (1 << 17) != 0 => "combobox",
+        (b"Ch", _) => "listbox",
+        (b"Sig", _) => "signature",
+        _ => "text",
+    };
+    let order = form.get(b"CO").and_then(|c| doc.dereference(c)).and_then(|c| c.1.as_array()).cloned().unwrap_or_default();
+    let name_of = |id: ObjectId| { let up = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Parent").ok()?.as_reference().ok()); all.iter().find(|f| f.id == id).or_else(|| all.iter().find(|f| Some(f.id) == up)).map(|f| f.name.clone()) };
+    let input = js::Input {
+        order: order.iter().filter_map(|o| name_of(o.as_reference().ok()?)).collect(),
+        fields: all.iter().map(|f| js::Field {
+            name: f.name.clone(),
+            kind: kind(f).into(),
+            value: f.value.clone(),
+            start: doc.get_dictionary(f.id).ok().and_then(|d| d.get(b"DV").ok()).map(untext).unwrap_or_default(),
+            was: last.get(&f.name).filter(|v| **v != f.value).cloned(),
+            calc: field_js(doc, f.id, b"C"),
+            format: field_js(doc, f.id, b"F"),
+            check: field_js(doc, f.id, b"V"),
+        }).collect(),
+        shared,
+        press,
+    };
+    let out = js::run(&input)?;
+    let mut changed = !out.set.is_empty();
+    let set = out.set.into_iter().collect();
+    crate::forms::put(doc, &set)?;
+    for f in all.iter().filter(|f| f.kind == b"Tx" && f.flags & (1 << 12) == 0) {
+        let value = set.get(&f.name).unwrap_or(&f.value);
+        let Some(shown) = out.show.get(&f.name).filter(|_| input.fields.iter().any(|x| x.name == f.name && x.format.is_some())) else { continue };
+        let Ok(w) = winansi(shown) else { continue };
+        // Leave the box alone if it already looks like that.
+        let d = doc.get_dictionary(f.id)?;
+        let b = d.get(b"Kids").and_then(|k| doc.dereference(k)).and_then(|k| k.1.as_array()).ok().and_then(|k| k.first()?.as_reference().ok()).and_then(|k| doc.get_dictionary(k).ok()).unwrap_or(d);
+        let now = dict(doc, b, b"AP").and_then(|a| doc.dereference(a.get(b"N").ok()?).ok()?.1.as_stream().ok()).map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone())).unwrap_or_default();
+        let want = format!("({w}) Tj");
+        if now.windows(want.len()).any(|x| x == want.as_bytes()) || (shown.is_empty() && value.is_empty()) {
+            continue;
+        }
+        answer_as(doc, f.id, value, shown, &form)?;
+        changed = true;
+    }
+    for (map, key, bit) in [(&out.hide, &b"F"[..], 2), (&out.lock, &b"Ff"[..], 1)] {
+        for (n, on) in map {
+            let Some(f) = all.iter().find(|f| f.name == *n) else { continue };
+            let kids = doc.get_dictionary(f.id)?.get(b"Kids").and_then(|k| doc.dereference(k)).and_then(|k| k.1.as_array()).map(|k| k.iter().filter_map(|k| k.as_reference().ok()).collect::<Vec<_>>()).unwrap_or_default();
+            for id in if key == b"F" && !kids.is_empty() { kids } else { vec![f.id] } {
+                let d = doc.get_object_mut(id)?.as_dict_mut()?;
+                let old = d.get(key).and_then(|v| v.as_i64()).unwrap_or(if key == b"F" { 4 } else { f.flags });
+                let new = if *on { old | bit } else { old & !bit };
+                if old != new {
+                    d.set(key, new);
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok((changed, out.say))
 }
 /// Work out calculated fields (the standard sum, product, average, smallest, largest).
-/// Returns true if any answer changed.
-pub fn recalc(doc: &mut Document) -> Result<bool> {
+/// Anything beyond that runs as a script. `last` is what the fields held before.
+/// Returns true if any answer changed, and messages for the person.
+pub fn recalc(doc: &mut Document, last: &mut Values, press: Option<(String, String)>) -> Result<(bool, Vec<String>)> {
+    // Typing in a box counts only once it is left.
+    if press.is_none() && !last.is_empty() && values(doc) == *last {
+        return Ok((false, vec![]));
+    }
+    let simple = regex_lite::Regex::new(r"^\s*AFSimple_Calculate\s*\([^;{}]*\)\s*;?\s*$").unwrap();
+    let hard = press.is_some() || fields(doc).iter().any(|f| [&b"F"[..], b"V"].iter().any(|k| field_js(doc, f.id, k).is_some()) || field_js(doc, f.id, b"C").is_some_and(|s| !simple.is_match(&s)));
+    let r = if hard { run_scripts(doc, last, press) } else { sums(doc).map(|c| (c, vec![])) };
+    *last = values(doc);
+    r
+}
+fn sums(doc: &mut Document) -> Result<bool> {
     let Some(form) = doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).cloned() else { return Ok(false) };
     let order = form.get(b"CO").and_then(|c| doc.dereference(c)).and_then(|c| c.1.as_array()).cloned().unwrap_or_default();
     if order.is_empty() {
@@ -277,13 +393,7 @@ pub fn recalc(doc: &mut Document) -> Result<bool> {
     let mut all = fields(doc);
     let mut changed = false;
     for c in order.iter().filter_map(|c| c.as_reference().ok()) {
-        let js = (|| {
-            let a = dict(doc, dict(doc, doc.get_dictionary(c).ok()?, b"AA")?, b"C")?;
-            Some(match doc.dereference(a.get(b"JS").ok()?).ok()?.1 {
-                Object::Stream(s) => String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned(),
-                o => untext(o),
-            })
-        })();
+        let js = field_js(doc, c, b"C");
         let Some(js) = js else { continue };
         let Some(m) = ask.captures(&js) else { continue };
         let names: Vec<String> = word.captures_iter(&m[2]).flat_map(|w| match (w.get(1), w.get(2)) {
@@ -360,13 +470,17 @@ pub fn put_text(doc: &mut Document, id: ObjectId, s: &str, flags: i64) -> Result
 }
 /// Write a short plain answer into a text field and draw it.
 fn answer(doc: &mut Document, id: ObjectId, s: &str, form: &Dictionary) -> Result<()> {
+    answer_as(doc, id, s, s, form)
+}
+/// The same with words that look different from the value, like $1,200.00 for 1200
+fn answer_as(doc: &mut Document, id: ObjectId, value: &str, s: &str, form: &Dictionary) -> Result<()> {
     let f = doc.get_dictionary(id)?.clone();
     let boxes: Vec<ObjectId> = match f.get(b"Kids").and_then(|k| doc.dereference(k)).and_then(|k| k.1.as_array()) {
         Ok(k) => k.iter().filter_map(|k| k.as_reference().ok()).collect(),
         Err(_) => vec![id],
     };
     let dr = dict(doc, form, b"DR").cloned().unwrap_or_default();
-    doc.get_object_mut(id)?.as_dict_mut()?.set("V", text(s));
+    doc.get_object_mut(id)?.as_dict_mut()?.set("V", text(value));
     for b in boxes {
         let w = doc.get_dictionary(b)?.clone();
         let own = |k: &[u8]| w.get(k).or_else(|_| f.get(k)).cloned().ok();
@@ -586,14 +700,26 @@ pub fn text_box(doc: &mut Document, i: usize, index: Option<usize>, t: &TextBox,
         line = [tip, from].iter().map(|p| inv.apply(*p)).flat_map(|p| [Object::Real(p.x as f32), Object::Real(p.y as f32)]).collect();
     }
     body += &format!("q 1 g {:.2} {:.2} {:.2} {:.2} re B Q q {x:.2} {y:.2} {:.2} {:.2} re W n BT /Helv {:.2} Tf {rgb} rg {:.2} TL {:.2} {:.2} Td ", x + 0.5, y + 0.5, t.area.w() - 1., t.area.h() - 1., t.area.w(), t.area.h(), t.size, t.size * 1.2, x + 4., y + t.area.h() - 4. - t.size * 0.93);
-    for l in &t.lines {
-        body += &format!("({}) Tj T* ", winansi(l)?);
+    let mut fonts = dictionary! {};
+    for (n, l) in t.lines.iter().enumerate() {
+        match winansi(l) {
+            Ok(s) => body += &format!("({s}) Tj T* "),
+            Err(_) => {
+                let line = crate::script::shape(l, &Default::default())?;
+                let b = line.bake()?;
+                fonts.set(format!("W{n}"), b.embed(doc)?);
+                // Right-to-left lines start at the right-hand edge.
+                let dx = if crate::script::rtl(l) { t.area.w() - 8. - line.width() * t.size } else { 0. };
+                body += &format!("/W{n} {:.2} Tf {dx:.2} 0 Td <{}> Tj {:.2} 0 Td T* /Helv {:.2} Tf ", t.size, b.hex(), -dx, t.size);
+            }
+        }
     }
     body += "ET Q";
     let helv = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    fonts.set("Helv", helv);
     let turn = Mat::new(1., 0., 0., -1., 0., 0.).then(&Mat { e: 0., f: 0., ..inv });
     let n = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), Object::Real(all.w() as f32), Object::Real(all.h() as f32)],
-        "Matrix" => [turn.a, turn.b, turn.c, turn.d, 0., 0.].iter().map(|v| Object::Real(*v as f32)).collect::<Vec<_>>(), "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv } } }, body.into_bytes()));
+        "Matrix" => [turn.a, turn.b, turn.c, turn.d, 0., 0.].iter().map(|v| Object::Real(*v as f32)).collect::<Vec<_>>(), "Resources" => dictionary! { "Font" => fonts } }, body.into_bytes()));
     let (outer, inner) = (inv.rect(&all), inv.rect(&t.area));
     let id = match index {
         Some(k) => Some(*annot_ids(doc, i)?.get(k).ok_or_else(|| anyhow!("That text box is gone."))?),

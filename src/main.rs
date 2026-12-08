@@ -8,11 +8,13 @@ mod export;
 mod extra;
 mod ffi;
 mod fonts;
+mod formjs;
 mod forms;
 mod geom;
 mod merge;
 mod print;
 mod profiles;
+mod script;
 mod sign;
 mod structure;
 mod speech;
@@ -29,6 +31,7 @@ fn main() {
     let code = match a.first().map(String::as_str) {
         Some("tool") => cli::tool(&a[1..]),
         Some("--job") => cli::job(),
+        Some("--script") => formjs::child(),
         Some("--help" | "-h") => {
             cli::help();
             0

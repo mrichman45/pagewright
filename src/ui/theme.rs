@@ -26,6 +26,21 @@ const PDF_FONTS: [&[u8]; 12] = [
     include_bytes!("../../assets/fonts/LiberationMono-Italic.ttf"),
     include_bytes!("../../assets/fonts/LiberationMono-BoldItalic.ttf"),
 ];
+static WORLD: std::sync::OnceLock<Vec<(&'static [u8], u32)>> = std::sync::OnceLock::new();
+fn add_world(ctx: &egui::Context, to: &[FontFamily]) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    for (n, (d, i)) in WORLD.get().into_iter().flatten().enumerate() {
+        let data = FontData { index: *i, ..FontData::from_static(d) };
+        ctx.add_font(FontInsert::new(&format!("world{n}"), data, to.iter().map(|f| InsertFontFamily { family: f.clone(), priority: FontPriority::Lowest }).collect()));
+    }
+}
+/// Letters from other writing systems on screen. Looks through the installed fonts, so run it in the background.
+pub fn world(ctx: &egui::Context) {
+    WORLD.get_or_init(crate::script::for_screen);
+    let mut to = vec![FontFamily::Proportional, FontFamily::Name("semi".into())];
+    to.extend((0..12).map(|n| FontFamily::Name(format!("pdf{n}").into())));
+    add_world(ctx, &to);
+}
 /// Screen font matching what will be written into the PDF.
 pub fn page_font(ctx: &egui::Context, s: &Style, px: f32) -> FontId {
     if let Family::System(n) = s.family {
@@ -36,7 +51,8 @@ pub fn page_font(ctx: &egui::Context, s: &Style, px: f32) -> FontId {
         }
         // Usable from the next frame on.
         if let Ok(d) = crate::fonts::data(s) {
-            ctx.add_font(egui::epaint::text::FontInsert::new(&name, FontData::from_static(d), vec![egui::epaint::text::InsertFontFamily { family: fam, priority: egui::epaint::text::FontPriority::Highest }]));
+            ctx.add_font(egui::epaint::text::FontInsert::new(&name, FontData::from_static(d), vec![egui::epaint::text::InsertFontFamily { family: fam.clone(), priority: egui::epaint::text::FontPriority::Highest }]));
+            add_world(ctx, &[fam]);
             ctx.request_repaint();
         }
     }

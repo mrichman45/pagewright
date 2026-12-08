@@ -589,11 +589,11 @@ fn radio_required_and_sums() {
     tap(&mut p, 98., 608., "");
     tap(&mut p, 60., 510., "1,200.5");
     tap(&mut p, 60., 480., "3");
-    assert!(p.form_recalc().unwrap());
+    assert!(p.form_recalc(&mut Default::default(), None).unwrap().0);
     // Still typing in the second box
     p.form_text(0, "4");
     p.form_blur();
-    p.form_recalc().unwrap();
+    p.form_recalc(&mut Default::default(), None).unwrap();
     let f = fields(&doc(&p));
     let v = |n: &str| f.iter().find(|f| f.name == n).unwrap().value.clone();
     assert_eq!(v("color"), "Blue");
@@ -625,7 +625,7 @@ fn text_boxes_and_replies() {
         p.delete_annot(i, a.index).unwrap();
         assert_eq!(p.annots(i).unwrap().len(), n - 3);
     }
-    assert!(p.write_box(0, None, TextBox { text: "日本".into(), ..b() }).is_err());
+    assert!(again(&p).write_box(0, None, TextBox { text: "日本".into(), ..b() }).is_ok());
 }
 #[test]
 fn signatures_are_checked() {
@@ -1086,4 +1086,87 @@ fn signs_into_a_field_or_a_box() {
     let (two, _) = sign(&one, &id, "secret1", "", "", Spot::Area(1, b)).unwrap();
     let q = Pdf::load(Arc::new(two), None).unwrap();
     assert!(q.annots(1).unwrap().len() >= 1);
+}
+#[test]
+fn writes_the_worlds_scripts() {
+    let _g = lock();
+    let mut p = basic();
+    let all = ["日本語のテキスト、漢字", "简体中文测试 PDF 2026", "한국어 텍스트", "مرحبا بالعالم 123", "שלום עולם (בדיקה)", "नमस्ते दुनिया", "e\u{301}a"];
+    for (k, t) in all.iter().enumerate() {
+        p.add_text(1, pt(60., 60. + 40. * k as f64), t, &Style { size: 20., bold: k == 1, ..Default::default() }).unwrap();
+    }
+    let v = p.save().unwrap();
+    assert!(v.len() < 250_000, "{}", v.len());
+    std::fs::write("/tmp/world.pdf", &v).ok();
+    let q = again(&p);
+    let got: Vec<String> = q.items(1).unwrap().into_iter().filter_map(|i| match i.kind { ItemKind::Text { text, .. } => Some(text), _ => None }).collect();
+    for t in &all {
+        assert!(got.iter().any(|g| g.trim_end() == *t), "{t} in {got:?}");
+    }
+    // Typing into what was written: Chinese re-wraps, Hebrew keeps its order.
+    for (has, was, now) in [("简体", "测试", "新的测试"), ("שלום", "עולם", "לכולם עולם")] {
+        let q = p.paras(1).unwrap().into_iter().find(|q| q.text.contains(has)).unwrap();
+        let new = q.text.trim_end().replace(was, now);
+        p.rewrite(1, &[q.rewrite(&new, &q.style)]).unwrap();
+        let t: Vec<String> = p.paras(1).unwrap().into_iter().map(|q| q.text).collect();
+        assert!(t.iter().any(|t| t.trim_end() == new), "{new} in {t:?}");
+    }
+    let lines = p.wrap_text("日本語の文章は、単語の間に空白がありません。", &Style::default(), 100.);
+    assert!(lines.len() > 2 && lines.iter().all(|l| !l.starts_with(['、', '。']) && p.text_width(l, &Style::default()) < 101.), "{lines:?}");
+    // A box on the page
+    let t = crate::structure::TextBox { area: Rect::new(300., 400., 460., 440.), tip: None, text: "مرحبا\nПривет 漢字".into(), lines: vec![], size: 14., color: [0, 0, 0] };
+    p.write_box(0, None, t).unwrap();
+    std::fs::write("/tmp/world.pdf", p.save().unwrap()).ok();
+}
+#[test]
+fn form_scripts() {
+    use crate::{formjs::*, structure};
+    let f = |n: &str, v: &str, c: &str, fm: &str, ck: &str, was: Option<&str>| { let o = |s: &str| (!s.is_empty()).then(|| s.to_string()); Field { name: n.into(), kind: "text".into(), value: v.into(), calc: o(c), format: o(fm), check: o(ck), was: was.map(Into::into), ..Default::default() } };
+    let out = eval(&Input {
+        fields: vec![
+            f("price", "1,250.5", "", "AFNumber_Format(2, 0, 0, 0, '$', true);", "", None),
+            f("qty", "3", "", "", "", None),
+            f("tax", "", "var p = AFMakeNumber(this.getField('price').value); event.value = round2(p * getField('qty').value * 0.2);", "AFNumber_Format(2, 2, 0, 0, ' €', false);", "", None),
+            f("when", "3/7/2026", "", "AFDate_FormatEx('d mmm yyyy');", "", None),
+            f("age", "300", "", "", "AFRange_Validate(true, 0, true, 120);", Some("30")),
+            f("loop", "", "while (true) {}", "", "", None),
+            f("bad", "x", "this.nope.nope();", "", "", None),
+            f("rate", "0.075", "", "AFPercent_Format(1, 0);", "", None),
+            f("tel", "5551234567", "", "AFSpecial_Format(2);", "", None),
+        ],
+        shared: vec!["function round2(x) { return Math.round(x * 100) / 100; }".into()],
+        order: vec!["tax".into(), "loop".into(), "bad".into()],
+        press: Some(("go".into(), "getField('tel').hidden = true; app.alert('Hi ' + util.printf('%05.1f|%,0.2f', 3.14159, 1234567.891));".into())),
+    }).unwrap();
+    assert_eq!(out.set["tax"], "750.3");
+    assert_eq!(out.set["age"], "30");
+    assert_eq!(out.show["price"], "$1,250.50");
+    assert_eq!(out.show["tax"], "750,30 €");
+    assert_eq!(out.show["when"], "3 Jul 2026");
+    assert_eq!(out.show["rate"], "7.5%");
+    assert_eq!(out.show["tel"], "(555) 123-4567");
+    assert!(out.hide["tel"]);
+    assert_eq!(out.say, ["Enter a number from 0 to 120.", "Hi 003.1|1,234,567.89"]);
+
+    let _g = lock();
+    let mut p = basic();
+    p.enable_form();
+    p.restructure(|d| {
+        for (k, n) in ["a", "b"].iter().enumerate() {
+            structure::add_field(d, 0, &Rect::new(72., 400. + 30. * k as f64, 200., 420. + 30. * k as f64), structure::Field::Text, n, &[], Default::default())?;
+        }
+        let id = |d: &lopdf::Document, n: &str| structure::fields(d).into_iter().find(|f| f.name == n).unwrap().id;
+        let js = |s: &str| lopdf::dictionary! { "S" => "JavaScript", "JS" => lopdf::Object::string_literal(s) };
+        let b = id(d, "b");
+        d.get_object_mut(b)?.as_dict_mut()?.set("AA", lopdf::dictionary! { "C" => js("event.value = getField('a').value * 2 + 1;"), "F" => js("AFNumber_Format(2, 0, 0, 0, '$', true);") });
+        let root = d.trailer.get(b"Root")?.as_reference()?;
+        let form = d.get_dictionary(root)?.get(b"AcroForm")?.as_reference()?;
+        d.get_object_mut(form)?.as_dict_mut()?.set("CO", vec![b.into()]);
+        crate::forms::fill(d, &[("a".to_string(), "1000".to_string())].into())?;
+        assert_eq!(structure::values(d)["b"], "2001");
+        Ok(())
+    }).unwrap();
+    let v = p.save().unwrap();
+    assert!(everything(&v).contains("($2,001.00) Tj"));
+    std::fs::write(std::env::temp_dir().join("js.pdf"), v).ok();
 }

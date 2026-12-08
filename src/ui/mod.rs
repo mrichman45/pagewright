@@ -1,6 +1,7 @@
 mod doc;
 mod drops;
 mod home;
+pub use home::this_app;
 mod recover;
 mod soft;
 pub mod theme;
@@ -288,6 +289,7 @@ impl App {
         let lang = if cfg.spell_lang.is_empty() { "en_US".to_string() } else { cfg.spell_lang.clone() };
         std::thread::spawn(move || {
             crate::fonts::load();
+            theme::world(&c2);
             crate::spell::load(&lang);
             c2.request_repaint();
         });
@@ -1859,7 +1861,7 @@ impl App {
                             if radio { self.radio = name.trim().into(); }
                             let (p, r, k, n) = (*page, *rect, *kind, name.clone());
                             let rules = structure::Rules { required: *required && *calc == 0, calc: (*calc > 0).then(|| (SUMS[*calc].0, &sum[..])), date: *date };
-                            if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list, rules))?; x.enable_form(); x.form_recalc()?; Ok(()) })) { self.check(r); }
+                            if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list, rules))?; x.enable_form(); x.form_recalc(&mut Default::default(), None)?; Ok(()) })) { self.check(r); }
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
@@ -2381,6 +2383,7 @@ impl App {
                 self.cfg.save();
             }
             self.act(acts);
+            for s in self.doc().map(|d| std::mem::take(&mut d.said)).unwrap_or_default() { self.say(s); }
             if self.doc().is_some_and(|d| std::mem::take(&mut d.ask_date)) { let t = crate::cert::local(); self.modal = Some(Modal::Calendar(t.0, t.1)); }
         }
         self.modals();

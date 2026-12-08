@@ -152,6 +152,7 @@ struct Form {
     info: Box<FormFillInfo>,
 }
 
+use crate::script;
 pub struct Pdf {
     doc: H,
     data: Arc<Vec<u8>>,
@@ -160,6 +161,8 @@ pub struct Pdf {
     /// How much longer the last paragraph edit made the paragraph
     pub grown: f64,
     fonts: RefCell<HashMap<(Family, bool, bool, bool), H>>,
+    /// Lines in other writing systems, each with its own font
+    lines: RefCell<HashMap<(String, Family, bool, bool), (H, Vec<u32>)>>,
 }
 
 const FONT_DATA: [&[u8]; 12] = [
@@ -189,7 +192,10 @@ fn font_index(f: Family, b: bool, i: bool) -> usize {
         + 2 * i as usize
 }
 /// True when every character is covered by the fonts built into every PDF reader.
-fn is_winansi(s: &str) -> bool {
+pub fn built_in(st: &Style) -> &'static [u8] {
+    FONT_DATA[font_index(st.family, st.bold, st.italic)]
+}
+pub fn is_winansi(s: &str) -> bool {
     s.chars().all(|c| matches!(c, ' '..='~' | '\u{a1}'..='\u{ff}') || "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".contains(c))
 }
 
@@ -228,7 +234,7 @@ pub const ERR_RESTRICTED: &str =
 
 impl Pdf {
     fn wrap(doc: H, data: Arc<Vec<u8>>) -> Pdf {
-        Pdf { doc, data, pages: Box::default(), form: None, grown: 0., fonts: Default::default() }
+        Pdf { doc, data, pages: Box::default(), form: None, grown: 0., fonts: Default::default(), lines: Default::default() }
     }
     pub fn new() -> Result<Pdf> {
         init().map_err(|e| anyhow!(e))?;
@@ -570,6 +576,34 @@ impl Pdf {
         Ok(f)
     }
     fn new_text(&self, text: &str, st: &Style, m: &Mat) -> Result<H> {
+        if text.chars().any(script::complex) {
+            let key = (text.to_string(), st.family, st.bold, st.italic);
+            let known = self.lines.borrow().get(&key).cloned();
+            let (f, codes) = match known {
+                Some(k) => k,
+                None => {
+                    let b = script::shape(text, st)?.bake()?;
+                    let map: Vec<u8> = (0..=b.codes.iter().max().copied().unwrap_or(0) as u16).flat_map(u16::to_be_bytes).collect();
+                    let says = CString::new(b.says)?;
+                    let f = unsafe { FPDFText_LoadCidType2Font(self.doc, b.ttf.as_ptr(), b.ttf.len() as _, says.as_ptr(), map.as_ptr(), map.len() as _) };
+                    if f.is_null() {
+                        bail!("Could not prepare that text.");
+                    }
+                    self.lines.borrow_mut().insert(key, (f, b.codes.clone()));
+                    (f, b.codes)
+                }
+            };
+            unsafe {
+                let o = FPDFPageObj_CreateTextObj(self.doc, f, 1.0);
+                if FPDFText_SetCharcodes(o, codes.as_ptr(), codes.len()) == 0 {
+                    FPDFPageObj_Destroy(o);
+                    bail!("That text could not be written.");
+                }
+                FPDFPageObj_SetFillColor(o, st.color[0] as _, st.color[1] as _, st.color[2] as _, 255);
+                set_matrix(o, m);
+                return Ok(o);
+            }
+        }
         if let Some(c) = crate::fonts::lacks(st, text) {
             bail!("The font {} has no “{c}”. Choose another font.", crate::fonts::name(st.family));
         }
@@ -587,6 +621,9 @@ impl Pdf {
         }
     }
     pub fn text_width(&self, text: &str, st: &Style) -> f64 {
+        if text.chars().any(script::complex) {
+            return script::shape(text, st).map(|l| l.width() * st.size).unwrap_or(text.chars().count() as f64 * st.size);
+        }
         match self.font(st, !is_winansi(text)) {
             Ok(f) => font_width(f, text) * st.size,
             Err(_) => text.len() as f64 * st.size * 0.5,
@@ -620,10 +657,13 @@ impl Pdf {
     /// Upright (as displayed) text with its top-left corner at `at`, one object per line.
     pub fn add_text(&mut self, i: usize, at: Pt, text: &str, st: &Style) -> Result<()> {
         check_chars(text)?;
+        // Right-to-left lines end at a shared right-hand edge.
+        let back = script::rtl(text);
+        let widest = if back { text.lines().map(|l| self.text_width(l, st)).fold(0., f64::max) } else { 0. };
         self.layered(&[i], false, |_, l, k, _, inv| {
             for (n, line) in text.lines().enumerate().filter(|l| !l.1.trim().is_empty()) {
                 let y = at.y + st.size * (0.92 + 1.2 * n as f64);
-                l.insert(k, l.new_text(line, st, &Mat::new(st.size, 0.0, 0.0, -st.size, at.x, y).then(inv))?)?;
+                l.insert(k, l.new_text(line, st, &Mat::new(st.size, 0.0, 0.0, -st.size, if back { at.x + widest - l.text_width(line, st) } else { at.x }, y).then(inv))?)?;
             }
             Ok(())
         })
@@ -861,7 +901,7 @@ impl Pdf {
             if text == new && same_face {
                 written = true;
                 ch.draw = picked.iter().map(|n| content::Draw { like: *n, at: runs.at[*n].then(&z), body: None, color, plain: false }).collect();
-            } else if same_face {
+            } else if same_face && !new.chars().any(script::shaped) {
                 let map = pdf.letters(doc, i, page, runs, picked[0], &new);
                 if let Some(body) = content::spell(&new, &map) {
                     written = true;
@@ -1447,8 +1487,21 @@ impl Pdf {
         let mut lines = vec![];
         for para in text.replace('\t', " ").lines() {
             let mut line = String::new();
+            // Chinese and Japanese may also break between letters.
+            let mut words: Vec<(&str, &str)> = vec![];
             for word in para.split(' ') {
-                let more = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                let (mut a, mut gap, mut prev) = (0, " ", None);
+                for (k, c) in word.char_indices() {
+                    if prev.is_some_and(|p| script::breaks(p, c)) {
+                        words.push((gap, &word[a..k]));
+                        (a, gap) = (k, "");
+                    }
+                    prev = Some(c);
+                }
+                words.push((gap, &word[a..]));
+            }
+            for (gap, word) in words {
+                let more = if line.is_empty() { word.to_string() } else { format!("{line}{gap}{word}") };
                 if self.text_width(&more, st) <= room || line.is_empty() {
                     line = more;
                 } else {
@@ -1827,8 +1880,8 @@ impl Pdf {
         }
     }
     /// Update calculated fields, keeping the cursor in the box it is in.
-    pub fn form_recalc(&mut self) -> Result<bool> {
-        let Some(f) = &self.form else { return Ok(false) };
+    pub fn form_recalc(&mut self, last: &mut crate::structure::Values, press: Option<(String, String)>) -> Result<(bool, Vec<String>)> {
+        let Some(f) = &self.form else { return Ok((false, vec![])) };
         let (mut page, mut a) = (-1, null_mut());
         let mut at = None;
         unsafe {
@@ -1838,8 +1891,9 @@ impl Pdf {
             }
         }
         let mut doc = lopdf::Document::load_mem(&self.save()?)?;
-        if !crate::structure::recalc(&mut doc)? {
-            return Ok(false);
+        let (changed, said) = crate::structure::recalc(&mut doc, last, press)?;
+        if !changed {
+            return Ok((false, said));
         }
         let mut v = vec![];
         doc.save_to(&mut v)?;
@@ -1853,7 +1907,7 @@ impl Pdf {
                 }
             }
         }
-        Ok(true)
+        Ok((true, said))
     }
     /// (value changed, needs repaint) since the last call.
     pub fn form_poll(&mut self) -> (bool, bool) {
@@ -1909,12 +1963,10 @@ pub fn find_in(chars: &[Ch], what: &str) -> Vec<(usize, usize)> {
     v
 }
 
+/// Fails early, before anything is changed, if no font can draw this.
 fn check_chars(t: &str) -> Result<()> {
-    if let Some(c) = t.chars().find(|c| {
-        let n = *c as u32;
-        (0x590..0x1e00).contains(&n) || (0x2e80..0xfb00).contains(&n) || n >= 0xfb50
-    }) {
-        bail!("“{c}” is not supported yet. Pagewright can write Latin, Greek and Cyrillic text.");
+    for l in t.lines().filter(|l| l.chars().any(script::complex)) {
+        script::shape(l, &Style::default())?;
     }
     Ok(())
 }

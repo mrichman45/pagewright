@@ -264,6 +264,12 @@ pub struct DocView {
     pub poly: Option<(usize, Vec<Pt>, bool)>,
     /// Set when a date field was clicked
     pub ask_date: bool,
+    /// What the form's fields held when last worked out
+    answers: crate::structure::Values,
+    /// A form button's name and script, waiting to run
+    press: Option<(String, String)>,
+    /// Messages from the form's scripts
+    pub said: Vec<String>,
     top: (usize, f64),
     led: (usize, f64),
     /// How many copied pages are waiting to be pasted
@@ -316,7 +322,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -380,19 +386,36 @@ impl DocView {
         }
     }
     /// Bring calculated form fields up to date.
-    fn add_up(&mut self) {
+    fn add_up(&mut self) -> bool {
         let has = match self.calc {
             Some(c) => c,
             None => {
-                let c = self.pdf.save().ok().and_then(|v| lopdf::Document::load_mem(&v).ok()).is_some_and(|d| crate::structure::calculates(&d));
+                // As it was before the change that led here
+                let d = lopdf::Document::load_mem(&self.cur).ok();
+                let c = d.as_ref().is_some_and(crate::structure::calculates);
+                self.answers = d.filter(|_| c).map(|d| crate::structure::values(&d)).unwrap_or_default();
                 self.calc = Some(c);
                 c
             }
         };
-        if has && self.pdf.form_recalc().unwrap_or(false) {
+        if has || self.press.is_some() {
+            let press = self.press.take();
+            let r = self.pdf.form_recalc(&mut self.answers, press);
+            match r {
+                Ok((c, said)) => {
+                    self.said.extend(said);
+                    if !c { return false; }
+                }
+                Err(e) => {
+                    self.said.push(e.to_string());
+                    return false;
+                }
+            }
             self.stale.extend(self.tex.keys());
             self.thumbs.clear();
+            return true;
         }
+        false
     }
     pub fn data(&self) -> &Arc<Vec<u8>> {
         &self.cur
@@ -1302,6 +1325,7 @@ impl DocView {
                         let date = self.get_annots(i).iter().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).map(|a| a.index);
                         if let (Some(k), Ok(d)) = (date, lopdf::Document::load_mem(&self.cur)) {
                             self.ask_date = crate::structure::is_date(&d, i, k);
+                            self.press = crate::structure::button_js(&d, i, k);
                             if let Some(n) = crate::structure::empty_sign(&d, i, k) { out.push(Act::Certify(crate::cert::Spot::Field(n))); }
                         }
                         self.after_form(i);
@@ -1453,9 +1477,9 @@ impl DocView {
         }
     }
     fn after_form(&mut self, p: usize) {
-        let (c, d) = self.pdf.form_poll();
-        if c {
-            self.add_up();
+        let (mut c, d) = self.pdf.form_poll();
+        if c || self.press.is_some() {
+            c |= self.add_up();
         }
         self.form_changed |= c;
         self.dirty |= c;

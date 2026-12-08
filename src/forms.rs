@@ -113,6 +113,11 @@ pub fn csv_cell(s: &str) -> String {
 
 /// Put answers into fields by name. Returns names that the form doesn't have.
 pub fn fill(doc: &mut Document, v: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    let unknown = put(doc, v)?;
+    structure::recalc(doc, &mut Default::default(), None)?;
+    Ok(unknown)
+}
+pub fn put(doc: &mut Document, v: &BTreeMap<String, String>) -> Result<Vec<String>> {
     let all = structure::fields(doc);
     if all.is_empty() {
         bail!("That PDF has no form fields.");
@@ -138,7 +143,6 @@ pub fn fill(doc: &mut Document, v: &BTreeMap<String, String>) -> Result<Vec<Stri
         }
         doc.get_object_mut(f.id)?.as_dict_mut()?.set("V", Object::Name(chosen.unwrap_or(b"Off".to_vec())));
     }
-    structure::recalc(doc)?;
     Ok(unknown)
 }
 /// One row per file, one column per field.

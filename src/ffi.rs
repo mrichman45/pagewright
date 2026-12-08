@@ -168,6 +168,8 @@ api! {
     FPDFImageObj_GetRenderedBitmap(d: H, p: H, o: H) -> H;
     FPDFPageObj_CreateTextObj(d: H, f: H, size: c_float) -> H;
     FPDFText_SetText(o: H, t: *const u16) -> c_int;
+    FPDFText_LoadCidType2Font(d: H, data: *const u8, len: c_uint, says: *const c_char, map: *const u8, maplen: c_uint) -> H;
+    FPDFText_SetCharcodes(o: H, c: *const u32, n: usize) -> c_int;
     FPDFText_LoadFont(d: H, data: *const u8, len: c_uint, ty: c_int, cid: c_int) -> H;
     FPDFText_LoadStandardFont(d: H, name: *const c_char) -> H;
     FPDFTextObj_GetFont(o: H) -> H;
