@@ -155,6 +155,7 @@ api! {
     FPDFPageObj_SetLineJoin(o: H, j: c_int) -> c_int;
     FPDFPageObj_SetLineCap(o: H, j: c_int) -> c_int;
     FPDFPageObj_CreateNewPath(x: c_float, y: c_float) -> H;
+    FPDFPath_CountSegments(o: H) -> c_int;
     FPDFPath_LineTo(o: H, x: c_float, y: c_float) -> c_int;
     FPDFPath_BezierTo(o: H, x1: c_float, y1: c_float, x2: c_float, y2: c_float, x3: c_float, y3: c_float) -> c_int;
     FPDFPath_Close(o: H) -> c_int;
@@ -183,6 +184,7 @@ api! {
     FPDFText_GetUnicode(tp: H, i: c_int) -> c_uint;
     FPDFText_GetCharOrigin(tp: H, i: c_int, x: *mut c_double, y: *mut c_double) -> c_int;
     FPDFText_IsGenerated(tp: H, i: c_int) -> c_int;
+    FPDFText_GetCharBox(t: H, i: c_int, l: *mut c_double, r: *mut c_double, b: *mut c_double, top: *mut c_double) -> c_int;
     FPDFText_GetLooseCharBox(tp: H, i: c_int, r: *mut RectF) -> c_int;
     FPDFText_GetTextObject(tp: H, i: c_int) -> H;
     FPDFBookmark_GetFirstChild(d: H, b: H) -> H;

@@ -654,7 +654,7 @@ fn stream(doc: &Document, id: ObjectId) -> Result<Vec<u8>> {
     Ok(if s.dict.has(b"Filter") { s.decompressed_content()? } else { s.content.clone() })
 }
 /// A page's resources, which it may inherit or share with other pages.
-fn resources(doc: &Document, page: ObjectId) -> Result<Dictionary> {
+pub fn resources(doc: &Document, page: ObjectId) -> Result<Dictionary> {
     let mut cur = Some(page);
     for _ in 0..32 {
         let Some(c) = cur else { break };
@@ -665,6 +665,92 @@ fn resources(doc: &Document, page: ObjectId) -> Result<Dictionary> {
         cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
     }
     Ok(Dictionary::new())
+}
+/// Draw on top of a page, in plain page space.
+pub fn over(doc: &mut Document, page: ObjectId, body: Vec<u8>) -> Result<()> {
+    let p = Page::read(doc, page)?;
+    let open = b"q ".repeat((1 - p.min_depth) as usize);
+    let close = [b"\n".to_vec(), b" Q".repeat((1 - p.min_depth + p.depth).max(0) as usize), b"\n".to_vec(), body].concat();
+    let mut list: Vec<Object> = vec![doc.add_object(Stream::new(Dictionary::new(), open)).into()];
+    list.extend(doc.get_page_contents(page).into_iter().map(Object::Reference));
+    list.push(doc.add_object(Stream::new(Dictionary::new(), close)).into());
+    doc.get_object_mut(page)?.as_dict_mut()?.set("Contents", list);
+    Ok(())
+}
+/// Take hidden copies of words out of a page: "actual text" notes inside its instructions.
+pub fn scrub(doc: &mut Document, page: ObjectId) -> Result<()> {
+    let p = Page::read(doc, page)?;
+    let s = &p.src;
+    let mut edits: Vec<Range<usize>> = vec![];
+    let mut last = 0..0;
+    let pics: Vec<Range<usize>> = p.images.clone();
+    let mut i = 0;
+    loop {
+        i = skip(s, i);
+        // Binary picture data is not instructions.
+        if let Some(r) = pics.iter().find(|r| r.start == i && s[i..].starts_with(b"BI")) {
+            i = r.end;
+            continue;
+        }
+        if i >= s.len() {
+            break;
+        }
+        let e = object_end(s, i).ok_or_else(|| anyhow!("damaged"))?;
+        if matches!(&s[i..e], b"BDC" | b"DP") && s[last.start] == b'<' && !s[last.clone()].windows(8).any(|w| w == b"/PWLayer") {
+            edits.push(last.start..e);
+        }
+        last = i..e;
+        i = e;
+    }
+    let (mut out, mut k) = (vec![], 0);
+    for r in edits {
+        out.extend(&s[k..r.start]);
+        out.extend(if s[..r.end].ends_with(b"DP") { &b" MP"[..] } else { b" BMC" });
+        k = r.end;
+    }
+    out.extend(&s[k..]);
+    let mut res = resources(doc, page)?;
+    if let Ok(Object::Dictionary(mut props)) = res.get(b"Properties").and_then(|p| doc.dereference(p)).map(|p| p.1.clone()) {
+        for (_, v) in props.iter_mut() {
+            if let Ok((_, Object::Dictionary(d))) = doc.dereference(v) {
+                // Layers keep working; anything else may quote the page.
+                if !d.get(b"Type").and_then(|t| t.as_name()).is_ok_and(|t| t == b"OCG" || t == b"OCMD") {
+                    *v = Dictionary::new().into();
+                }
+            }
+        }
+        res.set("Properties", props);
+    }
+    let id = doc.add_object(Stream::new(Dictionary::new(), out));
+    let d = doc.get_object_mut(page)?.as_dict_mut()?;
+    d.set("Contents", id);
+    d.set("Resources", res);
+    Ok(())
+}
+/// Give every page only the pictures it draws. Otherwise a replaced one stays in the file.
+pub fn drop_unused(doc: &mut Document) {
+    let ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    for id in &ids {
+        let (Ok(mut res), Ok(p)) = (resources(doc, *id), Page::read(doc, *id)) else { continue };
+        if let Ok(Object::Dictionary(x)) = res.get(b"XObject").and_then(|x| doc.dereference(x)).map(|x| x.1.clone()) {
+            let used: HashSet<Vec<u8>> = p.src.split(|c| *c == b'/').skip(1).map(|w| w[..w.iter().position(|c| ws(*c) || delim(*c)).unwrap_or(w.len())].to_vec()).collect();
+            let mut keep = Dictionary::new();
+            // Names may be written with #20 style escapes; leave those alone.
+            let odd = used.iter().any(|u| u.contains(&b'#'));
+            x.iter().filter(|(k, _)| odd || used.contains(*k)).for_each(|(k, v)| keep.set(k.clone(), v.clone()));
+            res.set("XObject", keep);
+        }
+        if let Ok(d) = doc.get_object_mut(*id).and_then(|d| d.as_dict_mut()) {
+            d.set("Resources", res);
+        }
+    }
+    for o in doc.objects.values_mut() {
+        if let Ok(d) = o.as_dict_mut() {
+            if d.get(b"Type").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Pages") {
+                d.remove(b"Resources");
+            }
+        }
+    }
 }
 /// Name a new resource on this page only.
 pub fn own_resource(doc: &mut Document, page: ObjectId, class: &str, name: &str, id: ObjectId) -> Result<()> {

@@ -148,7 +148,8 @@ fn redaction_really_removes() {
     let _g = lock();
     let mut p = basic();
     let r = text_item(&p, 2, "Secret").0.rect;
-    let out = surgery::redact(&mut p, &BTreeMap::from([(2usize, vec![r])])).unwrap();
+    let (out, hard) = surgery::redact(&mut p, &BTreeMap::from([(2usize, vec![r])]), true).unwrap();
+    assert_eq!(hard, 1);
     let d = lopdf::Document::load_mem(&out).unwrap();
     let mut all = format!("{:?}", d.trailer);
     for o in d.objects.values() {
@@ -712,5 +713,79 @@ fn pages_flip_and_flip_back() {
             p.flip(&all, side).unwrap();
             for i in &all { assert!(near(&before[*i], &p.render(*i, 1., true, false).unwrap()) < 40, "{f} {i} back"); }
         }
+    }
+}
+
+fn everything(out: &[u8]) -> String {
+    let d = lopdf::Document::load_mem(out).unwrap();
+    d.objects.values().map(|o| match o {
+        lopdf::Object::Stream(s) => format!("{:?}{}", s.dict, String::from_utf8_lossy(&s.decompressed_content().unwrap_or(s.content.clone()))),
+        o => format!("{o:?}"),
+    }).collect::<String>() + &format!("{:?}", d.trailer)
+}
+#[test]
+fn redaction_keeps_other_text() {
+    let _g = lock();
+    let mut p = basic();
+    // Only the number in the middle of "Secret SSN 123-45-6789 here"
+    let c = p.chars(2).unwrap();
+    let (a, n) = find_in(&c, "123-45-6789")[0];
+    let r = c[a..a + n].iter().fold(c[a].r, |r, x| r.union(&x.r)).grow(0.3);
+    let before = p.render(2, 2., false, false).unwrap();
+    let (out, hard) = surgery::redact(&mut p, &BTreeMap::from([(2usize, vec![r])]), false).unwrap();
+    assert_eq!(hard, 0);
+    let all = everything(&out);
+    assert!(!all.contains("123-45") && !all.contains("6789"));
+    let q = Pdf::load(Arc::new(out), None).unwrap();
+    let t = q.text(2).unwrap();
+    assert!(t.contains("Secret SSN") && t.contains("here") && t.contains("Public line") && !t.contains("123"), "{t}");
+    assert!(ink(&q, 2, r) as f64 > (r.w() * 2.).floor() * (r.h() * 2.).floor() * 0.95);
+    let after = q.render(2, 2., false, false).unwrap();
+    let moved = before.enumerate_pixels().filter(|(x, y, a)| a[0].abs_diff(after.get_pixel(*x, *y)[0]) > 60 && !r.grow(1.).contains(pt(*x as f64 / 2., *y as f64 / 2.))).count();
+    assert!(moved < 30, "{moved}");
+    // The form answer elsewhere on the page survives; a mark over it removes it.
+    assert!(all.contains("Hidden Person"));
+    let field = Rect::new(60., 792. - 425., 280., 792. - 400.);
+    let (out, _) = surgery::redact(&mut basic(), &BTreeMap::from([(2usize, vec![field])]), false).unwrap();
+    assert!(!everything(&out).contains("Hidden Person") && everything(&out).contains("123-45"));
+}
+#[test]
+fn redaction_paints_into_pictures() {
+    let _g = lock();
+    let mut p = Pdf::new().unwrap();
+    p.insert_blank(0, 300., 300.).unwrap();
+    let img = image::RgbaImage::from_pixel(100, 100, image::Rgba([250, 40, 40, 255]));
+    p.add_image(0, &img, None, &Rect::new(50., 50., 250., 250.)).unwrap();
+    let (out, hard) = surgery::redact(&mut p, &BTreeMap::from([(0usize, vec![Rect::new(100., 100., 150., 150.)])]), false).unwrap();
+    assert_eq!(hard, 0);
+    let mut q = Pdf::load(Arc::new(out.clone()), None).unwrap();
+    let it = q.items(0).unwrap().into_iter().find(|i| i.kind == ItemKind::Image).unwrap();
+    let pic = q.item_image(0, &it).unwrap();
+    assert!(pic.get_pixel(35, 35)[0] == 0 && pic.get_pixel(60, 60)[0] > 200 && pic.get_pixel(10, 35)[0] > 200);
+    // The untouched original is gone from the file.
+    let n = lopdf::Document::load_mem(&out).unwrap().objects.values().filter(|o| o.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Image"))).count();
+    assert_eq!(n, 1);
+    q.rotate(&[0], 1).unwrap();
+    let (out, hard) = surgery::redact(&mut q, &BTreeMap::from([(0usize, vec![Rect::new(50., 50., 80., 80.)])]), false).unwrap();
+    let q = Pdf::load(Arc::new(out), None).unwrap();
+    assert!(hard == 0 && q.render(0, 1., false, false).unwrap().get_pixel(60, 60)[0] < 5);
+}
+/// Marks a band across the middle of every page and leaves the results for an outside check.
+#[test]
+#[ignore]
+fn corpus_redact() {
+    let _g = lock();
+    for f in std::fs::read_dir(std::env::var("PAGEWRIGHT_CORPUS").unwrap()).unwrap().map(|f| f.unwrap().path()) {
+        let Ok(mut p) = Pdf::open(&f, None) else { continue };
+        let mut areas = BTreeMap::new();
+        for i in 0..p.page_count().min(4) {
+            let c: Vec<Ch> = p.chars(i).unwrap().into_iter().filter(|c| c.c.is_alphanumeric()).collect();
+            if let Some(m) = c.get(c.len() / 2) { areas.insert(i, vec![Rect::new(m.r.x0 - 1., m.r.y0, m.r.x0 + 60., m.r.y1)]); }
+        }
+        if areas.is_empty() { continue; }
+        let (out, hard) = surgery::redact(&mut p, &areas, false).unwrap();
+        let n = f.file_stem().unwrap().to_string_lossy().into_owned();
+        std::fs::write(format!("/tmp/red/{n}.pdf"), out).unwrap();
+        println!("R {n} {hard}/{} {}", areas.len(), areas.iter().map(|(i, r)| format!("{i}:{:.2},{:.2},{:.2},{:.2}", r[0].x0, r[0].y0, r[0].x1, r[0].y1)).collect::<Vec<_>>().join(" "));
     }
 }

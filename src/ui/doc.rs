@@ -233,6 +233,8 @@ pub struct DocView {
     pub page_drag: Option<usize>,
     /// The thumbnails were used last, so Delete means the picked pages
     pub on_thumbs: bool,
+    /// Pages the last redaction had to turn into pictures
+    pub hard: usize,
     /// How many copied pages are waiting to be pasted
     pub pasteable: usize,
     /// Number of pages from another PDF being dragged in
@@ -283,7 +285,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -448,8 +450,9 @@ impl DocView {
         }
         self.settle();
         let areas = std::mem::take(&mut self.redactions);
-        match surgery::redact(&mut self.pdf, &areas) {
-            Ok(v) => {
+        match surgery::redact(&mut self.pdf, &areas, false) {
+            Ok((v, hard)) => {
+                self.hard = hard;
                 let v = Arc::new(v);
                 self.push(v.clone());
                 self.load(v)

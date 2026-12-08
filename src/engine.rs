@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 #[path = "para.rs"]
 mod para;
+#[path = "redact.rs"]
+mod redact;
 pub use para::Para;
 
 pub type Rgb = [u8; 3];

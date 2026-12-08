@@ -317,11 +317,26 @@ pub fn compress(data: &[u8], p: Preset, longest_page_pt: f64, progress: &mut dyn
 /// Permanently remove everything under `areas`. Each affected page becomes a picture of
 /// itself with black boxes, and the original text, images, comments and field values
 /// for that page are deleted from the file.
-pub fn redact(src: &mut Pdf, areas: &BTreeMap<usize, Vec<Rect>>) -> Result<Vec<u8>> {
+pub fn redact(src: &mut Pdf, areas: &BTreeMap<usize, Vec<Rect>>, pictures: bool) -> Result<(Vec<u8>, usize)> {
     const DPI: f64 = 200.0;
+    let mut work = Pdf::load(Arc::new(src.save()?), None)?;
+    let mut hard = BTreeMap::new();
+    for (i, rects) in areas.iter().filter(|a| !a.1.is_empty()) {
+        // Work on a copy, so a half-done page never counts.
+        let mut t = Pdf::load(Arc::new(work.save()?), None)?;
+        match if pictures { Err(anyhow!("asked for")) } else { t.cut_out(*i, rects) } {
+            Ok(()) => work = t,
+            Err(_e) => {
+                #[cfg(test)]
+                println!("picture page {i}: {_e}");
+                hard.insert(*i, rects.clone());
+            }
+        }
+    }
+    let src = &mut work;
     src.enable_form();
     let mut pics = vec![];
-    for (i, rects) in areas.iter().filter(|a| !a.1.is_empty()) {
+    for (i, rects) in &hard {
         let mut img = src.render_rgb(*i, DPI)?;
         let k = DPI / 72.0;
         for r in rects {
@@ -367,6 +382,25 @@ pub fn redact(src: &mut Pdf, areas: &BTreeMap<usize, Vec<Rect>>) -> Result<Vec<u
             "Rotate" => 0, "Contents" => c, "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => im } }
         }));
     }
+    kill_annots(&mut doc, dead.into_iter().collect());
+    for o in doc.objects.values_mut() {
+        if let Object::Dictionary(d) = o {
+            // XFA forms duplicate every field value; tagged structure can duplicate page text.
+            for k in [&b"XFA"[..], b"StructTreeRoot", b"MarkInfo"] {
+                d.remove(k);
+            }
+            if let Ok(Object::Dictionary(f)) = d.get_mut(b"AcroForm") {
+                f.remove(b"XFA");
+            }
+        }
+    }
+    crate::content::drop_unused(&mut doc);
+    doc.prune_objects();
+    doc.compress();
+    Ok((store(doc)?, hard.len()))
+}
+/// Remove these comments and fields, with every answer and drawing they hold.
+pub fn kill_annots(doc: &mut Document, dead: BTreeSet<ObjectId>) {
     for id in &dead {
         let mut cur = Some(*id);
         for _ in 0..16 {
@@ -394,18 +428,11 @@ pub fn redact(src: &mut Pdf, areas: &BTreeMap<usize, Vec<Rect>>) -> Result<Vec<u
                     a.retain(|x| !gone(x));
                 }
             }
-            // XFA forms duplicate every field value; tagged structure can duplicate page text.
-            d.remove(b"XFA");
-            d.remove(b"StructTreeRoot");
-            d.remove(b"MarkInfo");
         }
     }
     for id in &dead {
         doc.objects.remove(id);
     }
-    doc.prune_objects();
-    doc.compress();
-    store(doc)
 }
 
 pub fn flate(d: &[u8]) -> Result<Vec<u8>> {
@@ -423,8 +450,8 @@ pub fn picture(doc: &mut Document, img: &image::RgbaImage, jpg: Option<&[u8]>) -
         // Re-encoding keeps odd colour models and camera rotation out of the file.
         return Ok(doc.add_object(Stream::new(base(w, h, "DeviceRGB", "DCTDecode"), jpeg(&DynamicImage::ImageRgb8(rgb), 93)?)));
     }
-    let flat = flate(rgb.as_raw())?;
-    let mut s = Stream::new(base(w, h, "DeviceRGB", "FlateDecode"), flat);
+    let gray = rgb.pixels().all(|p| p[0] == p[1] && p[1] == p[2]);
+    let mut s = if gray { Stream::new(base(w, h, "DeviceGray", "FlateDecode"), flate(&rgb.pixels().map(|p| p[0]).collect::<Vec<_>>())?) } else { Stream::new(base(w, h, "DeviceRGB", "FlateDecode"), flate(rgb.as_raw())?) };
     if s.content.len() > 1_000_000 {
         let j = jpeg(&DynamicImage::ImageRgb8(rgb), 93)?;
         if j.len() * 3 < s.content.len() {
