@@ -1067,7 +1067,7 @@ pub fn own_resource(doc: &mut Document, page: ObjectId, class: &str, name: &str,
 }
 /// Remove every layer of this kind that Pagewright added, with the fonts only it used.
 pub fn strip(doc: &mut Document, kind: &str) -> Result<bool> {
-    let find = |h: &[u8], n: &[u8], from: usize| h.get(from..).and_then(|h| h.windows(n.len()).position(|w| w == n)).map(|p| p + from);
+    let find = |h: &[u8], n: &[u8], from: usize| h.get(from..).and_then(|h| memchr::memmem::find(h, n)).map(|p| p + from);
     let start = layer_start(kind);
     let names = |b: &[u8]| -> HashSet<Vec<u8>> { b.split(|c| *c == b'/').skip(1).map(|w| w[..w.iter().position(|c| !c.is_ascii_alphanumeric()).unwrap_or(w.len())].to_vec()).filter(|w| w.starts_with(b"Pw")).collect() };
     let mut had = false;

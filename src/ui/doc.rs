@@ -485,6 +485,7 @@ impl DocView {
         if self.read_only {
             anyhow::bail!(ERR_RESTRICTED);
         }
+        if crate::busy::now().0.is_empty() { crate::busy::say("Updating the PDF"); }
         self.settle();
         self.calc = None;
         let marks = self.outline.len();
@@ -532,6 +533,7 @@ impl DocView {
         self.typing = None;
         self.settle();
         let Some(d) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return };
+        crate::busy::say(if back { "Undoing" } else { "Redoing" });
         let old = self.past.keep(&self.cur);
         if self.load(Arc::new(d.bytes())).is_ok() {
             if back { self.redo.push(old) } else { self.undo.push(old) }

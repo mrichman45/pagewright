@@ -54,6 +54,7 @@ docxide-pdf = { version = "=0.23.0", default-features = false }
 office2pdf = { version = "=0.11.1", default-features = false }
 calamine = "0.40"
 memmap2 = "0.9"
+memchr = "2"
 html5ever = "0.39"
 markup5ever_rcdom = "0.39"
 

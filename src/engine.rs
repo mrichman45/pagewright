@@ -646,6 +646,7 @@ impl Pdf {
             f(self, &layer, k, *i, &self.view_matrix(*i)?.inv())?;
             layer.close_pages();
             self.trim_pages(16);
+            crate::busy::at(0.5 * k as f64 / pages.len() as f64);
         }
         let mut doc = lopdf::Document::load_mem(&self.save()?)?;
         let pairs: Vec<(usize, usize)> = pages.iter().copied().zip(0..).collect();
@@ -726,6 +727,7 @@ impl Pdf {
             };
             pairs.push((*i, k));
             self.trim_pages(16);
+            crate::busy::at(0.6 * pairs.len() as f64 / self.page_count().max(1) as f64);
         }
         let mut doc = lopdf::Document::load_mem(&self.save()?)?;
         content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind, kind)?;

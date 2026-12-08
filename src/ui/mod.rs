@@ -1,3 +1,4 @@
+mod brain;
 mod doc;
 mod drops;
 mod home;
@@ -208,6 +209,8 @@ enum Piece {
 }
 #[derive(Clone)]
 enum Goal {
+    /// Look for headers made by other programs
+    Found(u64, usize),
     /// This version of this document went to this file
     Save(u64, usize, PathBuf),
     /// These files went into this document (at this version) before this page
@@ -232,6 +235,12 @@ struct Work {
 }
 /// Header, page numbers or watermark for the open document, shown live.
 struct Panel {
+    /// Those Pagewright put there, and the one being worked on
+    mine: Vec<(String, std::collections::BTreeMap<String, String>)>,
+    slot: String,
+    looking: bool,
+    /// Already on screen; the preview comes after that
+    seen: u8,
     /// Headers and footers from other programs, and whether each is ticked
     found: Vec<(crate::engine::margins::Found, bool)>,
     doc: u64,
@@ -310,7 +319,7 @@ fn viewport() -> Result<egui::ViewportBuilder, String> {
 
 pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
     let opts = eframe::NativeOptions { viewport: viewport()?, ..Default::default() };
-    eframe::run_native("pagewright", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, files, drops::Drops::new(&cc.egui_ctx, cc)))))).map_err(|e| format!("Could not open a window: {e}"))
+    eframe::run_native("pagewright", opts, Box::new(move |cc| Ok(Box::new(brain::Host::new(cc, files)?)))).map_err(|e| format!("Could not open a window: {e}"))
 }
 /// Same window without any graphics driver.
 pub fn run_software(files: Vec<PathBuf>) -> Result<(), String> {
@@ -318,12 +327,12 @@ pub fn run_software(files: Vec<PathBuf>) -> Result<(), String> {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, files: Vec<PathBuf>, drops: drops::Drops) -> App {
+    fn new(ctx: &egui::Context, files: Vec<PathBuf>, drops: drops::Drops, dark: bool) -> App {
         theme::fonts(ctx);
         // Ctrl +/- zooms the page, not the whole interface.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let cfg = Config::load();
-        let dark = cfg.dark.unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Dark));
+        let dark = cfg.dark.unwrap_or(dark);
         theme::apply(ctx, dark);
         let (tx, rx) = mpsc::channel();
         let signature = image::open(cfg_dir().join("signature.png")).ok().map(|i| { let img = i.to_rgba8(); Armed { tex: to_tex(ctx, "sig", &img), img, jpeg: None } });
@@ -603,6 +612,7 @@ impl App {
                     let w = self.work.remove(k);
                     crate::history::give_back();
                     let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("{} stopped unexpectedly.", w.what)));
+                    if let (Goal::Found(..), Err(_)) = (&w.goal, &r) { if let Some(p) = &mut self.panel { p.looking = false; } continue; }
                     if let (Goal::Save(..), Err(e)) = (&w.goal, &r) {
                         (self.after_save, self.quitting) = (None, false);
                         if e.to_string() == tools::CANCELED { self.say("Saving canceled. The file on your disk is unchanged."); } else { self.fail(cli::explain(e)); }
@@ -624,6 +634,14 @@ impl App {
             }
         };
         match goal {
+            Goal::Found(id, version) => {
+                let now = self.by_id(id).map(|d| d.version());
+                let Some(p) = self.panel.as_mut().filter(|p| p.doc == id) else { return };
+                p.looking = false;
+                // Changed meanwhile: have another look.
+                if now != Some(version) { p.looking = true; return self.find_margins(id); }
+                p.found = pieces.first().and_then(|x| match &x.1 { Piece::Done(_, n) => serde_json::from_str::<Vec<crate::engine::margins::Found>>(n.first()?).ok(), _ => None }).unwrap_or_default().into_iter().map(|f| (f, true)).collect();
+            }
             Goal::Save(id, version, path) => self.saved(id, version, path),
             Goal::Put(id, version, files, at) => {
                 let Some(Piece::Done(v, notes)) = pieces.into_iter().next().map(|p| p.1) else { return };
@@ -752,12 +770,13 @@ impl App {
         self.check(typed);
         let mut t = ToolPage::new(tools::find(id).unwrap());
         t.count = Some(count);
-        let old = tools::recall_layer(&data, id);
-        if let Some(o) = &old { t.opts.extend(o.clone()); }
+        let mine = tools::layers(&data, id);
+        let slot = mine.first().map(|m| m.0.clone()).unwrap_or(id.into());
+        if let Some(o) = mine.first() { t.opts.extend(o.1.clone()); }
         if self.tab == Tab::Pages { self.tab = Tab::Edit; }
         self.close_panel();
         self.mode = Mode::Select;
-        self.panel = Some(Panel { found: vec![], doc, t, had: old.is_some(), key: (0, String::new()), problem: None });
+        self.panel = Some(Panel { had: !mine.is_empty(), mine, slot, looking: false, seen: 0, found: vec![], doc, t, key: (0, String::new()), problem: None });
     }
     fn close_panel(&mut self) {
         if let Some(p) = self.panel.take() { if let Some(d) = self.by_id(p.doc) { d.set_ghost(None); } }
@@ -768,6 +787,7 @@ impl App {
         let id = p.t.tool.id;
         let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
         let (mut want, mut strip, mut take) = (None, false, false);
+        let mut go_to = None;
         egui::SidePanel::right("layer").resizable(false).exact_width(390.).show(ctx, |ui| {
             ui.add_space(8.);
             ui.horizontal(|ui| {
@@ -775,6 +795,19 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
             });
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if !p.mine.is_empty() {
+                    ui.label(RichText::new("In this PDF").font(theme::semibold(14.)));
+                    ui.horizontal_wrapped(|ui| {
+                        for (n, (slot, o)) in p.mine.iter().enumerate() {
+                            let words = ["tl", "tc", "tr", "bl", "bc", "br", "text", "format"].iter().filter_map(|k| o.get(*k)).find(|v| !v.trim().is_empty()).map(|v| short(v, 24));
+                            if ui.selectable_label(p.slot == *slot, words.unwrap_or(format!("Number {}", n + 1))).clicked() && p.slot != *slot { go_to = Some((slot.clone(), o.clone())); }
+                        }
+                        let new = !p.mine.iter().any(|m| m.0 == p.slot);
+                        if ui.selectable_label(new, format!("{}  Add another", ic::PLUS)).clicked() && !new { go_to = Some((tools::free_slot(id, &p.mine), tools::defaults(p.t.tool))); }
+                    });
+                    ui.add_space(8.);
+                }
+                if p.looking { ui.horizontal(|ui| { ui.add(egui::Spinner::new().size(14.)); ui.label(RichText::new("Looking for one made by another program…").size(12.5).color(theme::muted(ui))); }); }
                 if !p.found.is_empty() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -808,13 +841,19 @@ impl App {
                 });
                 ui.add_space(6.);
                 if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); }
-                ui.label(RichText::new(if p.had { "This PDF already has one from Pagewright. Update replaces it." } else { "The page shows how it will look. Undo takes it off again." }).size(12.5).color(theme::muted(ui)));
+                ui.label(RichText::new(if p.had { "Update changes the one picked above. Add another puts in a new one next to it." } else { "The page shows how it will look. Undo takes it off again." }).size(12.5).color(theme::muted(ui)));
             });
         });
         p.t.range_box(ctx);
+        if let Some((slot, o)) = go_to {
+            p.t.opts.extend(o);
+            (p.slot, p.key.0) = (slot, 0);
+        }
+        let mut look = false;
         let pick: Vec<(bool, String)> = p.found.iter().filter(|f| f.1 && (!take || f.0.text.is_some())).map(|f| (f.0.top, f.0.key.clone())).collect();
         if take {
-            for k in ["tl", "tc", "tr", "bl", "bc", "br"] { if !p.had { p.t.opts.insert(k.into(), String::new()); } }
+            if p.had { (p.slot, p.had, p.key.0) = (tools::free_slot(id, &p.mine), false, 0); }
+            for k in ["tl", "tc", "tr", "bl", "bc", "br"] { p.t.opts.insert(k.into(), String::new()); }
             let words: Vec<_> = p.found.iter().filter(|f| f.1 && f.0.text.is_some()).map(|f| f.0.clone()).collect();
             for f in &words {
                 let b = p.t.opts.entry(format!("{}{}", if f.top { 't' } else { 'b' }, f.side)).or_default();
@@ -822,27 +861,33 @@ impl App {
                 b.push_str(&f.code);
                 if f.code.contains("{n}") { p.t.opts.insert("first".into(), f.first.to_string()); }
             }
-            if let Some(s) = words.iter().find_map(|f| f.style) {
-                p.t.opts.insert("font".into(), crate::fonts::name(s.family).into());
-                p.t.opts.insert("size".into(), format!("{}", (s.size * 2.).round() / 2.));
-                p.t.opts.insert("color".into(), format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]));
-                p.t.opts.insert("look".into(), match (s.bold, s.italic) { (true, true) => "bolditalic", (true, _) => "bold", (_, true) => "italic", _ => "regular" }.into());
+            if let Some((font, size, color, bold, italic)) = words.iter().find_map(|f| f.style.clone()) {
+                p.t.opts.insert("font".into(), font);
+                p.t.opts.insert("size".into(), format!("{}", (size * 2.).round() / 2.));
+                p.t.opts.insert("color".into(), format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]));
+                p.t.opts.insert("look".into(), match (bold, italic) { (true, true) => "bolditalic", (true, _) => "bold", (_, true) => "italic", _ => "regular" }.into());
             }
         }
         let opts = p.t.opts.clone();
         if let Some(d) = self.by_id(p.doc) {
             let v = d.version();
             let key = (v, format!("{opts:?}{}", crate::fonts::ready().len()));
-            if key != p.key {
+            // Boxes are measured first and only then drawn.
+            if p.seen < 3 {
+                p.seen += 1;
+                ctx.request_repaint();
+            } else if key != p.key {
+                crate::busy::say("Preparing the preview");
                 let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let fresh = v != p.key.0;
                 let mut g = d.ghost.take().unwrap_or_default();
                 if fresh {
                     g.base = None;
-                    p.had = tools::recall_layer(d.data(), id).is_some();
-                    if id == "header" && !d.read_only { p.found = d.pdf.margins().unwrap_or_default().into_iter().map(|f| (f, true)).collect(); }
+                    p.mine = tools::layers(d.data(), id);
+                    p.had = p.mine.iter().any(|m| m.0 == p.slot);
+                    look = id == "header" && !d.read_only;
                     if p.had {
-                        g.base = Pdf::load(d.data().clone(), None).ok().and_then(|mut b| { b.remove_layer(id).ok()?; b.enable_form(); Some(b) });
+                        g.base = Pdf::load(d.data().clone(), None).ok().and_then(|mut b| { b.remove_layer(&p.slot).ok()?; b.enable_form(); Some(b) });
                     }
                 }
                 g.tex.clear();
@@ -859,13 +904,15 @@ impl App {
                 ctx.request_repaint();
             }
             if go || off {
+                crate::busy::say(format!("{} {}", if off { "Removing" } else if p.had { "Updating" } else { "Adding" }, p.t.tool.name.to_lowercase()));
                 let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                let r = d.op(None, |x| tools::set_layer(x, id, &name, if off { None } else { Some(&opts) }));
+                let r = d.op(None, |x| tools::set_layer(x, &p.slot, &name, if off { None } else { Some(&opts) }));
                 close = r.is_ok();
                 let word = p.t.tool.name;
                 if self.check(r).is_some() { self.say(if off { format!("{word} removed.") } else { format!("{word} {}. Save when you’re ready.", if p.had { "updated" } else { "added" }) }); }
             }
         }
+        if look && !p.looking { p.looking = true; self.find_margins(p.doc); }
         if let Some(f) = fail { self.fail(f); }
         self.panel = Some(p);
         if let Some(w) = want { self.pick(w); }
@@ -876,6 +923,17 @@ impl App {
             self.run_here(&t);
             if take { self.say("Edit the boxes on the right, then press Add to this PDF."); }
         }
+    }
+    /// In the background: big documents take a moment.
+    fn find_margins(&mut self, id: u64) {
+        let Some(d) = self.by_id(id) else { return };
+        let (version, data) = (d.version(), d.data().clone());
+        self.background("Looking for headers".into(), Goal::Found(id, version), move |dir, tick| {
+            let f = dir.join("This PDF.pdf");
+            std::fs::write(&f, &**data)?;
+            let (_, notes) = home::run_job(cli::Job { tool: "findheader".into(), files: vec![f], out: None, opts: Default::default() }, tick)?;
+            Ok(vec![(String::new(), Piece::Done(vec![], notes))])
+        });
     }
     fn open_spell(&mut self) {
         crate::spell::ready();
@@ -1027,6 +1085,7 @@ impl App {
     }
     pub fn open_path(&mut self, path: PathBuf, password: Option<String>) {
         let path = std::path::absolute(&path).unwrap_or(path);
+        crate::busy::say(format!("Opening {}", short(&path.file_name().unwrap_or_default().to_string_lossy(), 40)));
         if path.is_file() && (tools::OFFICE_EXT.contains(&ext(&path).as_str()) || tools::IMG_EXT.contains(&ext(&path).as_str())) {
             self.after_open = None;
             return self.bring(vec![path], Goal::Open);
@@ -2576,9 +2635,10 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
         if let Some(n) = close { self.toasts.remove(n); }
         let now = self.ctx.input(|i| i.time);
         let mut stop = None;
-        if self.work.iter().any(|w| now - w.since > 0.3) {
+        let quiet = |w: &Work| matches!(w.goal, Goal::Found(..)) || now - w.since <= 0.3;
+        if self.work.iter().any(|w| !quiet(w)) {
             egui::Area::new("work".into()).anchor(egui::Align2::CENTER_BOTTOM, vec2(0., -150.)).order(egui::Order::Tooltip).show(&self.ctx, |ui| {
-                for (n, w) in self.work.iter_mut().enumerate().filter(|w| now - w.1.since > 0.3) {
+                for (n, w) in self.work.iter_mut().enumerate().filter(|w| !quiet(w.1)) {
                     let (at, what) = w.tick.at.lock().unwrap().clone();
                     // Some steps can't say how far they are, so the bar creeps on and never goes back.
                     let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
@@ -2620,11 +2680,8 @@ fn big(ui: &mut Ui, glyph: &str, label: &str, on: bool, enabled: bool) -> bool {
     enabled && resp.clicked()
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.frame(ctx);
-    }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+impl App {
+    fn exit(&mut self) {
         // Don't leave pages of someone's document lying about.
         let now = std::fs::metadata(Self::shared()).and_then(|m| m.modified()).ok();
         if self.copied_mine && now == self.copied_at { let _ = std::fs::remove_dir_all(Self::shared().parent().unwrap()); }

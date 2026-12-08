@@ -418,6 +418,12 @@ fn insert(files: &[PathBuf], at: usize, out: &Path, emit: &mut dyn FnMut(Event))
 }
 
 pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String, String>, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    if id == "findheader" {
+        crate::fonts::load();
+        let f = Pdf::open(inputs.first().ok_or_else(|| anyhow!("Add a file first."))?, None)?.margins()?;
+        emit(Event::Note(serde_json::to_string(&f)?));
+        return Ok(());
+    }
     if id == "insert" {
         return insert(inputs, o.get("at").and_then(|a| a.parse().ok()).unwrap_or(usize::MAX), out.unwrap_or(Path::new(".")), emit);
     }
@@ -845,8 +851,9 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "watermark" | "number" | "header" | "logo" => {
                     let l = labels(id, &d, &opts, &name, &mut bates)?;
-                    d.add_labels(&l, get("layer") == "under", Some(id))?;
-                    remember_layer(&mut d, id, Some(&opts))?;
+                    let slot = free_slot(id, &layers(&d.save()?, id));
+                    d.add_labels(&l, get("layer") == "under", Some(&slot))?;
+                    remember_layer(&mut d, &slot, Some(&opts))?;
                     done.push((format!("{name} {}", match id { "watermark" => "watermarked", "number" => "numbered", "logo" => "with picture", _ => "headed" }), "pdf", d.save()?));
                 }
                 "pdfa" => {
@@ -940,7 +947,8 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     let only: Option<Vec<(bool, String)>> = o.get("only").and_then(|s| serde_json::from_str(s).ok());
                     let mut ours = false;
                     if only.is_none() && which == "both" {
-                        for k in ["header", "number"] { if d.remove_layer(k)? { remember_layer(&mut d, k, None)?; ours = true; } }
+                        let data = d.save()?;
+                        for k in ["header", "number"].iter().flat_map(|k| layers(&data, k)) { if d.remove_layer(&k.0)? { remember_layer(&mut d, &k.0, None)?; ours = true; } }
                     }
                     let (n, left) = d.strip_margins(&|top, key| (which == "both" || top == (which == "top")) && only.as_ref().is_none_or(|o| key == " " || o.iter().any(|x| x.0 == top && x.1 == key)), &mut step)?;
                     if left > 0 { notes.push(format!("{left} page{} could not be changed without altering the rest of the page, so {} left as before.", if left == 1 { "" } else { "s" }, if left == 1 { "it was" } else { "they were" })); }
@@ -1065,7 +1073,7 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
 const LAYERS: &str = "PagewrightLayers";
 /// Keep the settings in the PDF, so that Update can start from them.
 pub fn remember_layer(d: &mut Pdf, id: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
-    let keep = o.map(|o| serde_json::to_string(&o.iter().filter(|x| find(id).is_some_and(|t| defaults(t).contains_key(x.0))).collect::<BTreeMap<_, _>>())).transpose()?;
+    let keep = o.map(|o| serde_json::to_string(&o.iter().filter(|x| find(kind(id)).is_some_and(|t| defaults(t).contains_key(x.0))).collect::<BTreeMap<_, _>>())).transpose()?;
     d.restructure(|doc| {
         let p = crate::structure::catalog_part(doc, LAYERS, lopdf::Dictionary::new())?;
         let p = doc.get_object_mut(p)?.as_dict_mut()?;
@@ -1076,15 +1084,39 @@ pub fn remember_layer(d: &mut Pdf, id: &str, o: Option<&BTreeMap<String, String>
         Ok(())
     })
 }
+/// "header" for the second header, "header-2"
+fn kind(slot: &str) -> &str {
+    slot.split('-').next().unwrap_or(slot)
+}
+/// The headers (or page numbers, watermarks, logos) Pagewright put in a PDF, each with its settings
+pub fn layers(data: &[u8], id: &str) -> Vec<(String, BTreeMap<String, String>)> {
+    let has = |w: &[u8]| memchr::memmem::find(data, w).is_some();
+    // Most files have none, and reading a big one just to learn that takes a while.
+    if !has(LAYERS.as_bytes()) && !has(b"/ObjStm") { return vec![]; }
+    let get = || -> Option<Vec<(String, BTreeMap<String, String>)>> {
+        let d = lopdf::Document::load_mem(data).ok()?;
+        let p = d.dereference(d.catalog().ok()?.get(LAYERS.as_bytes()).ok()?).ok()?.1.as_dict().ok()?;
+        let mut v: Vec<_> = p.iter().filter_map(|(k, v)| { let k = String::from_utf8_lossy(k).into_owned(); (kind(&k) == id).then(|| Some((k, serde_json::from_str(&crate::structure::untext(v)).ok()?)))? }).collect();
+        v.sort_by_key(|x: &(String, _)| slot_number(&x.0));
+        Some(v)
+    };
+    get().unwrap_or_default()
+}
+fn slot_number(slot: &str) -> usize {
+    slot.split_once('-').and_then(|s| s.1.parse().ok()).unwrap_or(1)
+}
+/// Name for one more
+pub fn free_slot(id: &str, taken: &[(String, BTreeMap<String, String>)]) -> String {
+    match taken.iter().map(|t| slot_number(&t.0)).max() { None => id.into(), Some(n) => format!("{id}-{}", n + 1) }
+}
+#[cfg(test)]
 pub fn recall_layer(data: &[u8], id: &str) -> Option<BTreeMap<String, String>> {
-    let d = lopdf::Document::load_mem(data).ok()?;
-    let p = d.dereference(d.catalog().ok()?.get(LAYERS.as_bytes()).ok()?).ok()?.1.as_dict().ok()?;
-    serde_json::from_str(&crate::structure::untext(p.get(id.as_bytes()).ok()?)).ok()
+    layers(data, kind(id)).into_iter().find(|l| l.0 == id).map(|l| l.1)
 }
 /// Put on, change or (without settings) take off a header, page numbers or a watermark.
 pub fn set_layer(d: &mut Pdf, id: &str, name: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
     let new = match o {
-        Some(o) => Some(labels(id, d, o, name, &mut (o.get("start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.) as u64))?),
+        Some(o) => Some(labels(kind(id), d, o, name, &mut (o.get("start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.) as u64))?),
         None => None,
     };
     if !d.remove_layer(id)? && new.is_none() {

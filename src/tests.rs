@@ -1429,3 +1429,22 @@ fn undo_keeps_only_what_changed() {
     assert!(va.bytes() == a && vb.bytes() == b && s.keep(&[0; 500_000]).bytes() == [0; 500_000]);
     assert!(size([&va, &vb].into_iter()) < 3_300_000, "{}", size([&va, &vb].into_iter()));
 }
+#[test]
+fn two_headers_side_by_side() {
+    let _g = lock();
+    let mut p = basic();
+    let mut o = tools::defaults(tools::find("header").unwrap());
+    o.insert("tl".into(), "First one".into());
+    tools::set_layer(&mut p, "header", "x", Some(&o)).unwrap();
+    let mine = tools::layers(&p.save().unwrap(), "header");
+    let slot = tools::free_slot("header", &mine);
+    assert_eq!(slot, "header-2");
+    o.insert("tl".into(), "".into());
+    o.insert("br".into(), "Second one".into());
+    tools::set_layer(&mut p, &slot, "x", Some(&o)).unwrap();
+    assert!(p.text(0).unwrap().contains("First one") && p.text(0).unwrap().contains("Second one"));
+    assert_eq!(tools::layers(&p.save().unwrap(), "header").len(), 2);
+    tools::set_layer(&mut p, "header", "x", None).unwrap();
+    let t = p.text(0).unwrap();
+    assert!(!t.contains("First one") && t.contains("Second one"));
+}

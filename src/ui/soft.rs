@@ -1,6 +1,6 @@
 //! Window drawn entirely by the CPU, for virtual machines and remote desktops where the
 //! graphics driver is missing or too old for OpenGL 2.
-use super::App;
+use super::brain::{Brain, Step};
 use egui::epaint::{ImageDelta, Primitive, Vertex, WHITE_UV};
 use egui::{ClippedPrimitive, TextureId, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
 use std::collections::HashMap;
@@ -266,7 +266,13 @@ struct Win {
 struct Runner {
     ctx: egui::Context,
     files: Vec<PathBuf>,
-    app: Option<App>,
+    brain: Option<Brain>,
+    /// The progress bar is drawn on its own, over the last picture
+    over: egui::Context,
+    over_paint: Painter,
+    last: (Vec<ClippedPrimitive>, f32),
+    dark: bool,
+    asked: bool,
     win: Option<Win>,
     painter: Painter,
     next: Option<Instant>,
@@ -277,8 +283,9 @@ struct Runner {
 
 pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
     let el = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
-    let mut r = Runner { ctx: egui::Context::default(), files, app: None, win: None, painter: Painter::default(), next: None, drawn: None, proxy: el.create_proxy(), error: None };
+    let mut r = Runner { ctx: egui::Context::default(), files, brain: None, over: egui::Context::default(), over_paint: Painter::default(), last: (vec![], 1.), dark: false, asked: false, win: None, painter: Painter::default(), next: None, drawn: None, proxy: el.create_proxy(), error: None };
     el.run_app(&mut r).map_err(|e| e.to_string())?;
+    if let Some(b) = &mut r.brain { b.finish(); }
     r.error.map_or(Ok(()), Err)
 }
 
@@ -298,13 +305,16 @@ impl Runner {
         });
         self.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         // Fading and sliding would only cost frames here.
-        self.app = Some(App::new(&self.ctx, std::mem::take(&mut self.files), super::drops::Drops::new(&self.ctx, &*window)));
-        self.ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        self.dark = window.theme() == Some(winit::window::Theme::Dark);
+        super::theme::fonts(&self.over);
+        super::theme::apply(&self.over, self.dark);
+        self.over.all_styles_mut(|s| s.animation_time = 0.0);
+        self.brain = Some(Brain::new(self.ctx.clone(), std::mem::take(&mut self.files), super::drops::Drops::new(&self.ctx, &*window), self.dark, true));
         self.win = Some(Win { window, surface, state, info });
         Ok(())
     }
     fn draw(&mut self, el: &ActiveEventLoop) {
-        let (Some(w), Some(app)) = (&mut self.win, &mut self.app) else { return };
+        let (Some(w), Some(brain)) = (&mut self.win, &mut self.brain) else { return };
         self.drawn = Some(Instant::now());
         self.next = None;
         egui_winit::update_viewport_info(&mut w.info, &self.ctx, &w.window, false);
@@ -312,19 +322,39 @@ impl Runner {
         input.viewports = std::iter::once((ViewportId::ROOT, w.info.clone())).collect();
         let closing = w.info.close_requested();
         w.info.events.clear();
-        let out = self.ctx.run(input, |ctx| app.frame(ctx));
-        w.state.handle_platform_output(&w.window, out.platform_output);
-        for (id, d) in &out.textures_delta.set {
-            self.painter.update(*id, d);
+        self.asked |= closing;
+        let (screen, time, views) = (input.screen_rect, input.time, input.viewports.clone());
+        let mut free = vec![];
+        let mut commands = vec![];
+        let mut top = None;
+        let mut leave = false;
+        match brain.step(input) {
+            Step::Ready(p) => {
+                w.state.handle_platform_output(&w.window, p.platform);
+                for (id, d) in &p.textures.set { self.painter.update(*id, d); }
+                free = p.textures.free;
+                self.last = (p.prims, p.ppp);
+                if let Some(t) = Instant::now().checked_add(p.again).filter(|_| p.again < Duration::from_secs(3600)) { self.next = Some(self.next.map_or(t, |n| n.min(t))); }
+                if p.dark != self.dark { self.dark = p.dark; super::theme::apply(&self.over, p.dark); }
+                commands = p.commands;
+                if brain.more() { self.next = Some(Instant::now()); } else { leave = std::mem::take(&mut self.asked) && !commands.contains(&ViewportCommand::CancelClose); }
+            }
+            Step::Busy => {
+                let out = self.over.run(egui::RawInput { screen_rect: screen, time, viewports: views, ..Default::default() }, |c| brain.bar(c));
+                for (id, d) in &out.textures_delta.set { self.over_paint.update(*id, d); }
+                for id in &out.textures_delta.free { self.over_paint.free(*id); }
+                top = Some((self.over.tessellate(out.shapes, out.pixels_per_point), out.pixels_per_point));
+                self.next = Some(Instant::now() + Duration::from_millis(40));
+            }
+            Step::Gone => leave = true,
         }
-        let ppp = out.pixels_per_point;
-        let prims = self.ctx.tessellate(out.shapes, ppp);
         let size = w.window.inner_size();
         if let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let shown = w.surface.resize(nw, nh).map_err(|e| e.to_string()).and_then(|_| {
                 let mut b = w.surface.buffer_mut().map_err(|e| e.to_string())?;
                 b.fill(0);
-                self.painter.paint(&mut b, size.width as usize, size.height as usize, ppp, &prims);
+                self.painter.paint(&mut b, size.width as usize, size.height as usize, self.last.1, &self.last.0);
+                if let Some((p, ppp)) = &top { self.over_paint.paint(&mut b, size.width as usize, size.height as usize, *ppp, p); }
                 w.window.pre_present_notify();
                 b.present().map_err(|e| e.to_string())
             });
@@ -333,15 +363,11 @@ impl Runner {
                 return el.exit();
             }
         }
-        for id in &out.textures_delta.free {
+        for id in &free {
             self.painter.free(*id);
         }
-        let mut cancelled = false;
-        for (_, v) in out.viewport_output {
-            cancelled |= v.commands.contains(&ViewportCommand::CancelClose);
-            egui_winit::process_viewport_commands(&self.ctx, &mut w.info, v.commands, &w.window, &mut Default::default());
-        }
-        if closing && !cancelled {
+        egui_winit::process_viewport_commands(&self.ctx, &mut w.info, commands, &w.window, &mut Default::default());
+        if leave {
             return el.exit();
         }
         if w.info.close_requested() {

@@ -27,7 +27,7 @@ struct Bit {
     parts: Vec<Part>,
 }
 /// One header or footer entry, the same on all its pages apart from numbers
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     pub top: bool,
     pub key: String,
@@ -39,7 +39,8 @@ pub struct Found {
     /// With {n} and {t} for the page numbers, and the number on the first page
     pub code: String,
     pub first: i64,
-    pub style: Option<Style>,
+    /// Font, size, color, bold, italic
+    pub style: Option<(String, f64, Rgb, bool, bool)>,
 }
 
 fn normal(s: &str) -> String {
@@ -191,7 +192,7 @@ impl Pdf {
                     if Some(k) == n { code.replace_range(r.clone(), "{n}"); } else if n.is_some_and(|n| k > n) && *v == total as i64 + first - 1 { code.replace_range(r.clone(), "{t}"); }
                 }
             }
-            let style = self.items(b.page).ok().and_then(|v| v.into_iter().find_map(|x| match x.kind { ItemKind::Text { style, .. } if b.area.grow(1.).contains(pt((x.rect.x0 + x.rect.x1) / 2., (x.rect.y0 + x.rect.y1) / 2.)) => Some(style), _ => None }));
+            let style = self.items(b.page).ok().and_then(|v| v.into_iter().find_map(|x| match x.kind { ItemKind::Text { style: s, .. } if b.area.grow(1.).contains(pt((x.rect.x0 + x.rect.x1) / 2., (x.rect.y0 + x.rect.y1) / 2.)) => Some((crate::fonts::name(s.family).to_string(), s.size, s.color, s.bold, s.italic)), _ => None }));
             Found { top: b.top, key: b.key.clone(), text: b.text.clone(), pages: g.len(), side, code, first, style }
         }).collect())
     }
