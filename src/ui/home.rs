@@ -132,6 +132,7 @@ impl ToolPage {
         }
         let id = self.tool.id;
         let mut result = Ok(());
+        let tight = ui.available_width() < 420.;
         ui.horizontal(|ui| {
             ui.label("Profile");
             if let Some(n) = &mut self.naming {
@@ -157,7 +158,7 @@ impl ToolPage {
                 return;
             }
             let mut pick = None;
-            egui::ComboBox::from_id_salt("profile").selected_text(self.profile.as_deref().unwrap_or(if self.profiles.is_empty() { "None saved yet" } else { "Choose a profile" })).width(200.).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("profile").selected_text(self.profile.as_deref().unwrap_or(if self.profiles.is_empty() { "None saved yet" } else { "Choose a profile" })).width(if tight { 130. } else { 200. }).truncate().show_ui(ui, |ui| {
                 if ui.selectable_label(self.profile.is_none(), "Start fresh").clicked() {
                     pick = Some(None);
                 }
@@ -192,7 +193,7 @@ impl ToolPage {
                     }
                 }
             }
-            if ui.button(format!("{}  New profile", ic::PLUS)).on_hover_text("Save the settings below under a name").clicked() {
+            if ui.button(if tight { format!("{}  New", ic::PLUS) } else { format!("{}  New profile", ic::PLUS) }).on_hover_text("Save the settings below under a name").clicked() {
                 self.naming = Some(profiles::next_name(&self.profiles));
             }
         });

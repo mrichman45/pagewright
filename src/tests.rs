@@ -994,12 +994,14 @@ fn paragraphs_align_space_and_make_room() {
         if side == 1 { assert!((last.x1 - q.rect.x1).abs() < 2., "{last:?}") } else { assert!(((last.x0 + last.x1) / 2. - (q.rect.x0 + q.rect.x1) / 2.).abs() < 2., "{last:?}") }
     }
     let mut p = para_doc();
-    let below = find(&p, "Gradient").rect;
+    let (below, was) = (find(&p, "Gradient").rect, p.spots(0).unwrap());
     p.rewrite(0, &[q.rewrite(&format!("{} {}", q.text, q.text), &q.style).lay_out(None, 1.5)]).unwrap();
     assert!(p.grown > 40., "{}", p.grown);
     let d = p.grown;
-    assert!(p.make_room(0, &q.rect, d).unwrap());
+    assert!(p.make_room(0, &q.rect, d, &was).unwrap());
     let now = find(&p, "Gradient").rect;
+    let new = find(&p, "The quick");
+    assert!(new.rect.y1 < now.y0 && new.line_count() == 5, "{} {:?}", new.line_count(), new.rect);
     assert!((now.y0 - below.y0 - d).abs() < 1., "{now:?} {below:?} {d}");
     // Bullets: the second line of an item hangs under its text.
     let mut p = para_doc();

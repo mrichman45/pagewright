@@ -404,14 +404,18 @@ impl Pdf {
         Ok(edits.iter().all(|e| e.style.is_none_or(|s| (s.family, s.bold, s.italic) == (e.para.style.family, e.para.style.bold, e.para.style.italic))))
     }
 
+    pub fn spots(&self, i: usize) -> Result<Vec<Rect>> {
+        Ok(self.items(i)?.iter().map(|x| x.rect).collect())
+    }
     /// Move what is below `old` (a paragraph's former box) down by `d`. False if there is no room,
     /// or if drawings there would end up in the wrong place.
-    pub fn make_room(&mut self, i: usize, old: &Rect, d: f64) -> Result<bool> {
+    /// `was` is `spots` from before the edit, so that the paragraph's own new lines stay put.
+    pub fn make_room(&mut self, i: usize, old: &Rect, d: f64, was: &[Rect]) -> Result<bool> {
         let (_, h) = self.page_size(i);
         let below = |r: &Rect| r.y0 > old.y1 - old.h().min(12.) * 0.3 && r.x0 < old.x1 && r.x1 > old.x0;
         let foot = |r: &Rect| r.y0 > h - 62.;
         let items = self.items(i)?;
-        let moving: Vec<&Item> = items.iter().filter(|x| below(&x.rect) && !foot(&x.rect)).collect();
+        let moving: Vec<&Item> = items.iter().filter(|x| below(&x.rect) && !foot(&x.rect) && was.iter().any(|w| (w.x0 - x.rect.x0).abs() + (w.y0 - x.rect.y0).abs() + (w.x1 - x.rect.x1).abs() < 0.5)).collect();
         let floor = items.iter().filter(|x| foot(&x.rect)).map(|x| x.rect.y0 - 4.).fold(h - 30., f64::min);
         if moving.is_empty() {
             return Ok(old.y1 + d < floor);

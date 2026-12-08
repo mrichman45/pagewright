@@ -72,7 +72,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "nup", name: "Pages per sheet", about: "Or a fold-over booklet", group: 0, takes: Takes::EachPdf, opts: &[
         Opt::Choice("layout", "Layout", &[("2", "2 per sheet"), ("4", "4 per sheet"), ("6", "6 per sheet"), ("9", "9 per sheet"), ("booklet", "Booklet (print both sides, fold)")]), SHEET] },
     Tool { id: "resize", name: "Resize pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[SHEET] },
-    Tool { id: "poster", name: "Poster", about: "One page over many sheets", group: 0, takes: Takes::EachPdf, opts: &[
+    Tool { id: "poster", name: "Poster", about: "One page, many sheets", group: 0, takes: Takes::EachPdf, opts: &[
         Opt::Num("across", "Sheets across", 2., 1., 10.), SHEET, Opt::Num("overlap", "Overlap (points)", 18., 0., 100.)] },
     Tool { id: "portfolio", name: "Portfolio", about: "Any files in one PDF", group: 0, takes: Takes::Any, opts: &[] },
     Tool { id: "findin", name: "Search a folder", about: "Every PDF inside it", group: 0, takes: Takes::Nothing, opts: &[Opt::Folder("folder", "Folder"), Opt::Text("text", "Look for", "", "Words to find")] },

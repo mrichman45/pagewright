@@ -565,12 +565,14 @@ impl App {
                     }
                 }
                 g.tex.clear();
+                let was = g.behind;
+                g.behind = opts.get("layer").is_some_and(|l| l == "under");
                 let r = tools::labels(id, &d.pdf, &opts, &name, &mut (opts.get("start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.) as u64));
                 (g.labels, p.problem) = match r { Ok(l) => (l, None), Err(e) => (vec![], Some(cli::explain(&e))) };
                 // Show problems with letters or fonts before Add is pressed.
                 if let Some((k, l)) = g.labels.first() { if let Err(e) = Pdf::preview_labels(d.sizes[*k], &[l], 0.2) { p.problem = Some(cli::explain(&e)); } }
                 if fresh { d.ghost = Some(Ghost { base: None, ..Default::default() }); }
-                let stale = fresh;
+                let stale = fresh || was || g.behind;
                 if stale { d.set_ghost(Some(g)); d.repaint_all(); } else { d.ghost = Some(g); }
                 p.key = key;
                 ctx.request_repaint();
@@ -1646,7 +1648,7 @@ impl App {
                             keep = false;
                             let r = self.doc().map(|d| d.op(None, |x| {
                                 let m: Vec<Mat> = v.iter().map(|b| x.view_matrix(b.0).map(|m| m.inv())).collect::<Result<_>>()?;
-                                x.restructure(|y| v.iter().zip(&m).try_for_each(|((p, b), m)| structure::add_field(y, *p, &m.rect(&b.area), b.kind, &b.name, &[], structure::Rules::default())))?;
+                                x.restructure(|y| v.iter().zip(&m).try_for_each(|((p, b), m)| structure::add_field(y, *p, &m.rect(&b.area), b.kind, &b.name, &[], structure::Rules { date: b.kind == Field::Text && b.name.to_lowercase().split(' ').any(|w| w == "date"), ..Default::default() })))?;
                                 x.enable_form();
                                 Ok(())
                             }));

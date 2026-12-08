@@ -117,7 +117,28 @@ impl Pdf {
                 let gone: Vec<bool> = g.iter().map(|g| covered(&g.area, marks) > TOUCH).collect();
                 let codes = page.codes(n);
                 let len = page.code_len(doc, n);
-                let paired = len.is_some_and(|l| codes.len() == l * g.len());
+                // PDFium reports several spaces in a row as one, so line letters and codes up by hand.
+                let space = match len {
+                    Some(1) => Some(vec![32u8]),
+                    Some(_) => pdf.letters(doc, i, page, runs, n, " ").remove(&' '),
+                    None => None,
+                };
+                let pairs: Option<Vec<(Vec<u8>, usize)>> = len.and_then(|l| {
+                    if codes.len() == l * g.len() {
+                        return Some(codes.chunks(l).map(|c| c.to_vec()).zip(0..).collect());
+                    }
+                    let (mut v, mut k) = (vec![], 0);
+                    for c in codes.chunks(l) {
+                        let blank = space.as_deref() == Some(c);
+                        if blank && runs.letters[n].get(k).is_none_or(|x| x.trim() != "") {
+                            continue;
+                        }
+                        v.push((c.to_vec(), k));
+                        k += 1;
+                    }
+                    (k == g.len() && k == runs.letters[n].len()).then_some(v)
+                });
+                let paired = pairs.is_some();
                 if !gone.contains(&true) && (paired || !meets(&ink, marks)) {
                     continue;
                 }
@@ -126,10 +147,8 @@ impl Pdf {
                 if gone.iter().all(|g| *g) && (paired || covered(&ink, marks) > 0.97) {
                     continue;
                 }
-                if !paired {
-                    bail!("letters");
-                }
-                for (k, code) in codes.chunks(len.unwrap()).enumerate().filter(|c| !gone[c.0]) {
+                let Some(pairs) = pairs else { bail!("letters") };
+                for (code, k) in pairs.into_iter().filter(|c| !gone[c.1]) {
                     let hex: String = code.iter().map(|b| format!("{b:02X}")).collect();
                     ch.draw.push(content::Draw { like: n, at: Mat { e: g[k].origin.x, f: g[k].origin.y, ..runs.at[n] }, body: Some(format!("<{hex}>").into_bytes()), color: None, plain: true });
                 }

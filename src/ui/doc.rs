@@ -199,6 +199,8 @@ pub struct Ghost {
     /// The document without the layer that is about to be replaced
     pub base: Option<Pdf>,
     pub tex: HashMap<usize, (f64, TextureHandle)>,
+    /// Goes under the page's own ink
+    pub behind: bool,
 }
 struct Tex {
     t: TextureHandle,
@@ -642,12 +644,13 @@ impl DocView {
             let push = self.push_down;
             let mut stuck = false;
             let sub = self.op(Some(t.page), |d| {
+                let was = d.spots(t.page)?;
                 let sub = d.rewrite(t.page, &[q.rewrite(&t.buf, &t.style).lay_out(t.align, t.spacing)])?;
                 let d_ = d.grown;
                 if push && d_ > 1. {
                     // Best effort: the edit itself stands either way.
                     let before = d.save()?;
-                    match d.make_room(t.page, &q.rect, d_) {
+                    match d.make_room(t.page, &q.rect, d_, &was) {
                         Ok(ok) => stuck = !ok,
                         Err(_) => {
                             stuck = true;
@@ -735,6 +738,18 @@ impl DocView {
         let s = scale.min(6000. / w.max(h));
         let pdf = self.ghost.as_ref().and_then(|g| g.base.as_ref()).unwrap_or(&self.pdf);
         if let Ok(mut img) = pdf.render(i, s, true, !self.read_only && !self.present) {
+            if let Some(g) = self.ghost.as_ref().filter(|g| g.behind) {
+                let l: Vec<&Label> = g.labels.iter().filter(|l| l.0 == i).map(|l| &l.1).collect();
+                if let (false, Ok(under)) = (l.is_empty(), Pdf::preview_labels(self.sizes[i], &l, s)) {
+                    // Ink darkens what lies under it; white paper lets it through.
+                    for (p, u) in img.pixels_mut().zip(under.pixels()) {
+                        for c in 0..3 {
+                            let below = 255 - (255 - u[c] as u32) * u[3] as u32 / 255;
+                            p[c] = (p[c] as u32 * below / 255) as u8;
+                        }
+                    }
+                }
+            }
             if self.paper != Paper::White {
                 for p in img.pixels_mut() {
                     let [a, b, c] = self.paper.tint([p[0], p[1], p[2]]);
@@ -827,7 +842,7 @@ impl DocView {
                 if let Some(t) = self.tex.get(&i) {
                     paint.image(t.t.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
                 }
-                if let Some(g) = &mut self.ghost {
+                if let Some(g) = self.ghost.as_mut().filter(|g| !g.behind) {
                     let want = (k as f64 * ppp).min(4000. / self.sizes[i].0.max(self.sizes[i].1));
                     if g.tex.get(&i).is_none_or(|t| (t.0 - want).abs() > 1e-3 && settled) {
                         let l: Vec<&Label> = g.labels.iter().filter(|l| l.0 == i).map(|l| &l.1).collect();

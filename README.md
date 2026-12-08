@@ -2,12 +2,12 @@
 
 Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 
-- **Edit:** whole paragraphs that re-wrap, single lines, pictures (turn, crop, replace), links, crop, find and replace. Headers, page numbers and watermarks with a live preview; update or remove them later.
-- **Comment:** highlight, underline, strike out, draw, notes, text boxes, callouts, replies, stamps, measure, list of all comments.
-- **Forms and sign:** fill in, create fields (with radio buttons, required fields and sums), drawn/typed/photo signatures, certificate signatures, signature check.
-- **Pages:** reorder, cut, copy, paste, duplicate, rotate, flip, delete, extract, print a selection. Drop PDFs, Word, Excel, OpenDocument files or pictures on the thumbnails to insert them, drag pages onto another PDF’s tab to copy them, or scan straight in. **Protect:** redact (with a private-info finder), passwords, properties, attachments.
-- **View:** two pages, sepia, night, full-screen presenting, bookmarks, read aloud, snapshot.
-- **33 tools** for merging, splitting, compressing, OCR, converting, signing, stamping and protecting in bulk.
+- **Edit:** whole paragraphs that re-wrap (alignment, spacing, lists, text below moves down), spell check, single lines, pictures (turn, crop, replace), links, crop, find and replace. Headers, page numbers, watermarks, logos and backgrounds with a live preview; update or remove them later.
+- **Comment:** highlight, underline, strike out, draw, notes, text boxes, callouts, replies, resolve, stamps, measure (distance, area, scale), printable summary, list of all comments.
+- **Forms and sign:** fill in, create fields (with radio buttons, dates, required fields and sums), find the blanks on a flat form, fill many forms from a table,, drawn/typed/photo signatures, certificate signatures, signature check.
+- **Pages:** reorder, cut, copy, paste, duplicate, rotate, flip, delete, extract, print a selection. Drop PDFs, Word, Excel, OpenDocument files or pictures on the thumbnails to insert them, drag pages onto another PDF’s tab to copy them, or scan straight in. **Protect:** redact (removes only what you mark, with a private-info finder), passwords, properties, attachments, accessibility check and tags.
+- **View:** two pages, sepia, night, full-screen presenting, layers, bookmarks, read aloud, snapshot.
+- **44 tools** for merging, splitting, compressing, OCR, converting, signing, stamping and protecting in bulk, plus batch actions, folder search, comparison, scan cleanup and print-shop checks.
 
 ## Install
 Linux: unpack `pagewright-linux-x64.tar.gz`, run `./install.sh` (`--uninstall` removes it).
@@ -15,7 +15,7 @@ Windows: run `Pagewright.exe` (one file, nothing to install) or `Pagewright-Setu
 
 Virtual machines without a graphics driver (WinBoat, for example) are fine: the window is then drawn on the CPU. `--software` forces that.
 
-Optional helpers: LibreOffice (Office files and spreadsheets), Tesseract (OCR), Ghostscript (PDF/A), SANE (scanning on Linux). Unsaved work is copied aside every 30 seconds and offered again after a crash.
+Optional helpers: LibreOffice (Office files and spreadsheets), Tesseract (OCR), Ghostscript (PDF/A, PDF/X, ink preview), SANE (scanning on Linux). Unsaved work is copied aside every 30 seconds and offered again after a crash.
 
 ## Command line (Linux)
 `pagewright --help` lists every tool, e.g. `pagewright tool compress scan.pdf --level strong`. Originals are never overwritten.
@@ -35,10 +35,11 @@ Optional helpers: LibreOffice (Office files and spreadsheets), Tesseract (OCR), 
 | `src/ui/` | the window (egui) |
 
 ## Known limits
-- A longer paragraph grows downward; the text below it does not move out of the way.
+- Text below a growing paragraph only moves if no lines or boxes are drawn there and the page has room.
 - New text: Latin, Greek and Cyrillic only.
-- Redacted pages become pictures. Document title and bookmarks are left alone.
-- Certificate signing supports RSA IDs, without a timestamp server. The signature check covers RSA signatures and tells whether the content changed, not whether the signer is who they say.
+- Redaction turns a page into a picture when it can’t take it apart safely. Document title and bookmarks are left alone.
+- Certificate signing supports RSA IDs, without a timestamp server. The signature check says whether the content changed. It confirms who signed only if the certificate leads to an authority this computer trusts; it does not check for revoked certificates.
 - Form sums use the standard sum, product, average, smallest and largest. Other form scripts do not run.
 - Text boxes and callouts: Western European letters only.
-- PDF to PowerPoint makes picture slides. On Windows, scanning takes one page at a time.
+- Accessibility tags cover headings, paragraphs and pictures, not tables or links.
+- On Windows, scanning takes one page at a time.
