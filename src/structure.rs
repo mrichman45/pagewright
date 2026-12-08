@@ -393,6 +393,117 @@ pub fn reply(doc: &mut Document, i: usize, index: usize, said: &str, author: &st
     }
     add_annot(doc, i, a).map(|_| ())
 }
+/// Mark a comment resolved or open again, the way Acrobat does: as a hidden reply.
+pub fn set_state(doc: &mut Document, i: usize, index: usize, done: bool, author: &str) -> Result<()> {
+    let word = if done { "Completed" } else { "None" };
+    reply(doc, i, index, &format!("{word} set by {}", if author.is_empty() { "someone" } else { author }), author)?;
+    let id = *annot_ids(doc, i)?.last().ok_or_else(|| anyhow!("That comment is gone."))?;
+    let d = doc.get_object_mut(id)?.as_dict_mut()?;
+    d.set("State", text(word));
+    d.set("StateModel", text("Review"));
+    if !d.has(b"T") {
+        d.set("T", text("someone"));
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------- page labels and layers
+
+/// Each page's label style: look (D, R, r, A, a or none), text in front, number.
+pub type PageLabel = (Option<char>, String, i64);
+pub fn page_labels(doc: &Document) -> Vec<PageLabel> {
+    let n = doc.get_pages().len();
+    let mut starts: Vec<(i64, PageLabel)> = vec![];
+    fn walk(doc: &Document, d: &Dictionary, out: &mut Vec<(i64, PageLabel)>, depth: usize) {
+        let arr = |k: &[u8]| d.get(k).ok().and_then(|o| doc.dereference(o).ok()).and_then(|o| o.1.as_array().ok()).cloned().unwrap_or_default();
+        for p in arr(b"Nums").chunks_exact(2) {
+            if let (Ok(at), Ok((_, Object::Dictionary(l)))) = (p[0].as_i64(), doc.dereference(&p[1])) {
+                out.push((at, (l.get(b"S").and_then(|s| s.as_name()).ok().and_then(|s| s.first()).map(|c| *c as char), l.get(b"P").map(untext).unwrap_or_default(), l.get(b"St").and_then(|s| s.as_i64()).unwrap_or(1))));
+            }
+        }
+        if depth < 12 {
+            for k in arr(b"Kids") {
+                if let Ok((_, Object::Dictionary(k))) = doc.dereference(&k) {
+                    walk(doc, k, out, depth + 1);
+                }
+            }
+        }
+    }
+    if let Some(l) = doc.catalog().ok().and_then(|c| dict(doc, c, b"PageLabels")) {
+        walk(doc, l, &mut starts, 0);
+    }
+    starts.sort_by_key(|s| s.0);
+    (0..n as i64).map(|i| match starts.iter().rev().find(|s| s.0 <= i) {
+        Some((at, (s, p, st))) => (*s, p.clone(), st + i - at),
+        None => (Some('D'), String::new(), i + 1),
+    }).collect()
+}
+pub fn set_page_labels(doc: &mut Document, v: &[PageLabel]) -> Result<()> {
+    let mut nums: Vec<Object> = vec![];
+    for (i, l) in v.iter().enumerate() {
+        let runs_on = i > 0 && v[i - 1].0 == l.0 && v[i - 1].1 == l.1 && v[i - 1].2 + 1 == l.2;
+        if !runs_on {
+            let mut d = dictionary! { "St" => l.2.max(1) };
+            if let Some(s) = l.0 {
+                d.set("S", s.to_string().as_str());
+            }
+            if !l.1.is_empty() {
+                d.set("P", text(&l.1));
+            }
+            nums.extend([(i as i64).into(), d.into()]);
+        }
+    }
+    if v.iter().enumerate().all(|(i, l)| *l == (Some('D'), String::new(), i as i64 + 1)) {
+        doc.catalog_mut()?.remove(b"PageLabels");
+    } else {
+        doc.catalog_mut()?.set("PageLabels", dictionary! { "Nums" => nums });
+    }
+    Ok(())
+}
+pub fn spell_label(l: &PageLabel) -> String {
+    let n = l.2.max(1);
+    let num = match l.0 {
+        Some('D') => n.to_string(),
+        Some(c @ ('A' | 'a')) => { let s: String = std::iter::repeat_n((b'A' + ((n - 1) % 26) as u8) as char, ((n - 1) / 26 + 1) as usize).collect(); if c == 'a' { s.to_lowercase() } else { s } }
+        Some(c @ ('R' | 'r')) => {
+            let (mut n, mut s) = (n.min(3999), String::new());
+            for (v, t) in [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+                while n >= v {
+                    s += t;
+                    n -= v;
+                }
+            }
+            if c == 'r' { s.to_lowercase() } else { s }
+        }
+        _ => String::new(),
+    };
+    format!("{}{num}", l.1)
+}
+/// Optional layers: name and whether shown
+pub fn layers(doc: &Document) -> Vec<(ObjectId, String, bool)> {
+    let Some(p) = doc.catalog().ok().and_then(|c| dict(doc, c, b"OCProperties")) else { return vec![] };
+    let list = |d: &Dictionary, k: &[u8]| d.get(k).ok().and_then(|o| doc.dereference(o).ok()).and_then(|o| o.1.as_array().ok()).cloned().unwrap_or_default();
+    let cfg = dict(doc, p, b"D").cloned().unwrap_or_default();
+    let (on, off) = (list(&cfg, b"ON"), list(&cfg, b"OFF"));
+    let base = !cfg.get(b"BaseState").and_then(|b| b.as_name()).is_ok_and(|b| b == b"OFF");
+    list(p, b"OCGs").iter().filter_map(|o| {
+        let id = o.as_reference().ok()?;
+        Some((id, doc.get_dictionary(id).ok()?.get(b"Name").map(untext).unwrap_or_default(), if base { !off.contains(o) } else { on.contains(o) }))
+    }).collect()
+}
+pub fn show_layer(doc: &mut Document, id: ObjectId, show: bool) -> Result<()> {
+    let all = layers(doc);
+    let pid = catalog_part(doc, "OCProperties", Dictionary::new())?;
+    let mut cfg = dict(doc, doc.get_dictionary(pid)?, b"D").cloned().unwrap_or_default();
+    let pick = |want: bool| all.iter().filter(|l| (if l.0 == id { show } else { l.2 }) == want).map(|l| Object::Reference(l.0)).collect::<Vec<_>>();
+    cfg.set("ON", pick(true));
+    cfg.set("OFF", pick(false));
+    cfg.set("BaseState", "ON");
+    // Print and view rules could override the choice.
+    cfg.remove(b"AS");
+    doc.get_object_mut(pid)?.as_dict_mut()?.set("D", cfg);
+    Ok(())
+}
 /// A text box as drawn: everything in view space, with lines already broken.
 pub struct TextBox {
     pub area: Rect,

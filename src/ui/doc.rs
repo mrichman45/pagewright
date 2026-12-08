@@ -179,6 +179,8 @@ pub struct Search {
     pub text: String,
     pub with: String,
     ran: String,
+    /// Show the first match from this page on
+    pub start: usize,
     next_page: usize,
     pub hits: Vec<(usize, usize, usize)>,
     pub at: usize,
@@ -657,7 +659,9 @@ impl DocView {
             self.search.hits.extend(found.into_iter().map(|(a, l)| (p, a, l)));
             self.search.next_page += 1;
             self.pdf.trim_pages(24);
-            if first && !self.search.hits.is_empty() {
+            if first && p >= self.search.start && !self.search.hits.is_empty() || (self.search.start > 0 && p == self.search.start && !self.search.hits.is_empty()) {
+                self.search.at = self.search.hits.iter().position(|h| h.0 >= self.search.start).unwrap_or(0);
+                self.search.start = 0;
                 self.show_hit();
             }
         }

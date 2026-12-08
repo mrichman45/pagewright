@@ -20,6 +20,9 @@ pub enum Opt {
     File(&'static str, &'static str, &'static [&'static str]),
     Font(&'static str, &'static str),
     Color(&'static str, &'static str, &'static str),
+    Folder(&'static str, &'static str),
+    /// A list of tools with their settings, as text
+    Steps(&'static str),
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Takes {
@@ -30,6 +33,8 @@ pub enum Takes {
     TwoPdfs,
     Images,
     Office,
+    /// Files of any kind
+    Any,
     Nothing,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -67,6 +72,14 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "nup", name: "Pages per sheet", about: "Or a fold-over booklet", group: 0, takes: Takes::EachPdf, opts: &[
         Opt::Choice("layout", "Layout", &[("2", "2 per sheet"), ("4", "4 per sheet"), ("6", "6 per sheet"), ("9", "9 per sheet"), ("booklet", "Booklet (print both sides, fold)")]), SHEET] },
     Tool { id: "resize", name: "Resize pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[SHEET] },
+    Tool { id: "poster", name: "Poster", about: "One page over many sheets", group: 0, takes: Takes::EachPdf, opts: &[
+        Opt::Num("across", "Sheets across", 2., 1., 10.), SHEET, Opt::Num("overlap", "Overlap (points)", 18., 0., 100.)] },
+    Tool { id: "portfolio", name: "Portfolio", about: "Any files in one PDF", group: 0, takes: Takes::Any, opts: &[] },
+    Tool { id: "findin", name: "Search a folder", about: "Every PDF inside it", group: 0, takes: Takes::Nothing, opts: &[Opt::Folder("folder", "Folder"), Opt::Text("text", "Look for", "", "Words to find")] },
+    Tool { id: "action", name: "Batch actions", about: "Several steps in one go", group: 1, takes: Takes::EachPdf, opts: &[Opt::Steps("steps")] },
+    Tool { id: "cleanscan", name: "Clean up scans", about: "Straighten and whiten", group: 1, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("straighten", "Straighten", &[("yes", "Yes"), ("no", "No")]), Opt::Choice("whiten", "White paper", &[("yes", "Yes"), ("no", "No")]),
+        Opt::Choice("specks", "Remove specks", &[("yes", "Yes"), ("no", "No")]), PAGES] },
     Tool { id: "compress", name: "Compress PDF", about: "Make the file smaller", group: 1, takes: Takes::EachPdf, opts: &[
         Opt::Choice("level", "Strength", &[("balanced", "Balanced (150 dpi)"), ("light", "Light (200 dpi, best quality)"), ("strong", "Strong (96 dpi, smallest)")])] },
     Tool { id: "repair", name: "Repair PDF", about: "Rebuild a damaged file", group: 1, takes: Takes::EachPdf, opts: &[] },
@@ -108,6 +121,11 @@ pub const TOOLS: &[Tool] = &[
         Opt::Num("opacity", "Opacity (%)", 20., 5., 100.),
         Opt::Choice("angle", "Direction", &[("45", "Diagonal"), ("0", "Straight")]),
         Opt::Choice("layer", "Place", &[("over", "Over the page"), ("under", "Behind the page")]), PAGES] },
+    Tool { id: "logo", name: "Logo or background", about: "A picture on every page", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("what", "Add", &[("picture", "A picture"), ("color", "A background color")]), Opt::File("file", "Picture", IMG_EXT), Opt::Color("color", "Page color", "#FFF8E7"),
+        Opt::Choice("place", "Position", &[("tl", "Top left"), ("tc", "Top center"), ("tr", "Top right"), ("mc", "Middle"), ("bl", "Bottom left"), ("bc", "Bottom center"), ("br", "Bottom right"), ("fit", "Whole page"), ("fill", "Whole page, stretched")]),
+        Opt::Num("wide", "Width (% of page)", 20., 2., 100.), Opt::Num("edge", "From the edge (points)", 24., 0., 300.), Opt::Num("opacity", "Opacity (%)", 100., 5., 100.),
+        Opt::Choice("layer", "Place", &[("under", "Behind the page"), ("over", "Over the page")]), PAGES] },
     Tool { id: "number", name: "Page numbers", about: "Numbers on every page", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Choice("pos", "Position", &[("bc", "Bottom center"), ("br", "Bottom right"), ("bl", "Bottom left"), ("tc", "Top center"), ("tr", "Top right"), ("tl", "Top left")]),
         Opt::Choice("format", "Format", &[("{n}", "1"), ("{n} / {t}", "1 / 10"), ("Page {n} of {t}", "Page 1 of 10")]),
@@ -120,8 +138,11 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "crop", name: "Crop PDF", about: "Trim the page margins", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Num("left", "Left (points)", 36., 0., 2000.), Opt::Num("top", "Top (points)", 36., 0., 2000.),
         Opt::Num("right", "Right (points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (points)", 36., 0., 2000.), PAGES] },
+    Tool { id: "comments", name: "Comment summary", about: "List them in a PDF or CSV", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("format", "Save as", &[("pdf", "PDF to read or print"), ("csv", "CSV for a spreadsheet")])] },
     Tool { id: "flatten", name: "Flatten PDF", about: "Lock in form answers", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdfa", name: "PDF/A", about: "For long-term archiving", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdfx", name: "PDF/X", about: "For a print shop", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "inks", name: "Ink preview", about: "See each printing plate", group: 1, takes: Takes::EachPdf, opts: &[PAGES] },
     Tool { id: "compare", name: "Compare PDFs", about: "See changes in red", group: 1, takes: Takes::TwoPdfs, opts: &[] },
     Tool { id: "clean", name: "Remove metadata", about: "Strip author, app info", group: 4, takes: Takes::EachPdf, opts: &[] },
 ];
@@ -134,7 +155,8 @@ pub fn defaults(t: &Tool) -> BTreeMap<String, String> {
         Opt::Choice(k, _, c) => (k.to_string(), c[0].0.to_string()),
         Opt::Text(k, _, d, _) | Opt::Color(k, _, d) => (k.to_string(), d.to_string()),
         Opt::Num(k, _, d, _, _) => (k.to_string(), d.to_string()),
-        Opt::Pass(k, _) | Opt::File(k, ..) => (k.to_string(), String::new()),
+        Opt::Pass(k, _) | Opt::File(k, ..) | Opt::Folder(k, _) => (k.to_string(), String::new()),
+        Opt::Steps(k) => (k.to_string(), "[]".into()),
         Opt::Font(k, _) => (k.to_string(), "Helvetica".into()),
     }).collect()
 }
@@ -269,6 +291,7 @@ pub fn missing(id: &str) -> Option<&'static str> {
     match id {
         "ocr" if tesseract().is_none() => Some(if cfg!(windows) { "OCR needs the free Tesseract program. In a terminal: winget install UB-Mannheim.TesseractOCR" } else { "OCR needs Tesseract. On CachyOS or Arch: sudo pacman -S tesseract tesseract-data-eng" }),
         "office2pdf" if libreoffice().is_none() => Some(if cfg!(windows) { "This needs LibreOffice. In a terminal: winget install TheDocumentFoundation.LibreOffice" } else { "This needs LibreOffice. On CachyOS or Arch: sudo pacman -S libreoffice-fresh" }),
+        "pdfx" | "inks" if ghostscript().is_none() => Some(if cfg!(windows) { "This needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "This needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
         "pdfa" if ghostscript().is_none() => Some(if cfg!(windows) { "PDF/A needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "PDF/A needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
         "scan" if !cfg!(windows) && locate(&["scanimage"], &[]).is_none() => Some("Scanning needs SANE. On CachyOS or Arch: sudo pacman -S sane sane-airscan"),
         _ => None,
@@ -279,6 +302,8 @@ pub enum Event {
     Progress(f64, String),
     Output(PathBuf),
     Note(String),
+    /// Found in this file, on this page, with the words around it
+    Hit(PathBuf, usize, String),
 }
 
 pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String, String>, emit: &mut dyn FnMut(Event)) -> Result<()> {
@@ -304,6 +329,10 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         emit(Event::Output(p));
         emit(Event::Note(format!("Scanned {} page{}. Run OCR PDF on it to make the text searchable.", sheets.len(), if sheets.len() == 1 { "" } else { "s" })));
         return Ok(());
+    }
+    if id == "findin" {
+        if get("folder").is_empty() { bail!("Choose a folder."); }
+        return crate::extra::find_in_folder(Path::new(get("folder")), get("text"), emit);
     }
     if tool.takes == Takes::Nothing {
         if o.contains_key("confirm") && get("confirm") != get("new_password") { bail!("The two passwords do not match."); }
@@ -346,6 +375,12 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
             let d = Pdf::load(Arc::new(v), None)?;
             let p = fresh(&dir_for(&inputs[0]), &format!("{} merged", stem(&inputs[0])), "pdf");
             write_atomic(&p, &d.save()?)?;
+            emit(Event::Output(p));
+            return Ok(());
+        }
+        Takes::Any => {
+            let p = fresh(&dir_for(&inputs[0]), "Portfolio", "pdf");
+            write_atomic(&p, &crate::extra::portfolio(inputs)?)?;
             emit(Event::Output(p));
             return Ok(());
         }
@@ -403,7 +438,29 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         let mut done: Vec<(String, &str, Vec<u8>)> = vec![];
         let mut notes: Vec<String> = vec![];
 
-        if id == "checksign" {
+        if id == "action" {
+            let steps: Vec<(String, BTreeMap<String, String>)> = serde_json::from_str(get("steps"))?;
+            if steps.is_empty() { bail!("Add at least one step."); }
+            let t = Scratch::new()?;
+            let mut now = vec![f.clone()];
+            for (n, (tool, o)) in steps.iter().enumerate() {
+                let what = find(tool).filter(|t| chains(t)).ok_or_else(|| anyhow!("“{tool}” can’t be used in an action."))?;
+                step(n as f64 / steps.len() as f64);
+                let dir = t.0.join(n.to_string());
+                std::fs::create_dir(&dir)?;
+                let mut o = o.clone();
+                if n == 0 { if let Some(p) = pw { o.insert("password".into(), p.into()); } }
+                let mut next = vec![];
+                run(tool, &now, Some(&dir), &o, &mut |e| match e { Event::Output(p) => next.push(p), Event::Note(s) => notes.push(format!("{}: {s}", what.name)), _ => {} }).with_context(|| format!("Step {} ({})", n + 1, what.name))?;
+                // Many parts arrive as a folder.
+                next = next.into_iter().flat_map(|p| if p.is_dir() { let mut v: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).collect(); v.sort(); v } else { vec![p] }).collect();
+                // "Already small enough" and the like: carry on with what we have.
+                if !next.is_empty() { now = next; }
+            }
+            for (k, p) in now.iter().enumerate() {
+                done.push((if now.len() == 1 { format!("{name} done") } else { format!("{name} part {}", k + 1) }, "pdf", std::fs::read(p)?));
+            }
+        } else if id == "checksign" {
             let v = crate::cert::verify(&std::fs::read(f).with_context(ctx)?)?;
             if v.is_empty() {
                 notes.push(format!("{name} has no digital signatures."));
@@ -581,11 +638,49 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 "unlock" => {
                     if !d.is_encrypted() { notes.push(format!("{name} is not locked.")); } else { done.push((format!("{name} unlocked"), "pdf", d.save()?)); }
                 }
-                "watermark" | "number" | "header" => {
+                "poster" => {
+                    d.flatten()?;
+                    let (v, w, h) = crate::extra::poster(&d, num("across")? as usize, sheet, num("overlap")?, &mut step)?;
+                    notes.push(format!("{name}: {w} sheet{} across, {h} down. Print at 100%, cut along the marks and tape the overlaps.", if w == 1 { "" } else { "s" }));
+                    done.push((format!("{name} poster"), "pdf", v));
+                }
+                "cleanscan" => {
+                    let o = crate::tidy::Clean { straighten: get("straighten") == "yes", whiten: get("whiten") == "yes", specks: get("specks") == "yes" };
+                    let (mut fixed, mut turned, list) = (0, 0, pages()?);
+                    for (k, i) in list.iter().enumerate() {
+                        step(k as f64 / list.len() as f64);
+                        if let Some(a) = d.tidy_scan(*i, &o)? { fixed += 1; turned += (a != 0.) as usize; }
+                    }
+                    if fixed == 0 { notes.push(format!("{name} has no pages that are plain scans, so nothing was changed.")); } else {
+                        notes.push(format!("Cleaned {fixed} page{}, straightened {turned}. Run OCR PDF next if you want searchable text.", if fixed == 1 { "" } else { "s" }));
+                        done.push((format!("{name} clean scan"), "pdf", d.save()?));
+                    }
+                }
+                "comments" => {
+                    let list = crate::extra::comment_list(&d);
+                    if list.is_empty() { notes.push(format!("{name} has no comments.")); } else if get("format") == "csv" {
+                        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+                        // Spreadsheets run cells that start like a formula.
+                        let safe = |s: &str| if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
+                        let mut s = String::from("\u{feff}Page,Type,Author,Date,Resolved,Marked text,Comment\r\n");
+                        for (p, _, a) in &list { s += &format!("{},{},{},{},{},{},{}\r\n", p + 1, crate::extra::kind(a), q(&safe(&a.author)), a.date, if a.resolved { "yes" } else { "" }, q(&safe(&crate::extra::marked_text(&d, *p, a))), q(&safe(&a.contents))); }
+                        done.push((format!("{name} comments"), "csv", s.into_bytes()));
+                    } else { done.push((format!("{name} comments"), "pdf", crate::extra::comment_pdf(&d, &name)?)); }
+                }
+                "pdfx" => {
+                    d.flatten()?;
+                    done.push((format!("{name} PDFX"), "pdf", press(&d, &name)?));
+                    notes.push("Made as PDF/X-3 with CMYK colors for US web printing (SWOP). Ask your print shop to check it before a big run.".into());
+                }
+                "inks" => {
+                    let list = pages()?;
+                    done.push((format!("{name} inks"), "pdf", crate::extra::plates(&inks(&d, &list, &mut step)?)?));
+                }
+                "watermark" | "number" | "header" | "logo" => {
                     let l = labels(id, &d, &opts, &name, &mut bates)?;
                     d.add_labels(&l, get("layer") == "under", Some(id))?;
                     remember_layer(&mut d, id, Some(&opts))?;
-                    done.push((format!("{name} {}", match id { "watermark" => "watermarked", "number" => "numbered", _ => "headed" }), "pdf", d.save()?));
+                    done.push((format!("{name} {}", match id { "watermark" => "watermarked", "number" => "numbered", "logo" => "with picture", _ => "headed" }), "pdf", d.save()?));
                 }
                 "pdfa" => {
                     d.flatten()?;
@@ -652,7 +747,7 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
     let get = |k: &str| o.get(k).map(String::as_str).unwrap_or("");
     let num = |k: &str| get(k).parse::<f64>().map_err(|_| anyhow!("“{}” is not a number.", get(k)));
     let (list, len) = parse_subset(get("pages"), d.page_count())?;
-    let st = Style { family: crate::fonts::by_name(get("font"))?, bold: get("look").starts_with("bold"), italic: get("look").ends_with("italic"), size: get("size").parse().unwrap_or(100.), color: parse_color(get("color")) };
+    let st = Style { family: if id == "logo" { Family::Sans } else { crate::fonts::by_name(get("font"))? }, bold: get("look").starts_with("bold"), italic: get("look").ends_with("italic"), size: get("size").parse().unwrap_or(100.), color: parse_color(get("color")) };
     // Widths come from a scratch file, so nothing is added to the PDF itself.
     let ruler = Pdf::new()?;
     let mut out = vec![];
@@ -660,9 +755,34 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
         let (w, h) = d.page_size(page);
         let half = ruler.text_width(&text, &st) / 2.;
         let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
-        (page, Label { at: pt(x, if pos.starts_with('t') { edge + st.size / 2. } else { h - edge - st.size / 2. }), text, style: st, deg: 0., alpha: 255 })
+        (page, Label { at: pt(x, if pos.starts_with('t') { edge + st.size / 2. } else { h - edge - st.size / 2. }), text, style: st, deg: 0., alpha: 255, art: None })
     };
     match id {
+        "logo" => {
+            let color = get("what") == "color";
+            let img = if color { None } else {
+                if get("file").is_empty() { bail!("Choose a picture."); }
+                let img = load_image(Path::new(get("file")))?.0;
+                let z = 2400. / img.width().max(img.height()) as f64;
+                Some(Arc::new(if z < 1. { image::imageops::resize(&img, (img.width() as f64 * z) as u32, (img.height() as f64 * z) as u32, image::imageops::FilterType::Lanczos3) } else { img }))
+            };
+            let (pos, m) = (get("place"), num("edge")?);
+            for (_, i) in list {
+                let (w, h) = d.page_size(i);
+                let whole = Rect::new(0., 0., w, h);
+                let art = match &img {
+                    None => Art::Fill(whole),
+                    Some(img) => {
+                        let a = img.height() as f64 / img.width() as f64;
+                        let (iw, ih) = if pos == "fit" { let z = w.min(h / a); (z, z * a) } else { let z = w * num("wide")? / 100.; (z, z * a) };
+                        let x = match pos.chars().nth(1) { Some('l') => m, Some('r') => w - m - iw, _ => (w - iw) / 2. };
+                        let y = match pos.chars().next() { Some('t') => m, Some('b') => h - m - ih, _ => (h - ih) / 2. };
+                        Art::Picture(img.clone(), match pos { "fill" => whole, "fit" => Rect::new((w - iw) / 2., (h - ih) / 2., (w + iw) / 2., (h + ih) / 2.), _ => Rect::new(x, y, x + iw, y + ih) })
+                    }
+                };
+                out.push((i, Label { at: pt(0., 0.), text: String::new(), style: st, deg: 0., alpha: (num("opacity")? * 2.55).round() as u8, art: Some(art) }));
+            }
+        }
         "watermark" => {
             let t = get("text").trim().to_string();
             if t.is_empty() { bail!("Enter the watermark text."); }
@@ -671,7 +791,7 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
                 let (w, h) = d.page_size(i);
                 let deg = if num("angle")? == 0. { 0. } else { h.atan2(w).to_degrees() };
                 let span = if deg == 0. { w * 0.8 } else { w.hypot(h) * 0.68 };
-                out.push((i, Label { at: pt(w / 2., h / 2.), text: t.clone(), style: Style { size: (100. * span / wide).min(w.min(h) / 4.), ..st }, deg, alpha: (num("opacity")? * 2.55) as u8 }));
+                out.push((i, Label { at: pt(w / 2., h / 2.), text: t.clone(), style: Style { size: (100. * span / wide).min(w.min(h) / 4.), ..st }, deg, alpha: (num("opacity")? * 2.55).round() as u8, art: None }));
             }
         }
         "number" => {
@@ -744,6 +864,55 @@ pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
         bail!("LibreOffice could not convert {}. {}", f.display(), String::from_utf8_lossy(&r.stderr).trim());
     }
     Ok(made)
+}
+/// Tools that turn a PDF into a PDF, and so can follow one another
+pub fn chains(t: &Tool) -> bool {
+    t.takes == Takes::EachPdf && !t.id.starts_with("pdf2") && !matches!(t.id, "action" | "checksign" | "comments" | "inks" | "formdata")
+}
+fn press(d: &Pdf, title: &str) -> Result<Vec<u8>> {
+    let t = Scratch::new()?;
+    let mut doc = lopdf::Document::load_mem(&d.save()?)?;
+    for id in doc.get_pages().into_values().collect::<Vec<_>>() {
+        doc.get_object_mut(id)?.as_dict_mut()?.remove(b"Annots");
+    }
+    let mut v = vec![];
+    doc.save_to(&mut v)?;
+    std::fs::write(t.0.join("in.pdf"), v)?;
+    let name: String = [0xFEFF].into_iter().chain(title.encode_utf16()).map(|u| format!("{u:04X}")).collect();
+    std::fs::write(t.0.join("def.ps"), format!("%!\n[ /Title <{name}> /Trapped /False /GTS_PDFXVersion (PDF/X-3:2002) /DOCINFO pdfmark\n[ /_objdef {{out}} /type /dict /OBJ pdfmark\n[ {{out}} << /Type /OutputIntent /S /GTS_PDFX /OutputCondition (Commercial and specialty printing) /Info (none) /OutputConditionIdentifier (CGATS TR001) /RegistryName (http://www.color.org) >> /PUT pdfmark\n[ {{Catalog}} << /OutputIntents [ {{out}} ] >> /PUT pdfmark\n"))?;
+    let mut c = Command::new(ghostscript().ok_or_else(|| anyhow!(missing("pdfx").unwrap_or_default()))?);
+    c.args(["-q", "-dPDFX", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sColorConversionStrategy=CMYK", "-sProcessColorModel=DeviceCMYK", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.3", "-dAutoRotatePages=/None", "-dDownsampleColorImages=false", "-dDownsampleGrayImages=false", "-dDownsampleMonoImages=false"]);
+    let r = quiet(c.arg(format!("-sOutputFile={}", t.0.join("out.pdf").display())).arg(t.0.join("def.ps")).arg(t.0.join("in.pdf"))).output()?;
+    let v = std::fs::read(t.0.join("out.pdf")).unwrap_or_default();
+    if !r.status.success() || !v.windows(8).any(|w| w == b"GTS_PDFX") {
+        bail!("Ghostscript could not turn this file into PDF/X. {}", String::from_utf8_lossy(&r.stderr).lines().next().unwrap_or(""));
+    }
+    Ok(v)
+}
+fn inks(d: &Pdf, pages: &[usize], step: &mut dyn FnMut(f64)) -> Result<Vec<(usize, Vec<(String, RgbImage)>)>> {
+    let t = Scratch::new()?;
+    std::fs::write(t.0.join("in.pdf"), d.save()?)?;
+    let gs = ghostscript().ok_or_else(|| anyhow!(missing("inks").unwrap_or_default()))?;
+    let mut out = vec![];
+    for (k, i) in pages.iter().enumerate() {
+        step(k as f64 / pages.len() as f64);
+        let dir = t.0.join(i.to_string());
+        std::fs::create_dir_all(&dir)?;
+        quiet(Command::new(&gs).args(["-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=tiffsep", "-sCompression=none", "-r80"]).args([format!("-dFirstPage={}", i + 1), format!("-dLastPage={}", i + 1), format!("-sOutputFile={}", dir.join("p.tif").display())]).arg(t.0.join("in.pdf"))).output()?;
+        let mut v: Vec<(String, RgbImage)> = vec![];
+        for e in std::fs::read_dir(&dir)?.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let (Some((_, ink)), Ok(img)) = (n.split_once('('), image::open(e.path())) {
+                let ink = ink.split(')').next().unwrap_or(ink).to_string();
+                v.push((ink, img.to_rgb8()));
+            }
+        }
+        if v.is_empty() { bail!("Ghostscript could not separate page {}.", i + 1); }
+        let order = |n: &str| ["Cyan", "Magenta", "Yellow", "Black"].iter().position(|x| *x == n).unwrap_or(9);
+        v.sort_by(|a, b| (order(&a.0), &a.0).cmp(&(order(&b.0), &b.0)));
+        out.push((*i, v));
+    }
+    Ok(out)
 }
 fn archive(pdf: &[u8], title: &str) -> Result<Vec<u8>> {
     let t = Scratch::new()?;
@@ -959,12 +1128,13 @@ fn compare(a: &Path, b: &Path, pw: Option<&str>, out: &Path, emit: &mut dyn FnMu
     y.enable_form();
     const DPI: f64 = 110.;
     let d = Pdf::new()?;
-    let n = x.page_count().max(y.page_count());
+    let pairs = crate::extra::pair_pages(&x, &y);
+    let n = pairs.len();
     let mut changed = vec![];
-    for i in 0..n {
+    for (i, (pa, pb)) in pairs.iter().enumerate() {
         emit(Event::Progress(i as f64 / n as f64, format!("Page {}", i + 1)));
-        let get = |p: &Pdf| if i < p.page_count() { p.render_rgb(i, DPI).map(Some) } else { Ok(None) };
-        let (l, r) = (get(&x)?, get(&y)?);
+        let get = |p: &Pdf, k: &Option<usize>| k.map(|k| p.render_rgb(k, DPI)).transpose();
+        let (l, r) = (get(&x, pa)?, get(&y, pb)?);
         let (w, h) = [&l, &r].iter().filter_map(|i| i.as_ref()).fold((1, 1), |m, i| (m.0.max(i.width()), m.1.max(i.height())));
         let white = image::Rgb([255u8; 3]);
         let at = |i: &Option<RgbImage>, x: u32, y: u32| i.as_ref().and_then(|i| i.get_pixel_checked(x, y).copied()).unwrap_or(white);
@@ -975,7 +1145,7 @@ fn compare(a: &Path, b: &Path, pw: Option<&str>, out: &Path, emit: &mut dyn FnMu
             let (p, q) = (at(&l, xx, yy), at(&r, xx, yy));
             if (0..3).any(|c| p[c].abs_diff(q[c]) > 60) { tiles.insert((xx / T, yy / T)); }
         } }
-        if !tiles.is_empty() { changed.push((i + 1).to_string()); }
+        if !tiles.is_empty() { changed.push(match (pa, pb) { (_, Some(q)) => (q + 1).to_string(), (Some(p), _) => format!("{} (old, removed)", p + 1), _ => String::new() }); }
         let mut both = RgbImage::from_pixel(w * 2 + 20, h, image::Rgb([120, 120, 125]));
         for (side, src) in [(0, &l), (w + 20, &r)] { for yy in 0..h { for xx in 0..w {
             let mut p = at(src, xx, yy);
@@ -989,8 +1159,25 @@ fn compare(a: &Path, b: &Path, pw: Option<&str>, out: &Path, emit: &mut dyn FnMu
         d.add_image_new_page(i, &image::RgbaImage::new(1, 1), Some(&j), &Rect::new(0., 0., pw, ph))?;
         d.close_pages();
     }
+    let words = crate::extra::wording(&x, &y, &pairs);
+    let mut d = d;
+    if !changed.is_empty() {
+        let mut r = crate::extra::Report::new("What changed")?;
+        r.line(&format!("Old: {}", a.file_name().unwrap_or_default().to_string_lossy()), 10., false, [110, 110, 110], 0.)?;
+        r.line(&format!("New: {}", b.file_name().unwrap_or_default().to_string_lossy()), 10., false, [110, 110, 110], 0.)?;
+        r.gap(8.);
+        if words.is_empty() { r.line("The wording is the same. Pictures, layout or colors differ; see the marked pages that follow.", 11., false, [20, 20, 20], 0.)?; }
+        for c in words.iter().take(1500) {
+            let at = match (c.old, c.new) { (Some(p), Some(q)) if p == q => format!("Page {}", p + 1), (Some(p), Some(q)) => format!("Old page {}, new page {}", p + 1, q + 1), (Some(p), None) => format!("Old page {}, not in the new version", p + 1), (None, Some(q)) => format!("New page {}, not in the old version", q + 1), _ => String::new() };
+            r.line(&if c.before.is_empty() { at } else { format!("{at}, after “{}”", c.before) }, 9., false, [110, 110, 110], 0.)?;
+            if !c.cut.is_empty() { r.line(&format!("Removed: {}", c.cut), 11., false, [176, 48, 48], 12.)?; }
+            if !c.added.is_empty() { r.line(&format!("Added: {}", c.added), 11., false, [30, 120, 60], 12.)?; }
+            r.gap(5.);
+        }
+        d.join(&r.done()?, 0, None)?;
+    }
     write_atomic(out, &d.save()?)?;
     emit(Event::Output(out.to_path_buf()));
-    emit(Event::Note(if changed.is_empty() { "The two files look identical.".into() } else { format!("Differences on page {}. Old version on the left, new on the right.", changed.join(", ")) }));
+    emit(Event::Note(if changed.is_empty() { "The two files look identical.".into() } else { format!("Differences on page {}. Wording changes: {}, listed at the front. After that, the old version is on the left and the new one on the right.", changed.join(", "), words.len()) }));
     Ok(())
 }

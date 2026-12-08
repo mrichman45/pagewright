@@ -48,6 +48,13 @@ pub struct Label {
     /// counter-clockwise
     pub deg: f64,
     pub alpha: u8,
+    /// Drawn instead of words
+    pub art: Option<Art>,
+}
+#[derive(Clone)]
+pub enum Art {
+    Picture(Arc<RgbaImage>, Rect),
+    Fill(Rect),
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +89,7 @@ pub struct Annot {
     pub date: String,
     /// Index of the comment this one answers
     pub reply_to: Option<usize>,
+    pub resolved: bool,
 }
 /// Name put on new comments
 pub static AUTHOR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -542,9 +550,65 @@ impl Pdf {
             check_chars(&l.1.text)?;
         }
         let pages: Vec<usize> = labels.iter().map(|l| l.0).collect();
+        if labels.iter().all(|l| l.1.art.is_some()) {
+            return self.add_art(labels, behind, kind);
+        }
         self.layered_as(kind, &pages, behind, |_, layer, k, _, inv| layer.draw_label(k, &labels[k].1, inv))
     }
+    /// The same picture on many pages is stored once.
+    fn add_art(&mut self, labels: &[(usize, Label)], behind: bool, kind: Option<&str>) -> Result<()> {
+        let layer = Pdf::new()?;
+        let mut made: Vec<((i64, i64, [i64; 6]), usize)> = vec![];
+        let mut pairs = vec![];
+        for (i, l) in labels {
+            let (w, h) = self.page_size(*i);
+            let v = self.view_matrix(*i)?;
+            let r = |x: f64| (x * 100.).round() as i64;
+            let key = (r(w), r(h), [v.a, v.b, v.c, v.d, v.e, v.f].map(r));
+            let k = match made.iter().find(|m| m.0 == key) {
+                Some(m) => m.1,
+                None => {
+                    let k = made.len();
+                    layer.insert_blank(k, w, h)?;
+                    layer.draw_label(k, l, &v.inv())?;
+                    layer.close_pages();
+                    made.push((key, k));
+                    k
+                }
+            };
+            pairs.push((*i, k));
+            self.trim_pages(16);
+        }
+        let mut doc = lopdf::Document::load_mem(&self.save()?)?;
+        content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind, kind)?;
+        let mut v = vec![];
+        doc.save_to(&mut v)?;
+        self.swap(v)
+    }
     fn draw_label(&self, k: usize, l: &Label, inv: &Mat) -> Result<()> {
+        match &l.art {
+            Some(Art::Picture(img, to)) => {
+                let m = Mat::new(to.w(), 0., 0., -to.h(), to.x0, to.y1).then(inv);
+                let mut img = (**img).clone();
+                if l.alpha < 255 {
+                    img.pixels_mut().for_each(|p| p[3] = (p[3] as u32 * l.alpha as u32 / 255) as u8);
+                }
+                return self.insert(k, self.image_obj(&img, None, &m)?);
+            }
+            Some(Art::Fill(r)) => unsafe {
+                let c = r.corners().map(|p| inv.apply(p));
+                let o = FPDFPageObj_CreateNewPath(c[0].x as f32, c[0].y as f32);
+                c[1..].iter().for_each(|p| {
+                    FPDFPath_LineTo(o, p.x as f32, p.y as f32);
+                });
+                FPDFPath_Close(o);
+                let s = l.style.color;
+                FPDFPageObj_SetFillColor(o, s[0] as _, s[1] as _, s[2] as _, l.alpha as _);
+                FPDFPath_SetDrawMode(o, 2, 0);
+                return self.insert(k, o);
+            },
+            None => {}
+        }
         let st = &l.style;
         let w = self.text_width(&l.text, st);
         let (s, c) = (-l.deg.to_radians()).sin_cos();
@@ -964,7 +1028,7 @@ impl Pdf {
         };
         let irt = CString::new("IRT").unwrap();
         unsafe {
-            let mut v = vec![];
+            let (mut v, mut states): (Vec<Annot>, Vec<(usize, usize, bool)>) = (vec![], vec![]);
             for k in 0..FPDFPage_GetAnnotCount(p) {
                 let a = FPDFPage_GetAnnot(p, k);
                 if a.is_null() {
@@ -988,9 +1052,20 @@ impl Pdf {
                     author: string(a, "T"),
                     date: crate::cert::nice_date(&string(a, "M")),
                     reply_to,
+                    resolved: false,
                     color: [cr as u8, cg as u8, cb as u8],
                 });
+                if let (Some(to), "Review" | "Marked") = (reply_to, string(a, "StateModel").as_str()) {
+                    states.push((k as usize, to, matches!(string(a, "State").as_str(), "Completed" | "Accepted" | "Marked")));
+                }
                 FPDFPage_CloseAnnot(a);
+            }
+            // A state is stored as an invisible reply; the last one counts.
+            for (k, to, done) in states {
+                if let Some(a) = v.iter_mut().find(|a| a.index == to) {
+                    a.resolved = done;
+                }
+                v.retain(|a| a.index != k);
             }
             Ok(v)
         }
@@ -1216,6 +1291,9 @@ impl Pdf {
         }
         self.reload(i)
     }
+    pub fn resolve(&mut self, i: usize, index: usize, done: bool) -> Result<()> {
+        self.restructure(|d| crate::structure::set_state(d, i, index, done, &author()))
+    }
     pub fn add_reply(&mut self, i: usize, index: usize, text: &str) -> Result<()> {
         self.restructure(|d| crate::structure::reply(d, i, index, text, &author()))
     }
@@ -1227,28 +1305,61 @@ impl Pdf {
     pub fn write_box(&mut self, i: usize, index: Option<usize>, mut t: crate::structure::TextBox) -> Result<()> {
         let st = Style { size: t.size, ..Default::default() };
         let room = (t.area.w() - 8.).max(t.size);
-        t.lines.clear();
-        for para in t.text.replace('\t', " ").lines() {
-            let mut line = String::new();
-            for word in para.split(' ') {
-                let more = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-                if self.text_width(&more, &st) <= room || line.is_empty() {
-                    line = more;
-                } else {
-                    t.lines.push(std::mem::replace(&mut line, word.to_string()));
-                }
-                // A single word wider than the box breaks anywhere.
-                while self.text_width(&line, &st) > room && line.chars().count() > 1 {
-                    let n = (1..line.chars().count()).rev().find(|n| *n == 1 || self.text_width(&line.chars().take(*n).collect::<String>(), &st) <= room).unwrap();
-                    t.lines.push(line.chars().take(n).collect());
-                    line = line.chars().skip(n).collect();
-                }
-            }
-            t.lines.push(line);
-        }
+        t.lines = self.wrap_text(&t.text, &st, room);
         t.area.y1 = t.area.y1.max(t.area.y0 + t.lines.len().max(1) as f64 * t.size * 1.2 + 8.);
         let view = self.view_matrix(i)?;
         self.restructure(|d| crate::structure::text_box(d, i, index, &t, &view, &author()))
+    }
+    /// One line of text straight onto a page this app created, starting at a baseline point.
+    pub fn write_line(&self, i: usize, at: Pt, text: &str, st: &Style) -> Result<()> {
+        let m = Mat::new(st.size, 0., 0., -st.size, at.x, at.y).then(&self.view_matrix(i)?.inv());
+        self.insert(i, self.new_text(text, st, &m)?)
+    }
+    /// Break text into lines no wider than `room`.
+    pub fn wrap_text(&self, text: &str, st: &Style, room: f64) -> Vec<String> {
+        let mut lines = vec![];
+        for para in text.replace('\t', " ").lines() {
+            let mut line = String::new();
+            for word in para.split(' ') {
+                let more = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if self.text_width(&more, st) <= room || line.is_empty() {
+                    line = more;
+                } else {
+                    lines.push(std::mem::replace(&mut line, word.to_string()));
+                }
+                // A single word wider than the box breaks anywhere.
+                while self.text_width(&line, st) > room && line.chars().count() > 1 {
+                    let n = (1..line.chars().count()).rev().find(|n| *n == 1 || self.text_width(&line.chars().take(*n).collect::<String>(), st) <= room).unwrap();
+                    lines.push(line.chars().take(n).collect());
+                    line = line.chars().skip(n).collect();
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
+    /// Straighten and clean a page that is one scanned picture. None if it isn't one.
+    pub fn tidy_scan(&mut self, i: usize, o: &crate::tidy::Clean) -> Result<Option<f64>> {
+        let (w, h) = self.page_size(i);
+        let items = self.items(i)?;
+        let pics: Vec<&Item> = items.iter().filter(|x| x.kind == ItemKind::Image).collect();
+        let [it] = pics[..] else { return Ok(None) };
+        if it.rect.w() * it.rect.h() < w * h * 0.7 || pics.len() != items.len() {
+            return Ok(None);
+        }
+        // An OCR layer would no longer sit on its words.
+        let o = crate::tidy::Clean { straighten: o.straighten && self.chars(i)?.is_empty(), ..*o };
+        let mut img = self.picture(i, it, true)?;
+        let dpi = img.width() as f64 / it.rect.w() * 72.;
+        let turned = crate::tidy::clean(&mut img, dpi, &o);
+        let big = Rect::new(-1e4, -1e4, 1e4, 1e4);
+        self.surgery(i, &[big], |_, doc, page, runs| {
+            let id = crate::surgery::picture(doc, &img, None)?;
+            let name = format!("PwP{}", id.0);
+            content::own_resource(doc, page.id, "XObject", &name, id)?;
+            Ok(content::Changes { images: vec![(runs.pic(it.objs[0])?, content::Pic::Swap(name, Mat::new(1., 0., 0., 1., 0., 0.)))], ..Default::default() })
+        })?;
+        Ok(Some(turned))
     }
     fn reload(&self, _i: usize) -> Result<()> {
         self.close_pages();

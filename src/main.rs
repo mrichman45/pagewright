@@ -4,6 +4,7 @@ mod cli;
 mod content;
 mod engine;
 mod export;
+mod extra;
 mod ffi;
 mod fonts;
 mod geom;
@@ -13,6 +14,7 @@ mod profiles;
 mod sign;
 mod structure;
 mod speech;
+mod tidy;
 mod surgery;
 #[cfg(test)]
 mod tests;

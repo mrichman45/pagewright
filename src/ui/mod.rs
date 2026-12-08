@@ -46,6 +46,9 @@ pub enum Pick {
     ToolFiles,
     ToolDir,
     ToolOpt(&'static str),
+    /// A file for one step of a batch action
+    StepOpt(usize, &'static str),
+    ToolFolder(&'static str),
     Attach,
     SaveAttachment(u64, usize),
     Image,
@@ -248,10 +251,13 @@ impl App {
                 let d = if what == Pick::Open { d.add_filter("PDF", &both(&["pdf"])).add_filter("PDF, Office, pictures", &both(&all)) } else { d.add_filter("PDF, Office, pictures", &both(&all)).add_filter("PDF", &both(&["pdf"])) };
                 d.add_filter("Documents and spreadsheets", &both(tools::OFFICE_EXT)).add_filter("Pictures", &both(tools::IMG_EXT))
             }
-            Pick::ToolFiles => d.add_filter("Files", self.tool.as_ref().map(|t| t.exts()).unwrap_or(&["pdf"])),
+            Pick::ToolFiles => { let e = self.tool.as_ref().map(|t| t.exts()).unwrap_or(&["pdf"]); if e.is_empty() { d } else { d.add_filter("Files", e) } }
             Pick::Image | Pick::SignImage | Pick::ReplacePicture => d.add_filter("Pictures", tools::IMG_EXT),
-            Pick::ToolDir | Pick::Attach => d,
-            Pick::ToolOpt(_) => d.add_filter("Digital ID", &["p12", "pfx"]),
+            Pick::ToolDir | Pick::ToolFolder(_) | Pick::Attach => d,
+            Pick::ToolOpt(k) | Pick::StepOpt(_, k) => {
+                let ext = tools::TOOLS.iter().flat_map(|t| t.opts).find_map(|o| match o { tools::Opt::File(x, _, e) if x == k => Some(*e), _ => None }).unwrap_or(&[]);
+                d.add_filter("Files", ext)
+            }
             Pick::SaveAttachment(id, n) => {
                 let name = self.by_id(*id).and_then(|d| d.read_struct(|x| structure::attachments(x)).ok()).and_then(|v| v.into_iter().nth(*n)).map(|f| f.0).unwrap_or_default();
                 // A file name from inside a PDF must not choose a folder.
@@ -267,7 +273,7 @@ impl App {
         std::thread::spawn(move || {
             let r = match what {
                 Pick::Open | Pick::ToolFiles | Pick::InsertPdf => d.pick_files(),
-                Pick::ToolDir => d.pick_folder().map(|p| vec![p]),
+                Pick::ToolDir | Pick::ToolFolder(_) => d.pick_folder().map(|p| vec![p]),
                 Pick::SaveAs(_) | Pick::Extract(_) => d.save_file().map(|p| vec![if p.extension().is_none() { p.with_extension("pdf") } else { p }]),
                 Pick::SaveAttachment(..) => d.save_file().map(|p| vec![p]),
                 _ => d.pick_file().map(|p| vec![p]),
@@ -293,8 +299,12 @@ impl App {
             Pick::ToolDir => {
                 if let Some(t) = &mut self.tool { t.out = files.into_iter().next(); }
             }
-            Pick::ToolOpt(k) => {
-                if let Some(t) = &mut self.tool { t.opts.insert(k.into(), files[0].to_string_lossy().into_owned()); }
+            Pick::StepOpt(n, k) => {
+                if let Some(s) = self.tool.as_mut().and_then(|t| t.steps.get_mut(n)) { s.opts.insert(k.into(), files[0].to_string_lossy().into_owned()); }
+            }
+            Pick::ToolOpt(k) | Pick::ToolFolder(k) => {
+                let t = self.panel.as_mut().map(|p| &mut p.t).or(self.tool.as_mut());
+                if let Some(t) = t { t.opts.insert(k.into(), files[0].to_string_lossy().into_owned()); }
             }
             Pick::Attach => {
                 let name = files[0].file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -502,6 +512,7 @@ impl App {
         let Some(mut p) = self.panel.take() else { return };
         let id = p.t.tool.id;
         let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
+        let mut want = None;
         egui::SidePanel::right("layer").resizable(false).exact_width(390.).show(ctx, |ui| {
             ui.add_space(8.);
             ui.horizontal(|ui| {
@@ -512,7 +523,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| { if let Err(e) = p.t.profile_row(ui) { fail = Some(e); } });
                 ui.add_space(4.);
                 if id == "header" { ui.label(RichText::new("Codes: {n} page, {t} last page, {date}, {file}, {bates}. Acrobat’s <<1>> and <<mm/dd/yyyy>> work too.").size(12.5).color(theme::muted(ui))); }
-                p.t.options(ui, true, &mut None, |_, _, _| {});
+                p.t.options(ui, true, &mut want, |_, _, _| {});
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had { "Update" } else { "Add to this PDF" })).clicked();
@@ -561,6 +572,7 @@ impl App {
         }
         if let Some(f) = fail { self.fail(f); }
         self.panel = Some(p);
+        if let Some(w) = want { self.pick(w); }
         if close { self.close_panel(); }
     }
     fn check_signs(&mut self) {
@@ -907,7 +919,7 @@ impl App {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
-                    for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark")] {
+                    for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo, background", "logo")] {
                         let on = self.panel.as_ref().is_some_and(|p| p.t.tool.id == t);
                         if big(ui, g, n, on, !ro) { if on { self.close_panel(); } else { self.open_panel(t); } }
                     }
@@ -1081,7 +1093,7 @@ impl App {
                         self.toasts.push(Toast { text: if k == 0 { "Nothing found. Scanned pages need OCR first.".into() } else { format!("Marked {k}. Check every page yourself: automatic search can miss things.") }, bad: false, until: ui.input(|i| i.time) + 8. });
                     }
                     if ui.add_enabled(n > 0, egui::Button::new("Clear marks")).clicked() { d.redactions.clear(); }
-                    hint(ui, "Drag a box over anything to remove. Marked pages become pictures, so nothing stays underneath.");
+                    hint(ui, "Drag a box over anything to remove. It is taken out of the file, not just covered.");
                 }
                 _ => {}
             }
@@ -1094,7 +1106,10 @@ impl App {
         if let Some(m) = new_mode { self.set_mode(m); }
         if redact {
             let r = self.doc().unwrap().apply_redactions();
-            if self.check(r).is_some() { self.say("Redacted. Save the file to keep the result. The document title and bookmarks are not changed."); }
+            if self.check(r).is_some() {
+                let hard = self.doc().map(|d| d.hard).unwrap_or(0);
+                self.say(format!("Redacted. Save the file to keep the result. The document title and bookmarks are not changed.{}", match hard { 0 => String::new(), 1 => " One page was too complex to take apart safely, so it became a picture.".into(), n => format!(" {n} pages were too complex to take apart safely, so they became pictures.") }));
+            }
         }
     }
 

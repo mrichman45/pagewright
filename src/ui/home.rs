@@ -19,6 +19,7 @@ pub struct Run {
     what: String,
     outputs: Vec<PathBuf>,
     notes: Vec<String>,
+    hits: Vec<(PathBuf, usize, String)>,
     error: Option<String>,
 }
 impl Run {
@@ -96,20 +97,23 @@ pub struct ToolPage {
     range: Option<RangeBox>,
     /// Pages of the open document, when used beside one
     pub count: Option<usize>,
+    /// Steps of a batch action, with their settings
+    pub steps: Vec<ToolPage>,
     pub run: Option<Run>,
 }
 impl ToolPage {
     pub fn new(tool: &'static Tool) -> Self {
-        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, count: None, run: None }
+        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, count: None, steps: vec![], run: None }
     }
     pub fn accepts(&self, p: &std::path::Path) -> bool {
         let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        self.exts().contains(&e.as_str())
+        self.tool.takes == Takes::Any || self.exts().contains(&e.as_str())
     }
     pub fn exts(&self) -> &'static [&'static str] {
         match self.tool.takes {
             Takes::Images => tools::IMG_EXT,
             Takes::Office => tools::OFFICE_EXT,
+            Takes::Any => &[],
             _ => &["pdf"],
         }
     }
@@ -202,7 +206,9 @@ impl ToolPage {
         let split_by = t.opts.get("mode").cloned();
         egui::Grid::new("opts").num_columns(2).spacing([16., 10.]).show(ui, |ui| {
             for o in t.tool.opts {
-                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Font(k, l) | Opt::Color(k, l, _) => (*k, *l) };
+                let (k, label) = match o { Opt::Choice(k, l, _) | Opt::Text(k, l, ..) | Opt::Num(k, l, ..) | Opt::Pass(k, l) | Opt::File(k, l, _) | Opt::Font(k, l) | Opt::Color(k, l, _) | Opt::Folder(k, l) => (*k, *l), Opt::Steps(k) => (*k, "Steps") };
+                // A picture or a color, not both
+                if t.tool.id == "logo" && (if t.opts.get("what").is_some_and(|w| w == "color") { matches!(k, "file" | "place" | "wide" | "edge") } else { k == "color" }) { continue; }
                 // Bates settings matter only once the code is used.
                 if t.tool.id == "header" && matches!(k, "start" | "digits") && !t.opts.values().any(|v| v.contains("{bates}") || v.to_lowercase().contains("<<bates")) { continue; }
                 if k == "owner" && t.opts.get("limit").is_some_and(|l| l == "none") { continue; }
@@ -261,6 +267,11 @@ impl ToolPage {
                         let s = if v.is_empty() { "Choose file".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
                         if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { *want = Some(Pick::ToolOpt(k)); }
                     }
+                    Opt::Folder(..) => {
+                        let s = if v.is_empty() { "Choose folder".to_string() } else { short(v, 34) };
+                        if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { *want = Some(Pick::ToolFolder(k)); }
+                    }
+                    Opt::Steps(_) => { ui.vertical(|ui| t.steps_ui(ui, k, want)); }
                     Opt::Num(_, _, _, lo, hi) => {
                         let mut x: f64 = v.parse().unwrap_or(*lo);
                         if ui.add_sized([72., 28.], egui::DragValue::new(&mut x).range(*lo..=*hi).speed(0.5).max_decimals(0)).on_hover_text("Click to type, or drag sideways").changed() { *v = x.to_string(); }
@@ -274,6 +285,45 @@ impl ToolPage {
             }
                 tail(t, ui, want);
             });
+    }
+    /// The list of steps in a batch action.
+    fn steps_ui(&mut self, ui: &mut Ui, key: &str, want: &mut Option<Pick>) {
+        let pack = |v: &[ToolPage]| serde_json::to_string(&v.iter().map(|s| (s.tool.id, &s.opts)).collect::<Vec<_>>()).unwrap_or_default();
+        let now = self.opts.get(key).cloned().unwrap_or_default();
+        if now != pack(&self.steps) {
+            // A profile was chosen.
+            let v: Vec<(String, BTreeMap<String, String>)> = serde_json::from_str(&now).unwrap_or_default();
+            self.steps = v.into_iter().filter_map(|(id, o)| { let mut p = ToolPage::new(tools::find(&id)?); p.opts.extend(o); Some(p) }).collect();
+        }
+        ui.set_min_width(430.);
+        let (mut up, mut rm) = (None, None);
+        let n = self.steps.len();
+        for (k, s) in self.steps.iter_mut().enumerate() {
+            egui::Frame::new().stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(8.).inner_margin(10).show(ui, |ui| {
+                ui.set_width(410.);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}. {}", k + 1, s.tool.name)).font(theme::semibold(14.)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(ic::X).on_hover_text("Remove step").clicked() { rm = Some(k); }
+                        if ui.add_enabled(k + 1 < n, egui::Button::new(ic::CARET_DOWN)).clicked() { up = Some(k + 1); }
+                        if ui.add_enabled(k > 0, egui::Button::new(ic::CARET_UP)).clicked() { up = Some(k); }
+                    });
+                });
+                if let Some(m) = s.missing { ui.add(egui::Label::new(RichText::new(m).color(theme::GROUP[0])).wrap()); }
+                let mut w = None;
+                ui.push_id(k, |ui| s.options(ui, true, &mut w, |_, _, _| {}));
+                if let Some(Pick::ToolOpt(o)) = w { *want = Some(Pick::StepOpt(k, o)); }
+            });
+            let ctx = ui.ctx().clone();
+            s.range_box(&ctx);
+        }
+        if let Some(k) = up { self.steps.swap(k, k - 1); }
+        if let Some(k) = rm { self.steps.remove(k); }
+        egui::ComboBox::from_id_salt("addstep").selected_text(format!("{}  Add a step", ic::PLUS)).width(200.).height(420.).show_ui(ui, |ui| for t in TOOLS.iter().filter(|t| tools::chains(t)) {
+            if ui.selectable_label(false, t.name).clicked() { self.steps.push(ToolPage::new(t)); }
+        });
+        if n == 0 { ui.label(RichText::new("Each file goes through every step, top to bottom. Save the list as a profile to use it again.").color(theme::muted(ui))); }
+        self.opts.insert(key.into(), pack(&self.steps));
     }
     pub fn range_box(&mut self, ctx: &egui::Context) {
         let Some(b) = &mut self.range else { return };
@@ -341,7 +391,7 @@ impl ToolPage {
                 ctx.request_repaint();
             }
         });
-        self.run = Some(Run { rx, child: Arc::new(Mutex::new(child)), busy: true, frac: 0., what: String::new(), outputs: vec![], notes: vec![], error: None });
+        self.run = Some(Run { rx, child: Arc::new(Mutex::new(child)), busy: true, frac: 0., what: String::new(), outputs: vec![], notes: vec![], hits: vec![], error: None });
         Ok(())
     }
 }
@@ -378,6 +428,15 @@ pub fn icon(id: &str) -> &'static str {
         "pdf2html" => ic::FILE_HTML,
         "pdf2csv" => ic::FILE_CSV,
         "scan" => ic::SCAN,
+        "poster" => ic::SQUARES_FOUR,
+        "portfolio" => ic::BRIEFCASE,
+        "findin" => ic::MAGNIFYING_GLASS,
+        "action" => ic::LIGHTNING,
+        "cleanscan" => ic::SPARKLE,
+        "pdfx" => ic::PRINTER,
+        "inks" => ic::DROP,
+        "logo" => ic::IMAGE,
+        "comments" => ic::CHATS,
         "pdfa" => ic::ARCHIVE,
         "checksign" => ic::SEAL_QUESTION,
         _ => ic::BROOM,
@@ -486,6 +545,7 @@ impl App {
                         t.need_password |= e.contains(crate::engine::ERR_PASSWORD) || e.contains(crate::engine::ERR_RESTRICTED);
                         (r.error, r.busy) = (Some(e), false);
                     }
+                    Msg::Hit(f, p, t) => r.hits.push((f, p, t)),
                     Msg::Done => r.busy = false,
                 }
             }
@@ -493,6 +553,7 @@ impl App {
         let busy = t.run.as_ref().is_some_and(|r| r.busy);
         let mut back = false;
         let mut want = None;
+        let mut hit = None;
         let mut open = None;
         let mut fail = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -541,7 +602,7 @@ impl App {
                             if let Some(i) = up { t.files.swap(i, i - 1); }
                             if let Some(i) = rm { t.files.remove(i); }
                             ui.horizontal(|ui| {
-                                let label = match t.tool.takes { Takes::Images => "Add pictures", Takes::Office => "Add documents", Takes::TwoPdfs => "Add the old version, then the new one", _ => "Add PDFs" };
+                                let label = match t.tool.takes { Takes::Images => "Add pictures", Takes::Office => "Add documents", Takes::Any => "Add files", Takes::TwoPdfs => "Add the old version, then the new one", _ => "Add PDFs" };
                                 if ui.button(format!("{}  {label}", ic::PLUS)).clicked() { want = Some(Pick::ToolFiles); }
                                 if let Some(s) = suggestion.filter(|s| t.files.is_empty() && t.accepts(s)) {
                                     if ui.button(format!("Use {}", short(&s.file_name().unwrap_or_default().to_string_lossy(), 34))).clicked() { t.files.push(s); }
@@ -559,7 +620,7 @@ impl App {
                                 ui.add(egui::TextEdit::singleline(t.opts.entry("password".into()).or_default()).password(true).desired_width(250.).margin(vec2(8., 6.)));
                                 ui.end_row();
                             }
-                            if t.tool.id == "checksign" { return; }
+                            if matches!(t.tool.id, "checksign" | "findin") { return; }
                             ui.label("Save in");
                             ui.horizontal(|ui| {
                                 let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or(if t.tool.takes == Takes::Nothing { "Documents" } else { "Same folder as the original" }.into());
@@ -580,6 +641,14 @@ impl App {
                             if let Err(e) = t.start(ui.ctx()) { fail = Some(format!("Could not start: {e}")); }
                         }
                     });
+                    if let Some(r) = t.run.as_ref() {
+                        ui.add_space(4.);
+                        for (f, p, text) in r.hits.iter().take(400) {
+                            let b = format!("{}, page {}\n{}", short(&f.file_name().unwrap_or_default().to_string_lossy(), 70), p + 1, short(text, 160));
+                            if ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(egui::Button::new(b).wrap())).inner.on_hover_text(f.display().to_string()).clicked() { hit = Some((f.clone(), *p, t.opts.get("text").cloned().unwrap_or_default())); }
+                        }
+                        if r.hits.len() > 400 { ui.label(format!("And {} more. Try more specific words.", r.hits.len() - 400)); }
+                    }
                     if let Some(r) = t.run.as_ref().filter(|r| !r.busy) {
                         ui.add_space(10.);
                         if let Some(e) = &r.error {
@@ -602,6 +671,16 @@ impl App {
         if back { self.tool = None; }
         if let Some(w) = want { self.pick(w); }
         if let Some(f) = fail { self.fail(f); }
+        if let Some((f, p, text)) = hit {
+            self.open_path(f.clone(), None);
+            let f = std::path::absolute(&f).unwrap_or(f);
+            if let Some(d) = self.doc().filter(|d| d.path.as_ref() == Some(&f)) {
+                d.search.text = text;
+                d.search.open = true;
+                d.search.start = p;
+                d.go(p);
+            }
+        }
         if let Some((p, folder)) = open {
             if folder { let _ = open::that_detached(p.parent().unwrap_or(&p)); }
             else if p.extension().is_some_and(|e| e == "pdf") { self.open_path(p, None); }

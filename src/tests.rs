@@ -267,7 +267,7 @@ fn corpus() {
         let before = p.render(0, 1.5, true, false).unwrap();
         // adding things must never disturb what is there
         let mut a = Pdf::open(&f, None).unwrap();
-        a.add_labels(&[(0, Label { at: pt(60., 12.), text: "under".into(), style: Style::default(), deg: 0., alpha: 255 })], true, None).unwrap();
+        a.add_labels(&[(0, Label { at: pt(60., 12.), text: "under".into(), style: Style::default(), deg: 0., alpha: 255, art: None })], true, None).unwrap();
         a.add_text(0, pt(5., 5.), "Aё", &Style::default()).unwrap();
         let ar = again(&a).render(0, 1.5, true, false).unwrap();
         let harm = before.enumerate_pixels().filter(|(x, y, p)| !Rect::new(0., 0., 120., 26.).contains(pt(*x as f64 / 1.5, *y as f64 / 1.5)) && p.0.iter().zip(ar.get_pixel(*x, *y).0).any(|(m, n)| m.abs_diff(n) > 24)).count();
@@ -788,4 +788,134 @@ fn corpus_redact() {
         std::fs::write(format!("/tmp/red/{n}.pdf"), out).unwrap();
         println!("R {n} {hard}/{} {}", areas.len(), areas.iter().map(|(i, r)| format!("{i}:{:.2},{:.2},{:.2},{:.2}", r[0].x0, r[0].y0, r[0].x1, r[0].y1)).collect::<Vec<_>>().join(" "));
     }
+}
+
+// ------------------------------------------------------------------ 0.4
+
+fn tool(id: &str, files: &[PathBuf], o: &[(&str, &str)]) -> (Vec<PathBuf>, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("pw-{id}-{}", rand::random::<u32>()));
+    let o: BTreeMap<String, String> = o.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let (mut v, mut n) = (vec![], vec![]);
+    tools::run(id, files, Some(&dir), &o, &mut |e| match e { tools::Event::Output(p) => v.push(p), tools::Event::Note(s) => n.push(s), tools::Event::Hit(_, p, s) => n.push(format!("{p}:{s}")), _ => {} }).unwrap();
+    (v, n)
+}
+#[test]
+fn diff_is_right() {
+    use crate::extra::*;
+    for (a, b) in [("", ""), ("abc", "abc"), ("abc", ""), ("", "xy"), ("kitten", "sitting"), ("abcabba", "cbabac"), ("aaaa", "aa"), ("xabcx", "yabcyz")] {
+        let (x, y): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let e = diff(&x, &y, 100).unwrap();
+        let old: String = e.iter().filter_map(|e| match e { Edit::Same(i, _) | Edit::Old(i) => Some(x[*i]), _ => None }).collect();
+        let new: String = e.iter().filter_map(|e| match e { Edit::Same(_, j) | Edit::New(j) => Some(y[*j]), _ => None }).collect();
+        assert!(old == a && new == b && e.iter().all(|e| !matches!(e, Edit::Same(i, j) if x[*i] != y[*j])), "{a} {b} {e:?}");
+    }
+    assert_eq!(diff(&[1, 2, 3, 4, 5], &[1, 2, 9, 4, 5], 100).unwrap().iter().filter(|e| matches!(e, Edit::Same(..))).count(), 4);
+}
+#[test]
+fn compare_lists_wording_and_lines_up_pages() {
+    let _g = lock();
+    let t = std::env::temp_dir();
+    let mut p = basic();
+    let (it, _, st) = text_item(&p, 0, "Invoice");
+    p.edit_text(0, &it, "Invoice number 4471 for April", &st).unwrap();
+    p.insert_blank(0, 612., 792.).unwrap();
+    p.add_text(0, pt(50., 50.), "Completely new opening page", &Style::default()).unwrap();
+    std::fs::write(t.join("pwcmp.pdf"), p.save().unwrap()).unwrap();
+    let (v, n) = tool("compare", &[fx("basic.pdf"), t.join("pwcmp.pdf")], &[]);
+    let r = Pdf::open(&v[0], None).unwrap();
+    let s = r.text(0).unwrap();
+    assert!(s.contains("Removed: March") && s.contains("Added: April") && s.contains("not in the old version"), "{s}");
+    assert!(n[0].contains("page 1, 2."), "{n:?}");
+}
+#[test]
+fn logo_is_stored_once_and_comes_off() {
+    let _g = lock();
+    let f = std::env::temp_dir().join("pwlogo.png");
+    image::RgbaImage::from_fn(300, 150, |x, y| image::Rgba([x as u8, y as u8, 77, 255])).save(&f).unwrap();
+    let mut p = Pdf::new().unwrap();
+    for i in 0..30 { p.insert_blank(i, 612., 792.).unwrap(); }
+    let mut o = tools::defaults(tools::find("logo").unwrap());
+    o.insert("file".into(), f.to_string_lossy().into());
+    tools::set_layer(&mut p, "logo", "x", Some(&o)).unwrap();
+    let pics = |p: &Pdf| doc(p).objects.values().filter(|o| o.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Image"))).count();
+    assert_eq!(pics(&p), 1);
+    assert!(ink(&p, 29, Rect::new(30., 30., 140., 80.)) > 10000);
+    tools::set_layer(&mut p, "logo", "x", None).unwrap();
+    assert!(pics(&p) == 0 && ink(&p, 29, Rect::new(30., 30., 140., 80.)) == 0);
+}
+#[test]
+fn scans_get_straight_and_white() {
+    let _g = lock();
+    // Lines of "text", leaning 2 degrees on gray paper, with specks
+    let a = 2f64.to_radians();
+    let img = image::RgbaImage::from_fn(1000, 1300, |x, y| {
+        let (dx, dy) = (x as f64 - 500., y as f64 - 650.);
+        let (u, v) = (dx * a.cos() + dy * a.sin() + 500., -dx * a.sin() + dy * a.cos() + 650.);
+        let ink = u > 120. && u < 880. && v > 150. && v < 1150. && v.rem_euclid(40.) < 14. && u.rem_euclid(23.) < 15.;
+        let speck = x % 211 == 7 && y % 173 == 5;
+        let g = if ink || speck { 40 } else { 200 - (x / 25) as u8 };
+        image::Rgba([g, g, g, 255])
+    });
+    assert!((crate::tidy::lean(&img) - 2.).abs() < 0.15, "{}", crate::tidy::lean(&img));
+    let mut p = Pdf::new().unwrap();
+    p.insert_blank(0, 500., 650.).unwrap();
+    p.add_image(0, &img, None, &Rect::new(0., 0., 500., 650.)).unwrap();
+    let t = p.tidy_scan(0, &crate::tidy::Clean { straighten: true, whiten: true, specks: true }).unwrap().unwrap();
+    assert!((t - 2.).abs() < 0.15);
+    let r = p.render(0, 2., false, false).unwrap();
+    assert!(r.get_pixel(60, 600)[0] > 250 && r.get_pixel(940, 1200)[0] > 250);
+    assert_eq!(crate::tidy::lean(&r), 0.);
+    let dark = (0..100).flat_map(|x| (0..1300).map(move |y| (x, y))).filter(|(x, y)| r.get_pixel(*x, *y)[0] < 128).count();
+    assert!(dark == 0, "{dark} specks left");
+}
+#[test]
+fn labels_layers_posters_and_bundles() {
+    use crate::structure::*;
+    let _g = lock();
+    let mut p = basic();
+    p.restructure(|d| set_page_labels(d, &[(Some('r'), String::new(), 1), (Some('r'), String::new(), 2), (Some('D'), "A-".into(), 1)])).unwrap();
+    assert_eq!(page_labels(&doc(&p)).iter().map(spell_label).collect::<Vec<_>>(), ["i", "ii", "A-1"]);
+    assert_eq!(spell_label(&(Some('A'), String::new(), 28)), "BB");
+    p.restructure(|d| {
+        let g = d.add_object(lopdf::dictionary! { "Type" => "OCG", "Name" => text("Notes") });
+        d.catalog_mut()?.set("OCProperties", lopdf::dictionary! { "OCGs" => vec![g.into()], "D" => lopdf::dictionary! {} });
+        Ok(())
+    }).unwrap();
+    let l = layers(&doc(&p));
+    assert!(l.len() == 1 && l[0].1 == "Notes" && l[0].2);
+    p.restructure(|d| { let id = layers(d)[0].0; show_layer(d, id, false) }).unwrap();
+    assert!(!layers(&doc(&p))[0].2);
+    let (v, n) = tool("poster", &[fx("basic.pdf")], &[("across", "2"), ("sheet", "letter")]);
+    let q = Pdf::open(&v[0], None).unwrap();
+    assert!(q.page_count() >= 12 && n[0].contains("2 sheets across"), "{} {n:?}", q.page_count());
+    assert!(q.text(0).unwrap().contains("Invoice") && q.page_size(0) == (612., 792.));
+    let (v, _) = tool("portfolio", &[fx("basic.pdf"), fx("para.pdf")], &[]);
+    let q = Pdf::open(&v[0], None).unwrap();
+    assert!(attachments(&doc(&q)).len() == 2 && q.text(0).unwrap().contains("para.pdf"));
+}
+#[test]
+fn actions_chain_and_folders_search() {
+    let _g = lock();
+    let (v, _) = tool("action", &[fx("basic.pdf")], &[("steps", r#"[["rotate",{"angle":"90"}],["header",{"tl":"Copy {n}"}],["extract",{"pages":"1"}]]"#)]);
+    let p = Pdf::open(&v[0], None).unwrap();
+    assert!(p.page_count() == 1 && p.page_size(0) == (792., 612.) && p.text(0).unwrap().contains("Copy 1"));
+    let (_, n) = tool("findin", &[], &[("folder", fx("").to_str().unwrap()), ("text", "public LINE")]);
+    assert!(n[0].starts_with("2:") && n.last().unwrap().starts_with("1 page matches"), "{n:?}");
+}
+#[test]
+fn comments_resolve_and_export() {
+    let _g = lock();
+    let mut p = basic();
+    p.add_note(0, pt(50., 50.), "=Check this", [255, 220, 0]).unwrap();
+    let k = p.annots(0).unwrap()[0].index;
+    p.resolve(0, k, true).unwrap();
+    assert!(p.annots(0).unwrap().len() == 1 && p.annots(0).unwrap()[0].resolved);
+    let f = std::env::temp_dir().join("pwnotes.pdf");
+    std::fs::write(&f, p.save().unwrap()).unwrap();
+    let s = std::fs::read_to_string(&tool("comments", &[f.clone()], &[("format", "csv")]).0[0]).unwrap();
+    assert!(s.contains("'=Check this") && s.contains("yes"), "{s}");
+    let q = Pdf::open(&tool("comments", &[f], &[]).0[0], None).unwrap();
+    assert!(q.text(0).unwrap().contains("Resolved"));
+    p.resolve(0, k, false).unwrap();
+    assert!(!p.annots(0).unwrap()[0].resolved);
 }

@@ -22,7 +22,13 @@ pub fn load(tool: &str) -> Vec<Profile> {
 pub fn keep(t: &Tool, o: &Opts) -> Opts {
     t.opts.iter().filter_map(|x| match x {
         Opt::Pass(..) => None,
-        Opt::Choice(k, ..) | Opt::Text(k, ..) | Opt::Num(k, ..) | Opt::File(k, ..) | Opt::Font(k, _) | Opt::Color(k, ..) => o.get(*k).map(|v| (k.to_string(), v.clone())),
+        // An action may hold steps with passwords of their own.
+        Opt::Steps(k) => {
+            let v: Vec<(String, Opts)> = o.get(*k).and_then(|s| serde_json::from_str(s).ok())?;
+            let v: Vec<(String, Opts)> = v.into_iter().map(|(id, o)| (id.clone(), crate::tools::find(&id).map(|t| keep(t, &o)).unwrap_or_default())).collect();
+            Some((k.to_string(), serde_json::to_string(&v).ok()?))
+        }
+        Opt::Choice(k, ..) | Opt::Text(k, ..) | Opt::Num(k, ..) | Opt::File(k, ..) | Opt::Font(k, _) | Opt::Color(k, ..) | Opt::Folder(k, _) => o.get(*k).map(|v| (k.to_string(), v.clone())),
     }).collect()
 }
 /// Change one tool's list. Reads the file afresh, so two open windows do not undo each other.

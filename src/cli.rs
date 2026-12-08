@@ -18,6 +18,7 @@ pub enum Msg {
     Progress(f64, String),
     Output(PathBuf),
     Note(String),
+    Hit(PathBuf, usize, String),
     Error(String),
     Done,
 }
@@ -46,6 +47,7 @@ pub fn job() -> i32 {
             Event::Progress(a, b) => Msg::Progress(a, b),
             Event::Output(p) => Msg::Output(p),
             Event::Note(n) => Msg::Note(n),
+            Event::Hit(f, p, t) => Msg::Hit(f, p, t),
         })
     });
     match r {
@@ -60,7 +62,7 @@ pub fn help() {
     for t in tools::TOOLS {
         let o: Vec<String> = t.opts.iter().map(|o| match o {
             tools::Opt::Choice(k, _, c) => format!("--{k} {}", c.iter().map(|x| format!("{:?}", x.0)).collect::<Vec<_>>().join("|").replace('"', if c.iter().any(|x| x.0.contains(' ')) { "\"" } else { "" })),
-            tools::Opt::Text(k, ..) | tools::Opt::Num(k, ..) | tools::Opt::Pass(k, _) | tools::Opt::File(k, ..) | tools::Opt::Font(k, _) | tools::Opt::Color(k, ..) => format!("--{k}"),
+            tools::Opt::Text(k, ..) | tools::Opt::Num(k, ..) | tools::Opt::Pass(k, _) | tools::Opt::File(k, ..) | tools::Opt::Font(k, _) | tools::Opt::Color(k, ..) | tools::Opt::Folder(k, _) | tools::Opt::Steps(k) => format!("--{k}"),
         }).collect();
         println!("  {:<11} {:<36} {}", t.id, t.about, o.join(" "));
     }
@@ -92,6 +94,7 @@ pub fn tool(args: &[String]) -> i32 {
     match tools::run(id, &files, out.as_deref(), &opts, &mut |e| match e {
         Event::Output(p) => println!("{}", p.display()),
         Event::Note(n) => eprintln!("{n}"),
+        Event::Hit(f, p, t) => println!("{}, page {}: {t}", f.display(), p + 1),
         Event::Progress(..) => {}
     }) {
         Ok(()) => 0,

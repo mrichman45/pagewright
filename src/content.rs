@@ -564,7 +564,7 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
     Ok(())
 }
 
-/// Mirror a page. `f` maps page space onto itself. Comments and drawings turn over with it;
+/// Flip, scale or move a page's drawing by `f`. Comments and drawings turn over with it;
 /// form fields and note icons only move, so they stay readable.
 pub fn mirror(doc: &mut Document, page: ObjectId, f: &Mat) -> Result<()> {
     let p = Page::read(doc, page)?;
