@@ -47,10 +47,11 @@ pub struct Tool {
     pub opts: &'static [Opt],
 }
 pub const GROUPS: [&str; 5] = ["Organize", "Optimize", "Convert to PDF", "Convert from PDF", "Finish and protect"];
-pub const IMG_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
+pub const IMG_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "heic", "heif", "psd"];
 pub const OFFICE_EXT: &[&str] = &[
     "doc", "docx", "docm", "dot", "dotx", "odt", "ott", "fodt", "rtf", "txt", "wps", "wpd", "pages", "xls", "xlsx", "xlsm", "xlsb", "xltx", "ods", "ots", "fods", "csv", "tsv", "numbers", "ppt", "pptx", "pptm", "pps",
     "ppsx", "odp", "otp", "fodp", "key", "odg", "fodg", "vsd", "vsdx", "pub", "svg", "epub", "html", "htm",
+    "md", "markdown", "json", "eml", "msg", "mobi", "azw", "azw3", "prc", "cbz", "djvu", "djv", "xps", "oxps", "hwp", "zip",
 ];
 
 const FONT: Opt = Opt::Font("font", "Font");
@@ -86,18 +87,18 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "ocr", name: "OCR PDF", about: "Make scans searchable", group: 1, takes: Takes::EachPdf, opts: &[
         Opt::Text("lang", "Language", "eng", "Tesseract code, e.g. eng, spa, eng+fra"),
         Opt::Choice("which", "Pages", &[("scans", "Only pages without text"), ("all", "Every page")])] },
-    Tool { id: "img2pdf", name: "Images to PDF", about: "JPG, PNG, WebP, TIFF", group: 2, takes: Takes::Images, opts: &[
+    Tool { id: "img2pdf", name: "Images to PDF", about: "JPG, PNG, HEIC, PSD", group: 2, takes: Takes::Images, opts: &[
         Opt::Choice("size", "Page size", &[("fit", "Same as picture"), ("letter", "Letter"), ("a4", "A4")]),
         Opt::Num("margin", "Margin (points)", 0., 0., 144.)] },
-    Tool { id: "office2pdf", name: "Office to PDF", about: "Word, Excel and more", group: 2, takes: Takes::Office, opts: &[] },
+    Tool { id: "office2pdf", name: "Files to PDF", about: "Office, email, e-books", group: 2, takes: Takes::Office, opts: &[] },
     Tool { id: "scan", name: "Scan to PDF", about: "Straight from a scanner", group: 2, takes: Takes::Nothing, opts: if cfg!(windows) { &[
         Opt::Text("title", "File name", "Scan", "")] } else { &[
         Opt::Text("title", "File name", "Scan", ""),
         Opt::Choice("source", "From", &[("glass", "The glass (one page)"), ("feeder", "The document feeder (all pages)")]),
         Opt::Choice("mode", "Color", &[("color", "Color"), ("gray", "Gray")]), Opt::Num("dpi", "Resolution (dpi)", 300., 75., 1200.), SHEET,
         Opt::Text("device", "Scanner", "", "Part of its name, if you have several")] } },
-    Tool { id: "pdf2img", name: "PDF to images", about: "Pages as JPG or PNG", group: 3, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("format", "Format", &[("jpg", "JPG"), ("png", "PNG")]), Opt::Num("dpi", "Resolution (dpi)", 150., 36., 600.), PAGES] },
+    Tool { id: "pdf2img", name: "PDF to images", about: "JPG, PNG, WebP, TIFF", group: 3, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("format", "Format", &[("jpg", "JPG"), ("png", "PNG"), ("webp", "WebP"), ("tiff", "TIFF"), ("bmp", "BMP")]), Opt::Choice("tone", "Color", &[("color", "Color"), ("gray", "Grayscale")]), Opt::Num("dpi", "Resolution (dpi)", 150., 36., 600.), PAGES] },
     Tool { id: "pdf2word", name: "PDF to Word", about: "Editable text, pictures", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2excel", name: "PDF to Excel", about: "Tables into cells", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2ppt", name: "PDF to PowerPoint", about: "Slides you can edit", group: 3, takes: Takes::EachPdf, opts: &[Opt::Choice("text", "Text", &[("edit", "Editable"), ("picture", "Part of the picture (exact look)")])] },
@@ -147,6 +148,28 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "inks", name: "Ink preview", about: "See each printing plate", group: 1, takes: Takes::EachPdf, opts: &[PAGES] },
     Tool { id: "compare", name: "Compare PDFs", about: "See changes in red", group: 1, takes: Takes::TwoPdfs, opts: &[] },
     Tool { id: "clean", name: "Remove metadata", about: "Strip author, app info", group: 4, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "reverse", name: "Reverse pages", about: "Last page first", group: 0, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "weave", name: "Interleave PDFs", about: "Fronts and backs together", group: 0, takes: Takes::Pdfs, opts: &[
+        Opt::Choice("flip", "Second file", &[("no", "In normal order"), ("yes", "Back to front (as scanned)")])] },
+    Tool { id: "halves", name: "Cut pages in half", about: "Split double pages", group: 0, takes: Takes::EachPdf, opts: &[Opt::Choice("cut", "Cut into", &[("sides", "Left and right"), ("rows", "Top and bottom")]), PAGES] },
+    Tool { id: "tilt", name: "Rotate any angle", about: "Not just quarter turns", group: 0, takes: Takes::EachPdf, opts: &[Opt::Num("deg", "Degrees right (minus: left)", 5., -180., 180.), Opt::Choice("grow", "Corners", &[("no", "Keep the page size"), ("yes", "Make the page bigger")]), PAGES] },
+    Tool { id: "onepage", name: "One big page", about: "A long strip, or a grid", group: 0, takes: Takes::EachPdf, opts: &[Opt::Num("across", "Pages in a row", 1., 1., 50.), Opt::Num("gap", "Space between (points)", 0., 0., 200.)] },
+    Tool { id: "blanks", name: "Remove blank pages", about: "Finds them for you", group: 0, takes: Takes::EachPdf, opts: &[Opt::Choice("kind", "Pages are", &[("scan", "Scans (ignore dust)"), ("exact", "Digital (completely empty)")])] },
+    Tool { id: "contents", name: "Contents page", about: "Made from bookmarks", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("title", "Heading", "Contents", "")] },
+    Tool { id: "gray", name: "Grayscale PDF", about: "Color to shades of gray", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "invert", name: "Invert colors", about: "A dark version", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "textcolor", name: "Text color", about: "Recolor all text", group: 1, takes: Takes::EachPdf, opts: &[Opt::Color("color", "Color", "#000000"), Opt::Choice("white", "White text", &[("keep", "Leave white"), ("change", "Change too")])] },
+    Tool { id: "raster", name: "Pages to pictures", about: "Nothing left to select", group: 1, takes: Takes::EachPdf, opts: &[Opt::Num("dpi", "Resolution (dpi)", 200., 50., 600.)] },
+    Tool { id: "outlines", name: "Text to outlines", about: "Fonts become shapes", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "webview", name: "Fast web view", about: "First page loads first", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "sizes", name: "Page sizes", about: "What size is each page?", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pics", name: "Extract pictures", about: "Every one in the PDF", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdf2md", name: "PDF to Markdown", about: "Headings, lists, tables", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdf2json", name: "PDF to JSON", about: "Text and details as data", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "zip", name: "Files to ZIP", about: "Pack them together", group: 3, takes: Takes::Any, opts: &[] },
+    Tool { id: "sanitize", name: "Remove hidden data", about: "Scripts, files, layers", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("comments", "Comments", &[("keep", "Keep"), ("remove", "Remove too")])] },
+    Tool { id: "uncomment", name: "Remove comments", about: "All of them at once", group: 4, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "ocrwords", name: "", about: "", group: 9, takes: Takes::EachPdf, opts: &[Opt::Text("lang", "", "eng", "")] },
 ];
 pub fn find(id: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.id == id)
@@ -259,7 +282,7 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn quiet(c: &mut Command) -> &mut Command {
+pub fn quiet(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -267,7 +290,7 @@ fn quiet(c: &mut Command) -> &mut Command {
     }
     c.stdin(std::process::Stdio::null())
 }
-fn locate(names: &[&str], windows: &[&str]) -> Option<PathBuf> {
+pub fn locate(names: &[&str], windows: &[&str]) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) { &[".exe", ".com"] } else { &[""] };
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut v = vec![];
@@ -294,12 +317,16 @@ pub fn ghostscript() -> Option<PathBuf> {
         v.pop()
     })
 }
+pub fn qpdf() -> Option<PathBuf> {
+    locate(&["qpdf"], &[]).or_else(|| std::fs::read_dir(r"C:\Program Files").ok().into_iter().flatten().flatten().map(|d| d.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("qpdf"))).map(|p| p.join("bin").join("qpdf.exe")).find(|p| p.is_file()))
+}
 /// Shown up front when a tool needs a program that is not installed.
 pub fn missing(id: &str) -> Option<&'static str> {
     match id {
-        "ocr" if tesseract().is_none() => Some(if cfg!(windows) { "OCR needs the free Tesseract program. In a terminal: winget install UB-Mannheim.TesseractOCR" } else { "OCR needs Tesseract. On CachyOS or Arch: sudo pacman -S tesseract tesseract-data-eng" }),
+        "webview" if qpdf().is_none() => Some(if cfg!(windows) { "This needs the free qpdf program. In a terminal: winget install QPDF.QPDF" } else { "This needs qpdf. On CachyOS or Arch: sudo pacman -S qpdf" }),
+        "ocr" | "ocrwords" if tesseract().is_none() => Some(if cfg!(windows) { "OCR needs the free Tesseract program. In a terminal: winget install UB-Mannheim.TesseractOCR" } else { "OCR needs Tesseract. On CachyOS or Arch: sudo pacman -S tesseract tesseract-data-eng" }),
         "office2pdf" if libreoffice().is_none() => Some(if cfg!(windows) { "This needs LibreOffice. In a terminal: winget install TheDocumentFoundation.LibreOffice" } else { "This needs LibreOffice. On CachyOS or Arch: sudo pacman -S libreoffice-fresh" }),
-        "pdfx" | "inks" if ghostscript().is_none() => Some(if cfg!(windows) { "This needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "This needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
+        "pdfx" | "inks" | "outlines" if ghostscript().is_none() => Some(if cfg!(windows) { "This needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "This needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
         "pdfa" if ghostscript().is_none() => Some(if cfg!(windows) { "PDF/A needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "PDF/A needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
         "scan" if !cfg!(windows) && locate(&["scanimage"], &[]).is_none() => Some("Scanning needs SANE. On CachyOS or Arch: sudo pacman -S sane sane-airscan"),
         _ => None,
@@ -357,7 +384,8 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     if inputs.is_empty() {
         bail!("Add a file first.");
     }
-    if let Some(m) = missing(id) {
+    // Some kinds of file don't need LibreOffice.
+    if let Some(m) = missing(id).filter(|_| id != "office2pdf") {
         bail!(m);
     }
     let dir_for = |p: &Path| out.map(Path::to_path_buf).unwrap_or_else(|| p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf());
@@ -372,17 +400,38 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
     match tool.takes {
         Takes::Pdfs => {
             let mut all = lopdf::Document::load_mem(&Pdf::new()?.save()?)?;
+            if id == "weave" && inputs.len() < 2 { bail!("Add at least two PDFs."); }
+            let mut counts = vec![];
             for (k, f) in inputs.iter().enumerate() {
                 emit(Event::Progress(k as f64 / count, format!("Adding {}", stem(f))));
                 let s = Pdf::open_rw(f, pw).with_context(|| f.display().to_string())?;
+                counts.push(s.page_count());
                 crate::merge::graft_pages(&mut all, lopdf::Document::load_mem(&s.save()?)?, usize::MAX, Some(&stem(f)))?;
             }
             all.prune_objects();
             let mut v = vec![];
             all.save_to(&mut v)?;
             let d = Pdf::load(Arc::new(v), None)?;
-            let p = fresh(&dir_for(&inputs[0]), &format!("{} merged", stem(&inputs[0])), "pdf");
+            if id == "weave" { d.move_pages(&crate::more::interleave(&counts, get("flip") == "yes"), 0)?; }
+            let p = fresh(&dir_for(&inputs[0]), &format!("{} {}", stem(&inputs[0]), if id == "weave" { "interleaved" } else { "merged" }), "pdf");
             write_atomic(&p, &d.save()?)?;
+            emit(Event::Output(p));
+            return Ok(());
+        }
+        Takes::Any if id == "zip" => {
+            use std::io::Write;
+            let p = fresh(&dir_for(&inputs[0]), &if inputs.len() == 1 { stem(&inputs[0]) } else { "Files".into() }, "zip");
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+            let mut used = std::collections::HashSet::new();
+            for (k, f) in inputs.iter().enumerate() {
+                emit(Event::Progress(k as f64 / count, stem(f)));
+                let (n, e) = (stem(f), f.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
+                let name = (1..).map(|k| if k == 1 { format!("{n}{e}") } else { format!("{n} ({k}){e}") }).find(|x| !used.contains(x)).unwrap();
+                used.insert(name.clone());
+                z.start_file(name, zip::write::SimpleFileOptions::default().large_file(true))?;
+                z.write_all(&std::fs::read(f).with_context(|| f.display().to_string())?)?;
+            }
+            write_atomic(&p, &z.finish()?.into_inner())?;
             emit(Event::Output(p));
             return Ok(());
         }
@@ -617,11 +666,13 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     d.enable_form();
                     let list = pages()?;
                     let target = if list.len() > 1 { let t = fresh(&dir, &format!("{name} images"), ""); std::fs::create_dir(&t)?; t } else { dir.clone() };
-                    let png = get("format") == "png";
                     for (j, i) in list.iter().enumerate() {
                         step(j as f64 / list.len() as f64);
                         let img = DynamicImage::ImageRgb8(d.render_rgb(*i, num("dpi")?.clamp(10., 1200.))?);
-                        let v = if png { let mut v = vec![]; img.write_to(&mut std::io::Cursor::new(&mut v), image::ImageFormat::Png)?; v } else { surgery::jpeg(&img, 90)? };
+                        let img = if get("tone") == "gray" { DynamicImage::ImageLuma8(img.to_luma8()) } else { img };
+                        let as_is = match get("format") { "png" => Some(image::ImageFormat::Png), "webp" => Some(image::ImageFormat::WebP), "tiff" => Some(image::ImageFormat::Tiff), "bmp" => Some(image::ImageFormat::Bmp), _ => None };
+                        let img = if get("format") == "webp" { DynamicImage::ImageRgb8(img.to_rgb8()) } else { img };
+                        let v = match as_is { Some(f) => { let mut v = vec![]; img.write_to(&mut std::io::Cursor::new(&mut v), f)?; v } None => surgery::jpeg(&img, 90)? };
                         write_atomic(&fresh(&target, &format!("{name} page {}", i + 1), get("format")), &v)?;
                     }
                     let o = if list.len() > 1 { target } else { fresh_last(&dir, &format!("{name} page {}", list[0] + 1), get("format")) };
@@ -762,13 +813,78 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     notes.push("Cropping hides the margins; the content there is still in the file. Use Redact to remove something for good.".into());
                     done.push((format!("{name} cropped"), "pdf", d.save()?));
                 }
+                "reverse" => { d.move_pages(&(0..n).rev().collect::<Vec<_>>(), 0)?; done.push((format!("{name} reversed"), "pdf", d.save()?)); }
+                "halves" => {
+                    done.push((format!("{name} halves"), "pdf", crate::more::halves(&d, &pages()?, get("cut") == "rows")?));
+                    notes.push("Each half still holds the hidden other half. Use Pages to pictures if that matters.".into());
+                }
+                "tilt" => { let p = pages()?; d.tilt(&p, num("deg")?, get("grow") == "yes")?; done.push((format!("{name} rotated"), "pdf", d.save()?)); }
+                "onepage" => { d.flatten()?; done.push((format!("{name} one page"), "pdf", d.one_page(num("across")? as usize, num("gap")?)?)); }
+                "blanks" => {
+                    d.enable_form();
+                    let b = crate::more::blanks(&d, get("kind") == "scan", &mut step)?;
+                    if b.is_empty() { notes.push(format!("{name} has no blank pages.")); } else if b.len() == n { notes.push(format!("Every page of {name} is blank, so nothing was changed.")); } else {
+                        notes.push(format!("Removed page{} {}.", if b.len() == 1 { "" } else { "s" }, b.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", ")));
+                        d.delete_pages(&b)?;
+                        done.push((format!("{name} no blanks"), "pdf", surgery::purge_deleted(&d.save()?)?));
+                    }
+                }
+                "contents" => { crate::more::contents(&mut d, if get("title").trim().is_empty() { "Contents" } else { get("title") })?; done.push((format!("{name} with contents"), "pdf", d.save()?)); }
+                "gray" => {
+                    d.flatten()?;
+                    let (v, real) = crate::more::gray(&d.save()?)?;
+                    if !real { notes.push("It looks gray everywhere, but the colors are still stored underneath. With Ghostscript installed they are truly converted.".into()); }
+                    done.push((format!("{name} gray"), "pdf", v));
+                }
+                "invert" => { d.flatten()?; done.push((format!("{name} inverted"), "pdf", crate::more::invert(&d.save()?)?)); }
+                "textcolor" => done.push((format!("{name} recolored"), "pdf", crate::more::recolor_text(&d.save()?, parse_color(get("color")), get("white") != "change")?)),
+                "raster" => { d.enable_form(); done.push((format!("{name} pictures"), "pdf", crate::more::raster(&d, num("dpi")?, &mut step)?)); }
+                "outlines" => { d.flatten()?; done.push((format!("{name} outlines"), "pdf", crate::more::outlines(&d.save()?)?)); }
+                "webview" => done.push((format!("{name} web"), "pdf", crate::more::web_view(&d.save()?)?)),
+                "sizes" => { if inputs.len() > 1 { notes.push(format!("{name}:")); } notes.extend(crate::more::sizes(&d)); }
+                "pics" => {
+                    let v = crate::more::pictures(&d.save()?, &mut step)?;
+                    if v.is_empty() { notes.push(format!("{name} has no pictures in it.")); }
+                    let w = v.len().to_string().len();
+                    for (k, (e, b)) in v.into_iter().enumerate() { done.push((format!("{name} picture {:0w$}", k + 1), e, b)); }
+                }
+                "pdf2md" => { let s = crate::more::markdown(&d, &mut step)?; if s.trim().is_empty() { notes.push(format!("{name} has no text. If it is a scan, run OCR PDF first.")); } else { done.push((name.clone(), "md", s.into_bytes())); } }
+                "pdf2json" => { let v = crate::more::json(&d, &name, &mut step)?; done.push((name.clone(), "json", v)); }
+                "sanitize" => {
+                    let (v, did) = crate::more::sanitize(&d.save()?, get("comments") == "remove")?;
+                    notes.push(if did.is_empty() { format!("{name} had nothing hidden in it that this tool looks for.") } else { format!("Removed: {}.", did.join(", ")) });
+                    notes.push("Searchable text behind scans and cropped-off margins are kept. Pages to pictures removes those too.".into());
+                    done.push((format!("{name} cleaned"), "pdf", v));
+                }
+                "uncomment" => {
+                    let mut k = 0;
+                    d.restructure(|x| { k = crate::more::uncomment(x)?; x.prune_objects(); Ok(()) })?;
+                    if k == 0 { notes.push(format!("{name} has no comments.")); } else { notes.push(format!("Removed {k}.")); done.push((format!("{name} no comments"), "pdf", d.save()?)); }
+                }
+                "ocrwords" => {
+                    let t = Scratch::new()?;
+                    let lang = get("lang");
+                    if !lang.chars().all(|c| c.is_ascii_alphanumeric() || "+_".contains(c)) || lang.is_empty() { bail!("“{lang}” is not a language code."); }
+                    let mut all = vec![];
+                    for i in 0..n {
+                        step(i as f64 / n as f64);
+                        if d.text(i)?.trim().chars().count() > 8 { continue; }
+                        let png = t.0.join("p.png");
+                        d.render_rgb(i, 300.)?.save(&png)?;
+                        let r = quiet(Command::new(tesseract().unwrap()).arg(&png).arg("-").args(["-l", lang, "--dpi", "300", "tsv"])).output()?;
+                        if !r.status.success() { bail!("OCR failed: {}", String::from_utf8_lossy(&r.stderr).trim()); }
+                        all.extend(crate::more::words(&String::from_utf8_lossy(&r.stdout), i, 300.));
+                        d.trim_pages(4);
+                    }
+                    done.push(("words".into(), "json", serde_json::to_vec(&all)?));
+                }
                 "flatten" => { d.flatten()?; done.push((format!("{name} flattened"), "pdf", d.save()?)); }
                 "clean" => done.push((format!("{name} clean"), "pdf", surgery::strip_metadata(&d.save()?)?)),
                 _ => bail!("There is no tool called “{id}”."),
             }
         }
         let many = done.len() > 3;
-        let target = if many { let t = fresh(&dir, &format!("{name} split"), ""); std::fs::create_dir(&t)?; t } else { dir };
+        let target = if many { let t = fresh(&dir, &format!("{name} {}", if id == "pics" { "pictures" } else { "split" }), ""); std::fs::create_dir(&t)?; t } else { dir };
         for (s, ext, data) in done {
             let p = fresh(&target, &s, ext);
             write_atomic(&p, &data)?;
@@ -892,10 +1008,17 @@ fn file_name(s: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>().trim_matches(['.', ' ']).to_string()
 }
 pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
+    match crate::import::special(f, dir)? {
+        Some(p) => Ok(p),
+        None => libre(f, dir, false),
+    }
+}
+/// `web`: a page of HTML, laid out like a document
+pub fn libre(f: &Path, dir: &Path, web: bool) -> Result<PathBuf> {
     let Some(exe) = libreoffice() else { bail!(missing("office2pdf").unwrap()) };
     let prof = dir.join("profile").to_string_lossy().replace('\\', "/");
     let slash = if prof.starts_with('/') { "" } else { "/" };
-    let r = quiet(Command::new(exe).arg(format!("-env:UserInstallation=file://{slash}{}", prof.replace(' ', "%20"))).args(["--headless", "--convert-to", "pdf", "--outdir"]).arg(dir).arg(std::path::absolute(f)?)).output()?;
+    let r = quiet(Command::new(exe).arg(format!("-env:UserInstallation=file://{slash}{}", prof.replace(' ', "%20"))).args(["--headless", if web { "--writer" } else { "--norestore" }, "--convert-to", if web { "pdf:writer_web_pdf_Export" } else { "pdf" }, "--outdir"]).arg(dir).arg(std::path::absolute(f)?)).output()?;
     let made = dir.join(format!("{}.pdf", f.file_stem().unwrap_or_default().to_string_lossy()));
     if !made.exists() {
         bail!("LibreOffice could not convert {}. {}", f.display(), String::from_utf8_lossy(&r.stderr).trim());
@@ -904,11 +1027,11 @@ pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
 }
 /// Tools the editor can run on the open document itself
 pub fn in_place(id: &str) -> bool {
-    find(id).is_some_and(chains) && !matches!(id, "split" | "extract" | "protect" | "unlock" | "certsign" | "repair" | "poster")
+    find(id).is_some_and(chains) && !matches!(id, "split" | "extract" | "sizes" | "protect" | "unlock" | "certsign" | "repair" | "poster")
 }
 /// Tools that turn a PDF into a PDF, and so can follow one another
 pub fn chains(t: &Tool) -> bool {
-    t.takes == Takes::EachPdf && !t.id.starts_with("pdf2") && !matches!(t.id, "action" | "checksign" | "comments" | "inks" | "formdata" | "formfill")
+    t.takes == Takes::EachPdf && !t.id.starts_with("pdf2") && t.group < 9 && !matches!(t.id, "action" | "sizes" | "pics" | "checksign" | "comments" | "inks" | "formdata" | "formfill")
 }
 fn press(d: &Pdf, title: &str) -> Result<Vec<u8>> {
     let t = Scratch::new()?;
@@ -1151,8 +1274,15 @@ pub fn human(n: usize) -> String {
 /// Decoded picture turned upright, plus the original JPEG bytes when they can be used as they are.
 pub fn load_image(f: &Path) -> Result<(image::RgbaImage, Option<Vec<u8>>)> {
     let data = std::fs::read(f).with_context(|| f.display().to_string())?;
-    let bad = || format!("{} is not a picture this app can read.", f.display());
-    let r = image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
+    let (img, keep) = decode_image(&data).with_context(|| f.display().to_string())?;
+    Ok((img, keep.then_some(data)))
+}
+/// The picture, and whether its bytes are a plain JPEG that can be used as it is
+pub fn decode_image(data: &[u8]) -> Result<(image::RgbaImage, bool)> {
+    if data.starts_with(b"8BPS") { return Ok((crate::import::psd(data)?, false)); }
+    if data.get(4..8) == Some(b"ftyp") { return Ok((crate::import::heic(data)?, false)); }
+    let bad = || "This is not a picture this app can read.";
+    let r = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
     let is_jpg = r.format() == Some(image::ImageFormat::Jpeg);
     let mut dec = r.into_decoder().with_context(bad)?;
     let rot = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -1160,7 +1290,7 @@ pub fn load_image(f: &Path) -> Result<(image::RgbaImage, Option<Vec<u8>>)> {
     let mut img = DynamicImage::from_decoder(dec).with_context(bad)?;
     img.apply_orientation(rot);
     let keep = is_jpg && rgb && rot == image::metadata::Orientation::NoTransforms;
-    Ok((img.to_rgba8(), keep.then_some(data)))
+    Ok((img.to_rgba8(), keep))
 }
 
 fn compare(a: &Path, b: &Path, pw: Option<&str>, out: &Path, emit: &mut dyn FnMut(Event)) -> Result<()> {

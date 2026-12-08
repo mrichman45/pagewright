@@ -26,7 +26,8 @@ impl Report {
     pub fn line(&mut self, text: &str, size: f64, bold: bool, color: Rgb, indent: f64) -> Result<()> {
         let st = Style { size, bold, color, ..Default::default() };
         // Letters the built-in fonts lack would stop the whole report.
-        let text: String = text.chars().map(|c| { let n = c as u32; if (0x590..0x1e00).contains(&n) || (0x2e80..0xfb00).contains(&n) || n >= 0xfb50 { '?' } else if c.is_control() { ' ' } else { c } }).collect();
+        let fine = crate::script::shape(text, &st).is_ok();
+        let text: String = text.chars().map(|c| { let n = c as u32; if fine { if c.is_control() { ' ' } else { c } } else if (0x590..0x1e00).contains(&n) || (0x2e80..0xfb00).contains(&n) || n >= 0xfb50 { '?' } else if c.is_control() { ' ' } else { c } }).collect();
         for row in self.pdf.wrap_text(&text, &st, 612. - 2. * SIDE - indent) {
             if self.y + size * 1.3 > 792. - SIDE {
                 self.page += 1;

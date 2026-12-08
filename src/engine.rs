@@ -659,13 +659,31 @@ impl Pdf {
     }
     /// Upright (as displayed) text with its top-left corner at `at`, one object per line.
     pub fn add_text(&mut self, i: usize, at: Pt, text: &str, st: &Style) -> Result<()> {
-        check_chars(text)?;
+        check_chars(&script::pieces(text).into_iter().filter(|p| !p.0).map(|p| p.1).collect::<Vec<_>>().join(" "))?;
         // Right-to-left lines end at a shared right-hand edge.
         let back = script::rtl(text);
         let widest = if back { text.lines().map(|l| self.text_width(l, st)).fold(0., f64::max) } else { 0. };
         self.layered(&[i], false, |_, l, k, _, inv| {
             for (n, line) in text.lines().enumerate().filter(|l| !l.1.trim().is_empty()) {
                 let y = at.y + st.size * (0.92 + 1.2 * n as f64);
+                let parts = script::pieces(line);
+                if parts.iter().any(|p| p.0) {
+                    // Color emoji go in as small pictures between the words.
+                    let mut x = at.x;
+                    for (emoji, t) in parts {
+                        if emoji {
+                            for (img, wide, up) in script::emoji(&t)? {
+                                let (w, h) = (wide * st.size, wide * st.size * img.height() as f64 / img.width() as f64);
+                                l.insert(k, l.image_obj(&img, None, &Mat::new(w, 0., 0., -h, x, y + up * st.size).then(inv))?)?;
+                                x += w;
+                            }
+                        } else {
+                            if !t.trim().is_empty() { l.insert(k, l.new_text(&t, st, &Mat::new(st.size, 0., 0., -st.size, x, y).then(inv))?)?; }
+                            x += l.text_width(&t, st);
+                        }
+                    }
+                    continue;
+                }
                 l.insert(k, l.new_text(line, st, &Mat::new(st.size, 0.0, 0.0, -st.size, if back { at.x + widest - l.text_width(line, st) } else { at.x }, y).then(inv))?)?;
             }
             Ok(())
@@ -1674,6 +1692,91 @@ impl Pdf {
             self.close_pages();
         }
         Ok(())
+    }
+    /// Turn the drawing on pages by any angle, clockwise. `grow`: make the page big enough for all of it.
+    pub fn tilt(&mut self, pages: &[usize], deg: f64, grow: bool) -> Result<()> {
+        self.flatten()?;
+        let mut jobs = vec![];
+        for i in pages {
+            let (w, h) = self.page_size(*i);
+            let (s, c) = deg.to_radians().sin_cos();
+            let m = self.view_matrix(*i)?;
+            let f = Mat::new(c, s, -s, c, w / 2. - c * w / 2. + s * h / 2., h / 2. - s * w / 2. - c * h / 2.);
+            jobs.push((*i, m.then(&f).then(&m.inv()), grow.then(|| m.inv().rect(&f.rect(&Rect::new(0., 0., w, h))))));
+        }
+        self.restructure(|doc| {
+            let ids = doc.get_pages();
+            for (i, f, size) in &jobs {
+                let id = *ids.get(&(*i as u32 + 1)).ok_or_else(|| anyhow!("Page {} is missing.", i + 1))?;
+                content::mirror(doc, id, f)?;
+                if let Some(r) = size {
+                    let d = doc.get_object_mut(id)?.as_dict_mut()?;
+                    let b: Vec<lopdf::Object> = [r.x0, r.y0, r.x1, r.y1].iter().map(|v| lopdf::Object::Real(*v as f32)).collect();
+                    [&b"CropBox"[..], b"TrimBox", b"BleedBox", b"ArtBox"].iter().for_each(|k| { d.remove(k); });
+                    d.set("MediaBox", b.clone());
+                    d.set("CropBox", b);
+                }
+            }
+            Ok(())
+        })
+    }
+    /// All pages on one big page, `across` in each row.
+    pub fn one_page(&self, across: usize, gap: f64) -> Result<Vec<u8>> {
+        let n = self.page_count();
+        let sizes: Vec<(f64, f64)> = (0..n).map(|i| self.page_size(i)).collect();
+        let rows: Vec<&[(f64, f64)]> = sizes.chunks(across.max(1)).collect();
+        let wide = rows.iter().map(|r| r.iter().map(|s| s.0).sum::<f64>() + gap * (r.len() - 1) as f64).fold(0., f64::max);
+        let tall = rows.iter().map(|r| r.iter().map(|s| s.1).fold(0., f64::max)).sum::<f64>() + gap * (rows.len() - 1) as f64;
+        // No PDF page may be longer than 200 inches.
+        let z = (14400. / wide.max(tall)).min(1.);
+        let out = Pdf::new()?;
+        out.insert_blank(0, wide * z, tall * z)?;
+        let p = out.page(0)?;
+        let (mut i, mut y) = (0, 0.);
+        for r in rows {
+            let high = r.iter().map(|s| s.1).fold(0., f64::max);
+            let full = r.iter().map(|s| s.0).sum::<f64>() + gap * (r.len() - 1) as f64;
+            let mut x = if across == 1 { (wide - full) / 2. } else { 0. };
+            for s in r {
+                unsafe {
+                    let f = FPDF_NewXObjectFromPage(out.doc, self.doc, i as c_int);
+                    if f.is_null() {
+                        bail!("Page {} could not be added.", i + 1);
+                    }
+                    let o = FPDF_NewFormObjectFromXObject(f);
+                    FPDFPageObj_Transform(o, z, 0., 0., z, x * z, (tall - y - s.1) * z);
+                    FPDFPage_InsertObject(p, o);
+                    FPDF_CloseXObject(f);
+                }
+                x += s.0 + gap;
+                i += 1;
+            }
+            y += high + gap;
+        }
+        out.commit(p)?;
+        out.close_pages();
+        out.save()
+    }
+    /// Put recognized words behind a scan, invisible but searchable.
+    pub fn add_words(&mut self, words: &[crate::more::Word]) -> Result<()> {
+        let mut pages: Vec<usize> = words.iter().map(|w| w.page).collect();
+        pages.dedup();
+        self.layered(&pages, false, |_, l, k, i, inv| {
+            let p = l.page(k)?;
+            for w in words.iter().filter(|w| w.page == i && !w.text.trim().is_empty()) {
+                let [x0, y0, x1, y1] = w.area;
+                let st = Style { size: (y1 - y0).max(1.), ..Default::default() };
+                // A letter no font has must not stop the rest.
+                let (Ok(o), wide) = (l.new_text(&w.text, &st, &Mat::new(1., 0., 0., 1., 0., 0.)), l.text_width(&w.text, &st) / st.size) else { continue };
+                let m = Mat::new((x1 - x0) / wide.max(0.01), 0., 0., -(y1 - y0), x0, y1 - (y1 - y0) * 0.12).then(inv);
+                set_matrix(o, &m);
+                unsafe {
+                    FPDFTextObj_SetTextRenderMode(o, 3);
+                    FPDFPage_InsertObject(p, o);
+                }
+            }
+            l.commit(p)
+        })
     }
     /// Several pages per sheet, or a fold-in-half booklet.
     pub fn n_up(&self, across: usize, down: usize, sheet: (f64, f64)) -> Result<Vec<u8>> {

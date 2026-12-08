@@ -412,3 +412,132 @@ impl Baked {
         self.codes.iter().map(|c| format!("{c:04X}")).collect()
     }
 }
+
+// ---------------------------------------------------------------- color emoji
+
+fn emoji_start(c: char, next: Option<char>) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF) || next == Some('\u{FE0F}') || matches!(c as u32, 0x2705 | 0x274C | 0x2728 | 0x2B50 | 0x2753 | 0x2757 | 0x231A | 0x231B | 0x23F0 | 0x26A1 | 0x2B55)
+}
+/// Split text into words (false) and emoji (true).
+pub fn pieces(t: &str) -> Vec<(bool, String)> {
+    let c: Vec<char> = t.chars().collect();
+    let mut v: Vec<(bool, String)> = vec![];
+    for k in 0..c.len() {
+        let after = v.last().is_some_and(|l| l.0) && (matches!(c[k], '\u{FE0F}' | '\u{200D}' | '\u{20E3}') || k > 0 && c[k - 1] == '\u{200D}');
+        let e = after || emoji_start(c[k], c.get(k + 1).copied());
+        match v.last_mut() {
+            Some(l) if l.0 == e => l.1.push(c[k]),
+            _ => v.push((e, c[k].to_string())),
+        }
+    }
+    v
+}
+struct Easel<'a> {
+    face: &'a ttf_parser::Face<'a>,
+    map: tiny_skia::Pixmap,
+    at: Vec<tiny_skia::Transform>,
+    shape: Option<tiny_skia::Path>,
+    clips: Vec<tiny_skia::Mask>,
+}
+struct Trace(tiny_skia::PathBuilder);
+impl ttf_parser::OutlineBuilder for Trace {
+    fn move_to(&mut self, x: f32, y: f32) { self.0.move_to(x, y) }
+    fn line_to(&mut self, x: f32, y: f32) { self.0.line_to(x, y) }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) { self.0.quad_to(a, b, x, y) }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) { self.0.cubic_to(a, b, c, d, x, y) }
+    fn close(&mut self) { self.0.close() }
+}
+impl Easel<'_> {
+    fn clip(&mut self, p: Option<tiny_skia::Path>) {
+        let t = *self.at.last().unwrap();
+        let m = match (self.clips.last().cloned(), p) {
+            (Some(mut m), Some(p)) => { m.intersect_path(&p, tiny_skia::FillRule::Winding, true, t); m }
+            (None, Some(p)) => { let mut m = tiny_skia::Mask::new(self.map.width(), self.map.height()).unwrap(); m.fill_path(&p, tiny_skia::FillRule::Winding, true, t); m }
+            (m, None) => m.unwrap_or_else(|| tiny_skia::Mask::new(self.map.width(), self.map.height()).unwrap()),
+        };
+        self.clips.push(m);
+    }
+}
+impl<'a> ttf_parser::colr::Painter<'a> for Easel<'_> {
+    fn outline_glyph(&mut self, g: ttf_parser::GlyphId) {
+        let mut t = Trace(tiny_skia::PathBuilder::new());
+        self.face.outline_glyph(g, &mut t);
+        self.shape = t.0.finish();
+    }
+    fn paint(&mut self, p: ttf_parser::colr::Paint<'a>) {
+        use tiny_skia::*;
+        use ttf_parser::colr::Paint as P;
+        let Some(shape) = &self.shape else { return };
+        let tone = |c: ttf_parser::RgbaColor| Color::from_rgba8(c.red, c.green, c.blue, c.alpha);
+        let stops = |v: Vec<(f32, ttf_parser::RgbaColor)>| v.into_iter().map(|s| GradientStop::new(s.0, tone(s.1))).collect::<Vec<_>>();
+        let shader = match p {
+            P::Solid(c) => Some(Shader::SolidColor(tone(c))),
+            P::LinearGradient(g) => LinearGradient::new(Point::from_xy(g.x0, g.y0), Point::from_xy(g.x1, g.y1), stops(g.stops(0, self.face.variation_coordinates()).map(|s| (s.stop_offset, s.color)).collect()), SpreadMode::Pad, Transform::identity()),
+            P::RadialGradient(g) => RadialGradient::new(Point::from_xy(g.x0, g.y0), Point::from_xy(g.x1, g.y1), g.r1.max(0.01), stops(g.stops(0, &[]).map(|s| (s.stop_offset, s.color)).collect()), SpreadMode::Pad, Transform::identity()),
+            P::SweepGradient(g) => g.stops(0, &[]).next().map(|s| Shader::SolidColor(tone(s.color))),
+        };
+        if let Some(shader) = shader {
+            let paint = Paint { shader, anti_alias: true, ..Default::default() };
+            self.map.fill_path(shape, &paint, FillRule::Winding, *self.at.last().unwrap(), self.clips.last());
+        }
+    }
+    fn push_clip(&mut self) {
+        let p = self.shape.clone();
+        self.clip(p);
+    }
+    fn push_clip_box(&mut self, b: ttf_parser::colr::ClipBox) {
+        let p = tiny_skia::Rect::from_ltrb(b.x_min, b.y_min, b.x_max, b.y_max).map(tiny_skia::PathBuilder::from_rect);
+        self.shape = p.clone();
+        self.clip(p);
+    }
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
+    fn push_layer(&mut self, _: ttf_parser::colr::CompositeMode) {}
+    fn pop_layer(&mut self) {}
+    fn push_transform(&mut self, t: ttf_parser::Transform) {
+        let now = *self.at.last().unwrap();
+        self.at.push(now.pre_concat(tiny_skia::Transform::from_row(t.a, t.b, t.c, t.d, t.e, t.f)));
+    }
+    fn pop_transform(&mut self) {
+        self.at.pop();
+    }
+}
+/// Pictures for a run of emoji: image, width and drop below the line, in parts of the font size
+pub fn emoji(t: &str) -> Result<Vec<(image::RgbaImage, f64, f64)>> {
+    let none = || anyhow!("No color emoji font is installed. {}", if cfg!(windows) { "" } else { "On CachyOS or Arch: sudo pacman -S noto-fonts-emoji" });
+    let f = faces().iter().filter(|f| f.name.contains("emoji")).min_by_key(|f| !(f.name.contains("color") || f.name.starts_with("segoe"))).ok_or_else(none)?;
+    let data = file(&f.path).ok_or_else(none)?;
+    let face = ttf_parser::Face::parse(data, f.index)?;
+    let mut b = rustybuzz::UnicodeBuffer::new();
+    b.push_str(t);
+    b.guess_segment_properties();
+    let out = rustybuzz::shape(&rustybuzz::Face::from_slice(data, f.index).ok_or_else(none)?, &[], b);
+    let em = face.units_per_em() as f32;
+    let mut v = vec![];
+    for (g, p) in out.glyph_infos().iter().zip(out.glyph_positions()) {
+        let id = ttf_parser::GlyphId(g.glyph_id as u16);
+        if p.x_advance <= 0 {
+            continue;
+        }
+        if g.glyph_id == 0 {
+            bail!("The emoji font can’t draw “{t}”.");
+        }
+        let wide = p.x_advance as f64 / em as f64;
+        if let Some(r) = face.glyph_raster_image(id, 136).filter(|r| r.format == ttf_parser::RasterImageFormat::PNG) {
+            let img = image::load_from_memory(r.data)?.to_rgba8();
+            let z = wide / img.width() as f64;
+            let drop = -(r.y as f64) * z;
+            v.push((img, wide, drop.clamp(0., 0.4)));
+            continue;
+        }
+        const PX: f32 = 160.;
+        let z = PX / em;
+        let (w, down, up) = ((wide as f32 * PX).ceil() as u32, PX * 0.25, PX * 1.);
+        let mut e = Easel { face: &face, map: tiny_skia::Pixmap::new(w.max(1), (up + down) as u32).ok_or_else(none)?, at: vec![tiny_skia::Transform::from_row(z, 0., 0., -z, 0., up)], shape: None, clips: vec![] };
+        face.paint_color_glyph(id, 0, ttf_parser::RgbaColor::new(0, 0, 0, 255), &mut e).ok_or_else(|| anyhow!("The emoji font can’t draw “{t}”."))?;
+        let img = image::RgbaImage::from_raw(e.map.width(), e.map.height(), e.map.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect()).unwrap();
+        v.push((img, wide, 0.25));
+    }
+    Ok(v)
+}

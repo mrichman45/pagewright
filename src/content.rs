@@ -766,6 +766,156 @@ pub fn tag(doc: &mut Document, page: ObjectId, texts: usize, pics: usize, shows:
     doc.get_object_mut(page)?.as_dict_mut()?.set("Contents", id);
     Ok(())
 }
+/// Every token and composite object; an inline picture counts as one.
+fn tokens(s: &[u8]) -> Result<Vec<Range<usize>>> {
+    let (mut v, mut i) = (vec![], 0);
+    loop {
+        i = skip(s, i);
+        if i >= s.len() {
+            return Ok(v);
+        }
+        let mut e = object_end(s, i).ok_or_else(|| anyhow!("This page is damaged."))?;
+        if &s[i..e] == b"BI" {
+            let id = (e..s.len()).find(|k| s[*k..].starts_with(b"ID") && ws(s[k - 1]) && s.get(k + 2).is_some_and(|c| ws(*c)));
+            e = id.and_then(|a| (a + 3..s.len()).find(|k| s[*k..].starts_with(b"EI") && ws(s[k - 1]) && s.get(k + 2).is_none_or(|c| ws(*c)))).ok_or_else(|| anyhow!("This page is damaged."))? + 2;
+        }
+        v.push(i..e);
+        i = e;
+    }
+}
+fn is_op(t: &[u8]) -> bool {
+    !matches!(t[0], b'/' | b'(' | b'<' | b'[' | b'+' | b'-' | b'.' | b'0'..=b'9') && !matches!(t, b"true" | b"false" | b"null")
+}
+/// Paint all text one color, leaving everything drawn around it alone.
+pub fn recolor(s: &[u8], c: [u8; 3], keep_white: bool) -> Result<Vec<u8>> {
+    let ours = format!(" {:.4} {:.4} {:.4} rg\n", c[0] as f64 / 255., c[1] as f64 / 255., c[2] as f64 / 255.).into_bytes();
+    // Current color space and color, as written
+    #[derive(Clone)]
+    struct Fill(Vec<u8>, Vec<u8>, bool);
+    let mut now = Fill(vec![], b"0 g".to_vec(), false);
+    let (mut stack, mut inside, mut from, mut out, mut kept) = (vec![], false, None::<usize>, vec![], 0);
+    for t in tokens(s)? {
+        let a = *from.get_or_insert(t.start);
+        let op = &s[t.clone()];
+        if !is_op(op) {
+            continue;
+        }
+        from = None;
+        let mut paint = false;
+        match op {
+            b"q" => stack.push(now.clone()),
+            b"Q" => now = stack.pop().unwrap_or(now),
+            b"cs" => {
+                now = Fill(s[a..t.end].to_vec(), vec![], false);
+                paint = true;
+            }
+            b"g" | b"rg" | b"k" | b"sc" | b"scn" => {
+                let n: Vec<f64> = String::from_utf8_lossy(&s[a..t.start]).split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                let white = !n.is_empty() && n.iter().all(|x| if op == b"k" || (n.len() == 4 && op != b"g") { *x < 0.02 } else { *x > 0.98 });
+                now = Fill(if op == b"sc" || op == b"scn" { std::mem::take(&mut now.0) } else { vec![] }, s[a..t.end].to_vec(), white);
+                paint = true;
+            }
+            _ => {}
+        }
+        let white = keep_white && now.2;
+        if inside && paint {
+            out.extend(&s[kept..a]);
+            if white {
+                out.extend([&b" "[..], &now.0, b" ", &now.1, b"\n"].concat());
+            } else {
+                out.extend(&ours);
+            }
+            kept = t.end;
+        } else if op == b"BT" {
+            inside = true;
+            if !white {
+                out.extend(&s[kept..t.end]);
+                out.extend(&ours);
+                kept = t.end;
+            }
+        } else if op == b"ET" {
+            inside = false;
+            out.extend(&s[kept..t.end]);
+            out.extend([&b" "[..], &now.0, b" ", &now.1, b"\n"].concat());
+            kept = t.end;
+        }
+    }
+    out.extend(&s[kept..]);
+    Ok(out)
+}
+/// Cut out what belongs to layers that are switched off.
+pub fn drop_layers(doc: &mut Document, off: &HashSet<ObjectId>) -> Result<()> {
+    let hidden = |doc: &Document, o: &Object| -> bool {
+        if o.as_reference().is_ok_and(|r| off.contains(&r)) {
+            return true;
+        }
+        // A group of layers: hidden when every one of them is.
+        let Some(Ok(g)) = doc.dereference(o).ok().and_then(|o| o.1.as_dict().ok()).map(|d| d.get(b"OCGs")) else { return false };
+        match g {
+            Object::Reference(r) if off.contains(r) => true,
+            g => doc.dereference(g).ok().and_then(|g| g.1.as_array().ok()).is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_reference().is_ok_and(|r| off.contains(&r)))),
+        }
+    };
+    let cut = |doc: &Document, s: &[u8], res: &Dictionary| -> Result<Vec<u8>> {
+        let props = res.get(b"Properties").and_then(|p| doc.dereference(p)).and_then(|p| p.1.as_dict()).cloned().unwrap_or_default();
+        let t = tokens(s)?;
+        let (mut out, mut kept, mut depth, mut start) = (vec![], 0, 0, None::<(usize, usize)>);
+        for (k, r) in t.iter().enumerate() {
+            match &s[r.clone()] {
+                b"BMC" | b"BDC" => {
+                    depth += 1;
+                    if start.is_none() && k > 1 && &s[t[k - 2].clone()] == b"/OC" && s[t[k - 1].start] == b'/' && props.get(&s[t[k - 1].start + 1..t[k - 1].end]).is_ok_and(|o| hidden(doc, o)) {
+                        start = Some((t[k - 2].start, depth));
+                    }
+                }
+                b"EMC" => {
+                    if let Some((a, _)) = start.filter(|x| x.1 == depth) {
+                        out.extend(&s[kept..a]);
+                        kept = r.end;
+                        start = None;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        out.extend(&s[kept..]);
+        Ok(out)
+    };
+    for id in doc.get_pages().into_values().collect::<Vec<_>>() {
+        let p = Page::read(doc, id)?;
+        let new = cut(doc, &p.src, &resources(doc, id)?)?;
+        let new = doc.add_object(Stream::new(Dictionary::new(), new));
+        doc.get_object_mut(id)?.as_dict_mut()?.set("Contents", new);
+        // Comments can belong to a layer too.
+        let Ok(a) = doc.get_dictionary(id)?.get(b"Annots").and_then(|a| doc.dereference(a)).and_then(|a| a.1.as_array()).cloned() else { continue };
+        let keep: Vec<Object> = a.into_iter().filter(|o| !doc.dereference(o).ok().and_then(|o| o.1.as_dict().ok()?.get(b"OC").ok()).is_some_and(|o| hidden(doc, o))).collect();
+        doc.get_object_mut(id)?.as_dict_mut()?.set("Annots", keep);
+    }
+    let parts: Vec<ObjectId> = doc.objects.iter().filter(|o| o.1.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Form" || t == b"Image"))).map(|o| *o.0).collect();
+    for id in parts {
+        let s = doc.get_object(id)?.as_stream()?.clone();
+        if s.dict.get(b"OC").is_ok_and(|o| hidden(doc, o)) {
+            doc.set_object(id, Stream::new(lopdf::dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, vec![]));
+        } else if s.dict.get(b"Subtype").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Form") {
+            if let Ok(res) = s.dict.get(b"Resources").and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()).cloned() {
+                if res.has(b"Properties") {
+                    let src = if s.dict.has(b"Filter") { s.decompressed_content()? } else { s.content.clone() };
+                    let new = cut(doc, &src, &res)?;
+                    let s = doc.get_object_mut(id)?.as_stream_mut()?;
+                    s.dict.remove(b"Filter");
+                    s.dict.remove(b"DecodeParms");
+                    s.set_content(new);
+                }
+            }
+        }
+    }
+    // Their names would still tell.
+    for id in off {
+        doc.set_object(*id, Dictionary::new());
+    }
+    Ok(())
+}
 /// Draw on top of a page, in plain page space.
 pub fn over(doc: &mut Document, page: ObjectId, body: Vec<u8>) -> Result<()> {
     let p = Page::read(doc, page)?;

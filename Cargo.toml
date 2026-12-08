@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -20,7 +20,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 lopdf = { version = "0.38", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+log = "0.4"
 dirs = "6"
 open = "5"
 ab_glyph = "0.2"
@@ -38,6 +39,12 @@ p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rustls-native-certs = "0.8"
 spellbook = "0.4"
 rustybuzz = "0.20"
+zune-heic = "0.5"
+mail-parser = "0.11"
+cfb = "0.10"
+mobi = "0.8"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 des = "0.8"
@@ -53,7 +60,7 @@ x11rb = "0.13"
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = "0.1"

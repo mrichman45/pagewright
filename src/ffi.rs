@@ -176,6 +176,7 @@ api! {
     FPDFTextObj_GetFontSize(o: H, s: *mut c_float) -> c_int;
     FPDFTextObj_GetText(o: H, tp: H, buf: *mut u16, len: c_ulong) -> c_ulong;
     FPDFTextObj_GetTextRenderMode(o: H) -> c_int;
+    FPDFTextObj_SetTextRenderMode(o: H, m: c_int) -> c_int;
     FPDFFont_GetBaseFontName(f: H, buf: *mut c_char, len: usize) -> usize;
     FPDFFont_GetIsEmbedded(f: H) -> c_int;
     FPDFFont_GetFlags(f: H) -> c_int;

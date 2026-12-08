@@ -23,9 +23,10 @@ Section
   ; Offer "Open with" for PDFs without taking over the default app
   WriteRegStr HKCU "Software\Classes\Pagewright.pdf\shell\open\command" "" '"$INSTDIR\pagewright.exe" "%1"'
   WriteRegStr HKCU "Software\Classes\.pdf\OpenWithProgids" "Pagewright.pdf" ""
+  nsExec::Exec '"$INSTDIR\pagewright.exe" --menu on'
   WriteRegStr HKCU "${UN}" "DisplayName" "Pagewright"
   WriteRegStr HKCU "${UN}" "DisplayIcon" "$INSTDIR\pagewright.exe"
-  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.5.1"
+  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.6.0"
   WriteRegStr HKCU "${UN}" "UninstallString" '"$INSTDIR\uninstall.exe"'
 SectionEnd
 Section "Uninstall"
@@ -36,6 +37,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Pagewright.lnk"
   DeleteRegKey HKCU "Software\Classes\Pagewright.pdf"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.pdf\shell\Pagewright"
   DeleteRegValue HKCU "Software\Classes\.pdf\OpenWithProgids" "Pagewright.pdf"
   DeleteRegKey HKCU "${UN}"
 SectionEnd

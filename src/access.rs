@@ -49,7 +49,7 @@ fn known(doc: &Document) -> BTreeMap<(ObjectId, usize), String> {
 }
 
 /// Reading order: columns left to right, each from top to bottom.
-fn order(mut v: Vec<(Rect, usize)>, depth: usize) -> Vec<usize> {
+pub fn order(mut v: Vec<(Rect, usize)>, depth: usize) -> Vec<usize> {
     if v.len() < 2 || depth > 12 {
         return v.into_iter().map(|x| x.1).collect();
     }
@@ -80,13 +80,13 @@ fn order(mut v: Vec<(Rect, usize)>, depth: usize) -> Vec<usize> {
 }
 
 /// Pieces of text that stand in rows and columns: rows of cells, each cell the pieces in it
-struct Table {
-    area: Rect,
-    rows: Vec<Vec<Vec<usize>>>,
-    head: bool,
+pub struct Table {
+    pub area: Rect,
+    pub rows: Vec<Vec<Vec<usize>>>,
+    pub head: bool,
 }
 /// `cells`: box, number, words, bold
-fn tables(cells: &[(Rect, usize, String, bool)], wide: f64) -> Vec<Table> {
+pub fn tables(cells: &[(Rect, usize, String, bool)], wide: f64) -> Vec<Table> {
     let mut v: Vec<&(Rect, usize, String, bool)> = cells.iter().filter(|c| !c.2.trim().is_empty() && c.0.w() < wide * 0.5 && c.2.chars().count() < 90).collect();
     v.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
     let mut rows: Vec<(Rect, Vec<&(Rect, usize, String, bool)>)> = vec![];

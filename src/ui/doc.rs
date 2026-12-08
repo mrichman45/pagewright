@@ -266,6 +266,8 @@ pub struct DocView {
     pub poly: Option<(usize, Vec<Pt>, bool)>,
     /// Set when a date field was clicked
     pub ask_date: bool,
+    /// Width of a thumbnail in the sidebar
+    pub thumb: f32,
     /// What the form's fields held when last worked out
     answers: crate::structure::Values,
     /// A form button's name and script, waiting to run
@@ -324,7 +326,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -1462,6 +1464,12 @@ impl DocView {
             self.goto = Some((p.0, p.1 * self.sizes[p.0].1));
         }
     }
+    pub fn set_thumb(&mut self, w: f32) {
+        if (self.thumb - w).abs() > 0.5 {
+            self.thumb = w;
+            self.thumbs.clear();
+        }
+    }
     pub fn repaint_all(&mut self) {
         self.stale.extend(self.tex.keys());
     }
@@ -1657,7 +1665,7 @@ impl DocView {
     }
     /// Thumbnails: one column in the sidebar, a full grid when organizing.
     pub fn thumbnails(&mut self, ui: &mut Ui, big: bool, out: &mut Vec<Act>) {
-        let tw = if big { 170. } else { 128. };
+        let tw = self.thumb * if big { 1.33 } else { 1. };
         let cell = vec2(tw + 20., tw * 1.3 + 34.);
         let cols = if big { ((ui.available_width() - 10.) / cell.x).floor().max(1.) as usize } else { 1 };
         let n = self.sizes.len();

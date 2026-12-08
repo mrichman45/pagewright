@@ -1255,3 +1255,50 @@ fn old_compressed_files_are_mended() {
     assert_eq!(p.page_count(), 120);
     assert!((0..120).all(|i| p.text(i).unwrap().contains(&format!("Page number {i}"))));
 }
+#[test]
+fn hidden_layers_really_go() {
+    let _g = lock();
+    let mut d = lopdf::Document::with_version("1.5");
+    let pages = d.new_object_id();
+    let font = d.add_object(lopdf::dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let (on, off) = (d.add_object(lopdf::dictionary! { "Type" => "OCG", "Name" => lopdf::Object::string_literal("seen") }), d.add_object(lopdf::dictionary! { "Type" => "OCG", "Name" => lopdf::Object::string_literal("secret layer") }));
+    let c = d.add_object(lopdf::Stream::new(lopdf::dictionary! {}, b"/OC /A BDC BT /F 20 Tf 50 300 Td (Visible) Tj ET EMC /OC /B BDC /P BMC BT /F 20 Tf 50 200 Td (Hidden) Tj ET EMC EMC 1 0 0 rg 50 50 20 20 re f BT 1 g /F 20 Tf 50 100 Td (white) Tj ET 80 50 20 20 re f".to_vec()));
+    let js = || lopdf::dictionary! { "S" => "JavaScript", "JS" => lopdf::Object::string_literal("evil()") };
+    let link = d.add_object(lopdf::dictionary! { "Type" => "Annot", "Subtype" => "Link", "Rect" => vec![0.into(), 0.into(), 9.into(), 9.into()], "A" => js() });
+    let pg = d.add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => c, "Annots" => vec![link.into()], "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()], "AA" => lopdf::dictionary! { "O" => js() }, "Resources" => lopdf::dictionary! { "Font" => lopdf::dictionary! { "F" => font }, "Properties" => lopdf::dictionary! { "A" => on, "B" => off } } });
+    d.objects.insert(pages, lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![pg.into()], "Count" => 1 }));
+    let cat = d.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages, "OpenAction" => js(), "OCProperties" => lopdf::dictionary! { "OCGs" => vec![on.into(), off.into()], "D" => lopdf::dictionary! { "OFF" => vec![off.into()] } } });
+    d.trailer.set("Root", cat);
+    let mut v = vec![];
+    d.save_to(&mut v).unwrap();
+    let (out, did) = crate::more::sanitize(&v, false).unwrap();
+    let all = everything(&out);
+    assert!(all.contains("Visible") && !all.contains("Hidden") && !all.contains("secret layer") && !all.contains("evil") && !all.contains("JavaScript"), "{did:?}");
+    // Recoloring touches the letters and nothing drawn around them.
+    let p = Pdf::load(Arc::new(crate::more::recolor_text(&v, [0, 0, 255], true).unwrap()), None).unwrap();
+    let img = p.render(0, 1., true, false).unwrap();
+    assert!(img.pixels().any(|p| p[2] > 200 && p[0] < 60) && img.get_pixel(60, 340).0[..3] == [255, 0, 0] && img.get_pixel(90, 340).0[..3] == [255, 255, 255]);
+}
+#[test]
+fn page_shuffles() {
+    use crate::more::*;
+    assert_eq!(interleave(&[3, 3], false), [0, 3, 1, 4, 2, 5]);
+    assert_eq!(interleave(&[3, 3], true), [0, 5, 1, 4, 2, 3]);
+    assert_eq!(interleave(&[3, 1], false), [0, 3, 1, 2]);
+    let _g = lock();
+    let p = basic();
+    p.insert_blank(1, 300., 300.).unwrap();
+    assert_eq!(blanks(&p, true, &mut |_| {}).unwrap(), [1]);
+    assert_eq!(blanks(&p, false, &mut |_| {}).unwrap(), [1]);
+    let h = Pdf::load(Arc::new(halves(&basic(), &[0], false).unwrap()), None).unwrap();
+    assert_eq!((h.page_count(), h.page_size(0).0, h.page_size(2).0), (4, 306., 792.));
+    let mut t = basic();
+    t.tilt(&[0], 90., true).unwrap();
+    assert!((t.page_size(0).0 - 792.).abs() < 0.5, "{:?}", t.page_size(0));
+    assert_eq!(pieces_of("a 👍🏽👩‍👧 b"), [(false, "a ".to_string()), (true, "👍🏽👩‍👧".into()), (false, " b".into())]);
+    let s = crate::import::offline("<img src='http://x/y'><img src=\"data:image/png;base64,AA\"><script>x</script><p style=\"background:url(file:///etc/passwd)\">hi</p><link href=x>");
+    assert!(!s.contains("http") && !s.contains("script") && !s.contains("passwd") && s.contains("data:image/png") && s.contains("hi"), "{s}");
+}
+fn pieces_of(t: &str) -> Vec<(bool, String)> {
+    crate::script::pieces(t)
+}

@@ -475,10 +475,35 @@ pub fn icon(id: &str) -> &'static str {
         "comments" => ic::CHATS,
         "pdfa" => ic::ARCHIVE,
         "checksign" => ic::SEAL_QUESTION,
+        "reverse" => ic::ARROWS_DOWN_UP,
+        "weave" => ic::SHUFFLE,
+        "halves" => ic::SPLIT_HORIZONTAL,
+        "tilt" => ic::ANGLE,
+        "onepage" => ic::SCROLL,
+        "blanks" => ic::FILE_X,
+        "contents" => ic::LIST_NUMBERS,
+        "gray" => ic::CIRCLE_HALF,
+        "invert" => ic::MOON,
+        "textcolor" => ic::PALETTE,
+        "raster" => ic::IMAGE_SQUARE,
+        "outlines" => ic::BEZIER_CURVE,
+        "webview" => ic::GLOBE,
+        "sizes" => ic::RULER,
+        "pics" => ic::IMAGES,
+        "pdf2md" => ic::MARKDOWN_LOGO,
+        "pdf2json" => ic::BRACKETS_CURLY,
+        "zip" => ic::FILE_ZIP,
+        "sanitize" => ic::SHIELD_CHECK,
+        "uncomment" => ic::CHAT_SLASH,
         _ => ic::BROOM,
     }
 }
 
+/// Every word typed has to be in the tool's name or description.
+pub fn matches(t: &Tool, low: &str) -> bool {
+    let s = format!("{} {} {}", t.name, t.about, GROUPS.get(t.group).unwrap_or(&"")).to_lowercase();
+    low.split_whitespace().all(|w| s.contains(w))
+}
 fn card(ui: &mut Ui, glyph: &str, color: Color32, name: &str, about: &str, w: f32) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(w, 58.), Sense::click());
     let v = ui.visuals();
@@ -525,6 +550,7 @@ impl App {
                     ui.add_space(6.);
                     ui.label(RichText::new("or drop files anywhere. Everything stays on this computer.").color(theme::muted(ui)));
                 });
+                let made: Vec<(String, PathBuf)> = self.cfg.history.iter().filter(|h| h.1.exists()).take(5).cloned().collect();
                 if !self.cfg.recent.is_empty() {
                     ui.add_space(6.);
                     let mut open = None;
@@ -540,6 +566,27 @@ impl App {
                     if let Some(p) = open {
                         self.open_path(p, None);
                     }
+                }
+                if !made.is_empty() {
+                    let mut open = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Made with tools").color(theme::muted(ui)));
+                        for (tool, p) in &made {
+                            if ui.add(egui::Button::new(format!("{} {}", ic::CHECK, short(&p.file_name().unwrap_or_default().to_string_lossy(), 26)))).on_hover_text(format!("{tool}\n{}", p.display())).clicked() { open = Some(p.clone()); }
+                        }
+                        if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Clear this list").clicked() { self.cfg.history.clear(); self.cfg.save(); }
+                    });
+                    if let Some(p) = open { if p.extension().is_some_and(|e| e == "pdf") { self.open_path(p, None); } else { let _ = open::that_detached(p); } }
+                }
+                ui.add_space(10.);
+                ui.add(egui::TextEdit::singleline(&mut self.find_tool).hint_text(format!("{}  Find a tool", ic::MAGNIFYING_GLASS)).desired_width(320.).margin(vec2(10., 8.)));
+                let low = self.find_tool.trim().to_lowercase();
+                if !low.is_empty() {
+                    let list: Vec<&'static Tool> = TOOLS.iter().filter(|t| t.group < GROUPS.len() && matches(t, &low)).collect();
+                    ui.add_space(8.);
+                    if list.is_empty() { ui.label("No tool by that name."); }
+                    if let Some(i) = grid(ui, list.iter().map(|t| (icon(t.id), theme::GROUP[t.group], t.name, t.about)).collect()) { self.tool = Some(ToolPage::new(list[i])); }
+                    return;
                 }
                 ui.add_space(14.);
                 ui.label(RichText::new("Open in the editor").font(theme::semibold(16.)));
@@ -571,6 +618,7 @@ impl App {
         let suggestion = self.docs.get(self.last_doc).filter(|d| !d.dirty).and_then(|d| d.path.clone());
         let ctx = ui.ctx().clone();
         let Some(t) = &mut self.tool else { return };
+        let mut made: Vec<(String, PathBuf)> = vec![];
         if let Some(r) = &mut t.run {
             while let Ok(m) = r.rx.try_recv() {
                 match m {
@@ -582,9 +630,18 @@ impl App {
                         (r.error, r.busy) = (Some(e), false);
                     }
                     Msg::Hit(f, p, t) => r.hits.push((f, p, t)),
-                    Msg::Done => r.busy = false,
+                    Msg::Done => {
+                        r.busy = false;
+                        made.extend(r.outputs.iter().map(|p| (t.tool.name.to_string(), p.clone())));
+                    }
                 }
             }
+        }
+        if !made.is_empty() {
+            self.cfg.history.retain(|h| made.iter().all(|m| m.1 != h.1));
+            self.cfg.history.splice(0..0, made);
+            self.cfg.history.truncate(20);
+            self.cfg.save();
         }
         let busy = t.run.as_ref().is_some_and(|r| r.busy);
         let mut back = false;
@@ -668,7 +725,7 @@ impl App {
                     });
                     ui.add_space(10.);
                     ui.horizontal(|ui| {
-                        let ready = (!t.files.is_empty() || t.tool.takes == Takes::Nothing) && t.missing.is_none();
+                        let ready = (!t.files.is_empty() || t.tool.takes == Takes::Nothing) && (t.missing.is_none() || t.tool.id == "office2pdf");
                         if busy {
                             let r = t.run.as_ref().unwrap();
                             ui.add(egui::ProgressBar::new(r.frac as f32).desired_width(380.).text(short(&r.what, 46)).fill(theme::ACCENT));
