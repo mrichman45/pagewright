@@ -4594,6 +4594,7 @@ dependencies = [
  "lopdf",
  "mail-parser",
  "markup5ever_rcdom",
+ "memmap2",
  "mobi",
  "office2pdf",
  "open",

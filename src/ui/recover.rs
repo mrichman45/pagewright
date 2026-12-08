@@ -122,7 +122,7 @@ impl Recovery {
         }
         self.next = time + EVERY;
         for d in docs.iter().filter(|d| d.dirty && !d.read_only) {
-            let v = Arc::as_ptr(d.data()) as usize;
+            let v = d.version();
             if self.kept.get(&d.id) == Some(&v) {
                 continue;
             }

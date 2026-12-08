@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -53,6 +53,7 @@ unicode-bidi = "0.3"
 docxide-pdf = { version = "=0.23.0", default-features = false }
 office2pdf = { version = "=0.11.1", default-features = false }
 calamine = "0.40"
+memmap2 = "0.9"
 html5ever = "0.39"
 markup5ever_rcdom = "0.39"
 
@@ -70,10 +71,81 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphic
 [build-dependencies]
 winresource = "0.1"
 
+# Small first: one program, with speed kept where pictures are read, written and drawn.
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.zune-heic]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.zune-inflate]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.lopdf]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.rsa]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.num-bigint-dig]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
+
+[profile.release.package.ecolor]
+opt-level = 3
+
+[profile.release.package.emath]
+opt-level = 3
+
+[profile.release.package.softbuffer]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
 
 # Key generation and image work are painfully slow unoptimised.
 [profile.dev.package."*"]

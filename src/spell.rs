@@ -25,8 +25,25 @@ pub fn languages() -> Vec<String> {
     v.remove("en_US");
     ["en_US".to_string()].into_iter().chain(v).collect()
 }
+static LANG: Mutex<String> = Mutex::new(String::new());
+/// The dictionary takes memory, so it is only read once something is typed or checked.
+pub fn set(lang: &str) {
+    *LANG.lock().unwrap() = lang.into();
+}
+fn wake() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let l = LANG.lock().unwrap().clone();
+        if !l.is_empty() { std::thread::spawn(move || load(&l)); }
+    });
+}
+pub fn ready() {
+    let l = LANG.lock().unwrap().clone();
+    load(if l.is_empty() { "en_US" } else { &l });
+}
 /// Slow the first time (a fraction of a second), so call it from a thread early on.
 pub fn load(lang: &str) {
+    set(lang);
     let mut b = BOOK.lock().unwrap_or_else(|e| e.into_inner());
     if b.as_ref().is_some_and(|b| b.lang == lang) {
         return;
@@ -40,7 +57,7 @@ pub fn load(lang: &str) {
 /// Byte ranges of words that look misspelled. Empty until a dictionary is loaded.
 pub fn wrong(text: &str) -> Vec<std::ops::Range<usize>> {
     let Ok(b) = BOOK.try_lock() else { return vec![] };
-    let Some(b) = b.as_ref() else { return vec![] };
+    let Some(b) = b.as_ref() else { wake(); return vec![] };
     let (mut out, mut start) = (vec![], None);
     for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
         if c.is_alphanumeric() || matches!(c, '\'' | '’' | '@' | '/' | '_' | '.' | '\u{ad}') {

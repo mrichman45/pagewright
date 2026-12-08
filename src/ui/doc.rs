@@ -259,8 +259,11 @@ pub struct DocView {
     pub read_only: bool,
     pub dirty: bool,
     pub sizes: Vec<(f64, f64)>,
-    undo: Vec<Arc<Vec<u8>>>,
-    redo: Vec<Arc<Vec<u8>>>,
+    /// Different for every state of the document
+    version: usize,
+    past: crate::history::Store,
+    undo: Vec<crate::history::Version>,
+    redo: Vec<crate::history::Version>,
     cur: Arc<Vec<u8>>,
     purge: bool,
     form_changed: bool,
@@ -337,9 +340,13 @@ pub struct DocView {
     form_page: Option<usize>,
 }
 
+fn next_version() -> usize {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 const GAP: f32 = 16.0;
 const PX: f32 = 96.0 / 72.0;
-const UNDO_BYTES: usize = 600 << 20;
+const UNDO_BYTES: usize = 200 << 20;
 
 impl DocView {
     pub fn new(id: u64, data: Arc<Vec<u8>>, path: Option<PathBuf>, password: Option<String>) -> Result<DocView> {
@@ -353,7 +360,7 @@ impl DocView {
         let title = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or("Untitled.pdf".into());
         let outline = pdf.outline();
         let mut d = DocView {
-            id, pdf, path, title, read_only, dirty: false, sizes: vec![], undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
+            id, pdf, path, title, read_only, dirty: false, sizes: vec![], version: next_version(), past: Default::default(), undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
@@ -397,12 +404,17 @@ impl DocView {
     }
     fn push(&mut self, new: Arc<Vec<u8>>) {
         let old = std::mem::replace(&mut self.cur, new);
-        self.undo.push(old);
+        self.version = next_version();
         self.redo.clear();
-        while self.undo.len() > 100 || (self.undo.len() > 1 && self.undo.iter().map(|u| u.len()).sum::<usize>() > UNDO_BYTES) {
+        self.undo.push(self.past.keep(&old));
+        while self.undo.len() > 100 || (self.undo.len() > 1 && crate::history::size(self.undo.iter()) > UNDO_BYTES) {
             self.undo.remove(0);
         }
         self.dirty = true;
+        if old.len() > 2 << 20 {
+            drop(old);
+            crate::history::give_back();
+        }
     }
     /// Form typing is handled inside PDFium; fold it into our own history.
     pub fn settle(&mut self) {
@@ -452,6 +464,9 @@ impl DocView {
         }
         false
     }
+    pub fn version(&self) -> usize {
+        self.version
+    }
     pub fn data(&self) -> &Arc<Vec<u8>> {
         &self.cur
     }
@@ -496,6 +511,7 @@ impl DocView {
         self.form_page = None;
         self.calc = None;
         self.pdf = p;
+        if !Arc::ptr_eq(&self.cur, &data) { self.version = next_version(); }
         self.cur = data;
         self.refresh(None);
         self.outline = self.pdf.outline();
@@ -516,8 +532,8 @@ impl DocView {
         self.typing = None;
         self.settle();
         let Some(d) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return };
-        let old = self.cur.clone();
-        if self.load(d).is_ok() {
+        let old = self.past.keep(&self.cur);
+        if self.load(Arc::new(d.bytes())).is_ok() {
             if back { self.redo.push(old) } else { self.undo.push(old) }
             self.dirty = true;
         }
@@ -1816,6 +1832,12 @@ impl DocView {
                 });
             }
         });
+        // Small pictures of pages far from view aren't worth their memory.
+        if self.thumbs.len() > 120 {
+            if let (Some(a), Some(b)) = (self.thumb_boxes.iter().map(|b| b.0).min(), self.thumb_boxes.iter().map(|b| b.0).max()) {
+                self.thumbs.retain(|i, _| *i + 30 >= a && *i <= b + 30);
+            }
+        }
         let free = self.keys_on && self.sel.is_none() && self.typing.is_none() && self.form_page.is_none() && ui.memory(|m| m.focused().is_none());
         if let (true, Some(last)) = (free && !self.read_only && (self.on_thumbs || big), self.picked.last()) {
             let paste = PageJob::Paste(last + 1);

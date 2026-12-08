@@ -329,10 +329,11 @@ impl App {
         let signature = image::open(cfg_dir().join("signature.png")).ok().map(|i| { let img = i.to_rgba8(); Armed { tex: to_tex(ctx, "sig", &img), img, jpeg: None } });
         let c2 = ctx.clone();
         let lang = if cfg.spell_lang.is_empty() { "en_US".to_string() } else { cfg.spell_lang.clone() };
+        crate::spell::set(&lang);
         std::thread::spawn(move || {
             crate::fonts::load();
             theme::world(&c2);
-            crate::spell::load(&lang);
+            crate::history::give_back();
             c2.request_repaint();
         });
         *AUTHOR.lock().unwrap() = cfg.author.clone();
@@ -554,7 +555,7 @@ impl App {
         d.settle();
         if d.read_only { return self.fail(ERR_RESTRICTED); }
         if !d.redactions.is_empty() { return self.fail("Apply or clear your redaction marks before rearranging pages."); }
-        let (id, version, data) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone());
+        let (id, version, data) = (d.id, d.version(), d.data().clone());
         let list = files.to_vec();
         self.background("Inserting".into(), Goal::Put(id, version, files.to_vec(), at), move |dir, tick| {
             let base = dir.join("This PDF.pdf");
@@ -600,6 +601,7 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => k += 1,
                 r => {
                     let w = self.work.remove(k);
+                    crate::history::give_back();
                     let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("{} stopped unexpectedly.", w.what)));
                     if let (Goal::Save(..), Err(e)) = (&w.goal, &r) {
                         (self.after_save, self.quitting) = (None, false);
@@ -627,7 +629,7 @@ impl App {
                 let Some(Piece::Done(v, notes)) = pieces.into_iter().next().map(|p| p.1) else { return };
                 let Some(d) = self.by_id(id) else { return };
                 d.settle();
-                if Arc::as_ptr(d.data()) as usize != version {
+                if d.version() != version {
                     // Edited while this ran: do it again on the newer contents.
                     let now = self.active.replace(id);
                     self.insert_files(&files, at);
@@ -656,7 +658,7 @@ impl App {
                 let Some(Piece::Done(v, notes)) = pieces.into_iter().next().map(|p| p.1) else { return };
                 let Some(d) = self.by_id(id) else { return };
                 d.settle();
-                if Arc::as_ptr(d.data()) as usize != version { return self.fail(format!("{name}: you changed the PDF while this was running, so the result was dropped. Run it again.")); }
+                if d.version() != version { return self.fail(format!("{name}: you changed the PDF while this was running, so the result was dropped. Run it again.")); }
                 if !v.is_empty() {
                     let r = d.pages_op(|p| p.replace_with(v));
                     if self.check(r).is_none() { return; }
@@ -829,7 +831,7 @@ impl App {
         }
         let opts = p.t.opts.clone();
         if let Some(d) = self.by_id(p.doc) {
-            let v = Arc::as_ptr(d.data()) as usize;
+            let v = d.version();
             let key = (v, format!("{opts:?}{}", crate::fonts::ready().len()));
             if key != p.key {
                 let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -876,6 +878,7 @@ impl App {
         }
     }
     fn open_spell(&mut self) {
+        crate::spell::ready();
         let Some(d) = self.doc() else { return };
         let mut list: Vec<(usize, String)> = vec![];
         for p in 0..d.sizes.len() {
@@ -933,7 +936,7 @@ impl App {
         let Some(d) = self.doc() else { return };
         d.settle();
         if d.read_only { return self.fail(ERR_RESTRICTED); }
-        let (id, version, data, name) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone(), t.tool.name);
+        let (id, version, data, name) = (d.id, d.version(), d.data().clone(), t.tool.name);
         let (tool, opts) = (t.tool.id.to_string(), t.opts.clone());
         self.background(name.into(), Goal::Replace(id, version, name), move |dir, tick| {
             let (input, out) = (dir.join("This PDF.pdf"), dir.join("out"));
@@ -946,7 +949,7 @@ impl App {
     fn read_words(&mut self, lang: String) {
         let Some(d) = self.doc() else { return };
         d.settle();
-        let (id, version, data) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone());
+        let (id, version, data) = (d.id, d.version(), d.data().clone());
         self.background("Reading the text".into(), Goal::Words(id, version), move |dir, tick| {
             let input = dir.join("This PDF.pdf");
             std::fs::write(&input, &**data)?;
@@ -1074,7 +1077,7 @@ impl App {
         if self.saving(Some(id)) { self.save_next = Some((id, path)); return; }
         let Some(d) = self.by_id(id) else { return };
         let pack = d.pack();
-        let version = Arc::as_ptr(d.data()) as usize;
+        let version = d.version();
         let what = format!("Saving {}", path.file_name().unwrap_or_default().to_string_lossy());
         self.background(what.clone(), Goal::Save(id, version, path.clone()), move |_, tick| {
             let v = pack(&|f| tick.set(f * 0.5, what.clone()))?;
@@ -1088,7 +1091,7 @@ impl App {
             d.title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             d.path = Some(path.clone());
             // Edited while it was being written?
-            newer = Arc::as_ptr(d.data()) as usize != version;
+            newer = d.version() != version;
             if !newer { d.dirty = false; }
         }
         let empty = self.by_id(id).filter(|d| d.pdf.has_form()).and_then(|d| d.read_struct(structure::unanswered).ok()).unwrap_or_default();
@@ -1117,6 +1120,7 @@ impl App {
         let i = self.docs.iter().position(|d| d.id == id);
         if let Some(p) = i.and_then(|i| self.docs[i].path.clone()) { self.closed.retain(|c| *c != p); self.closed.push(p); }
         self.docs.retain(|d| d.id != id);
+        crate::history::give_back();
         if self.active == Some(id) {
             self.active = i.and_then(|i| self.docs.get(i.min(self.docs.len().saturating_sub(1)))).map(|d| d.id);
         }
@@ -1983,7 +1987,7 @@ impl App {
                 }
                 Modal::Review { doc, version, words, doubt, at, look } => {
                     ui.heading("Check the text");
-                    let same = self.active == Some(*doc) && self.doc().is_some_and(|d| Arc::as_ptr(d.data()) as usize == *version);
+                    let same = self.active == Some(*doc) && self.doc().is_some_and(|d| d.version() == *version);
                     if doubt.is_empty() { ui.label(format!("All {} words look right.", words.len())); } else {
                         let k = doubt[*at];
                         let w = &mut words[k];

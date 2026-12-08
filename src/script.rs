@@ -56,7 +56,7 @@ fn file(p: &PathBuf) -> Option<&'static [u8]> {
     if let Some(d) = c.get(p) {
         return Some(d);
     }
-    let d: &'static [u8] = Box::leak(std::fs::read(p).ok()?.into_boxed_slice());
+    let d: &'static [u8] = crate::fonts::open(p.as_ref()).ok()?;
     c.insert(p.clone(), d);
     Some(d)
 }

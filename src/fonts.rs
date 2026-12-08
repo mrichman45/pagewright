@@ -89,6 +89,12 @@ pub fn matching(pdf_name: &str) -> Option<Family> {
     let twin = match k.as_str() { "calibri" => "carlito", "cambria" => "caladea", _ => "" };
     ready().iter().position(|f| f.key == k).or_else(|| ready().iter().position(|f| f.key == twin)).map(|i| Family::System(i as u16))
 }
+/// A font file for as long as the program runs. Mapped, so only the parts that are used take memory.
+/// Package managers put a new file in place of the old one, which leaves this one intact.
+pub fn open(p: &std::path::Path) -> std::io::Result<&'static [u8]> {
+    let f = std::fs::File::open(p)?;
+    Ok(Box::leak(Box::new(unsafe { memmap2::Mmap::map(&f)? })))
+}
 /// Font file for a style, falling back to a lighter or upright cut when there is no exact one.
 pub fn data(st: &Style) -> Result<&'static [u8]> {
     static CACHE: Mutex<Option<HashMap<PathBuf, &'static [u8]>>> = Mutex::new(None);
@@ -104,7 +110,7 @@ pub fn data(st: &Style) -> Result<&'static [u8]> {
     if let Some(d) = c.get(p) {
         return Ok(d);
     }
-    let d: &'static [u8] = Box::leak(std::fs::read(p)?.into_boxed_slice());
+    let d: &'static [u8] = open(p)?;
     c.insert(p.clone(), d);
     Ok(d)
 }

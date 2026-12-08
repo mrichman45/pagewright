@@ -1417,3 +1417,15 @@ fn files_become_pages_without_libreoffice() {
         }
     }
 }
+#[test]
+fn undo_keeps_only_what_changed() {
+    use crate::history::*;
+    let mut x = 1u64;
+    let a: Vec<u8> = (0..3_000_000).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 56) as u8 }).collect();
+    let mut b = a.clone();
+    b.splice(1_000_000..1_000_003, *b"a longer piece of text");
+    let mut s = Store::default();
+    let (va, vb) = (s.keep(&a), s.keep(&b));
+    assert!(va.bytes() == a && vb.bytes() == b && s.keep(&[0; 500_000]).bytes() == [0; 500_000]);
+    assert!(size([&va, &vb].into_iter()) < 3_300_000, "{}", size([&va, &vb].into_iter()));
+}
