@@ -16,6 +16,7 @@ mod profiles;
 mod sign;
 mod structure;
 mod speech;
+mod spell;
 mod tidy;
 mod surgery;
 #[cfg(test)]

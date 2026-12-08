@@ -15,7 +15,7 @@ use std::sync::Arc;
 mod para;
 #[path = "redact.rs"]
 mod redact;
-pub use para::Para;
+pub use para::{Align, Para};
 
 pub type Rgb = [u8; 3];
 
@@ -153,6 +153,8 @@ pub struct Pdf {
     data: Arc<Vec<u8>>,
     pages: Box<RefCell<HashMap<usize, H>>>,
     form: Option<Form>,
+    /// How much longer the last paragraph edit made the paragraph
+    pub grown: f64,
     fonts: RefCell<HashMap<(Family, bool, bool, bool), H>>,
 }
 
@@ -222,7 +224,7 @@ pub const ERR_RESTRICTED: &str =
 
 impl Pdf {
     fn wrap(doc: H, data: Arc<Vec<u8>>) -> Pdf {
-        Pdf { doc, data, pages: Box::default(), form: None, fonts: Default::default() }
+        Pdf { doc, data, pages: Box::default(), form: None, grown: 0., fonts: Default::default() }
     }
     pub fn new() -> Result<Pdf> {
         init().map_err(|e| anyhow!(e))?;
@@ -469,6 +471,23 @@ impl Pdf {
             FPDFPageObj_GetBounds(o, &mut l, &mut b, &mut r, &mut t);
             m.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64))
         }).collect() })
+    }
+    /// Boxes of everything that is neither text nor a picture
+    pub fn other_shapes(&self, i: usize) -> Result<Vec<Rect>> {
+        let (m, p) = (self.view_matrix(i)?, self.page(i)?);
+        Ok(unsafe { (0..FPDFPage_CountObjects(p)).map(|k| FPDFPage_GetObject(p, k)).filter(|o| !matches!(FPDFPageObj_GetType(*o), 1 | 3)).map(|o| {
+            let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
+            FPDFPageObj_GetBounds(o, &mut l, &mut b, &mut r, &mut t);
+            m.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64))
+        }).collect() })
+    }
+    /// The page's own label, such as iv or A-2
+    pub fn page_label(&self, i: usize) -> String {
+        let mut b = [0u16; 64];
+        unsafe { FPDF_GetPageLabel(self.doc, i as c_int, b.as_mut_ptr() as _, 128) };
+        b[63] = 0;
+        let s = from_wide(&b);
+        if s.is_empty() { (i + 1).to_string() } else { s }
     }
     /// Which page objects are text and which are pictures, in drawing order
     pub fn object_kinds(&self, i: usize) -> Result<(Vec<usize>, Vec<usize>)> {

@@ -467,7 +467,9 @@ pub fn verify(file: &[u8]) -> Result<Vec<Checked>> {
                     }
                     let day = |s: &str| s.trim_start_matches("D:").chars().filter(|c| c.is_ascii_digit()).take(8).collect::<String>();
                     let on = day(&c.when);
-                    c.expired = on.len() == 8 && !m.dates.1.is_empty() && (on < day(&m.dates.0) || on > day(&m.dates.1));
+                    // Time zones can put the same moment on two dates.
+                    let num = |s: &str| s.parse::<i64>().map(|n| n / 10000 * 372 + n / 100 % 100 * 31 + n % 100).unwrap_or(0);
+                    c.expired = on.len() == 8 && !m.dates.1.is_empty() && (num(&on) + 1 < num(&day(&m.dates.0)) || num(&on) > num(&day(&m.dates.1)) + 1);
                     (c.issuer, c.self_made, c.verdict, c.vouched, c.print) = (m.issuer, m.self_made, m.verdict, m.vouched, m.print);
                 }
             } else if kind == b"ETSI.RFC3161" {

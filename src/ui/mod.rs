@@ -26,6 +26,9 @@ pub struct Config {
     pub dark: Option<bool>,
     /// Name put on new comments; empty leaves them unsigned
     pub author: String,
+    pub spell_lang: String,
+    /// Fingerprints of signers the person chose to trust
+    pub trusted: Vec<String>,
 }
 fn cfg_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pagewright")
@@ -81,6 +84,14 @@ enum Modal {
     Reply { page: usize, index: usize, to: String, text: String },
     Signs(Vec<crate::cert::Checked>, &'static str),
     Scan(Box<ToolPage>),
+    /// Misspelled words (page, word), the one shown, its suggestions, what to write instead
+    Spell { list: Vec<(usize, String)>, at: usize, ideas: Vec<String>, fix: String },
+    Layers(Vec<(lopdf::ObjectId, String, bool)>),
+    Labels { look: Option<char>, prefix: String, start: i64, pages: Vec<usize> },
+    Access(Box<crate::access::Facts>),
+    Blanks(Vec<(usize, crate::forms::Blank)>),
+    /// Year and month on show
+    Calendar(i64, u64),
     Recover(Vec<recover::Lost>),
     Bookmark { index: Option<usize>, title: String },
     Info { v: [String; 4], facts: String },
@@ -199,8 +210,10 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let signature = image::open(cfg_dir().join("signature.png")).ok().map(|i| { let img = i.to_rgba8(); Armed { tex: to_tex(ctx, "sig", &img), img, jpeg: None } });
         let c2 = ctx.clone();
+        let lang = if cfg.spell_lang.is_empty() { "en_US".to_string() } else { cfg.spell_lang.clone() };
         std::thread::spawn(move || {
             crate::fonts::load();
+            crate::spell::load(&lang);
             c2.request_repaint();
         });
         *AUTHOR.lock().unwrap() = cfg.author.clone();
@@ -209,7 +222,7 @@ impl App {
         let mut a = App {
             work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), copied: None,
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
-            pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), image: None, signature },
+            pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), area: false, scale: 1., unit: "in".into(), image: None, signature },
             modal, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
         };
         if let Err(e) = crate::ffi::init() {
@@ -575,6 +588,52 @@ impl App {
         if let Some(w) = want { self.pick(w); }
         if close { self.close_panel(); }
     }
+    fn open_spell(&mut self) {
+        let Some(d) = self.doc() else { return };
+        let mut list: Vec<(usize, String)> = vec![];
+        for p in 0..d.sizes.len() {
+            // Words split over two lines are joined in paragraphs.
+            for q in d.pdf.paras(p).unwrap_or_default() {
+                for r in crate::spell::wrong(&q.text) {
+                    let w = (p, q.text[r].to_string());
+                    if !list.contains(&w) { list.push(w); }
+                }
+            }
+            d.pdf.trim_pages(24);
+            if list.len() > 3000 { break; }
+        }
+        if list.is_empty() { return self.say("No misspelled words found. Scanned pages need OCR first."); }
+        let ideas = crate::spell::suggest(&list[0].1);
+        d.go(list[0].0);
+        self.modal = Some(Modal::Spell { fix: ideas.first().cloned().unwrap_or(list[0].1.clone()), list, at: 0, ideas });
+    }
+    fn open_labels(&mut self) {
+        let Some(d) = self.doc() else { return };
+        let pages = d.target_pages();
+        let cur = d.read_struct(structure::page_labels).ok().and_then(|v| v.get(pages[0]).cloned()).unwrap_or((Some('D'), String::new(), 1));
+        self.modal = Some(Modal::Labels { look: cur.0, prefix: cur.1, start: cur.2, pages });
+    }
+    fn open_layers(&mut self) {
+        let Some(d) = self.doc() else { return };
+        let v = d.read_struct(structure::layers).unwrap_or_default();
+        if v.is_empty() { self.say("This PDF has no layers."); } else { self.modal = Some(Modal::Layers(v)); }
+    }
+    fn open_access(&mut self) {
+        let Some(d) = self.doc() else { return };
+        d.settle();
+        let r = crate::access::look(&d.pdf);
+        if let Some(mut f) = self.check(r) {
+            if f.lang.is_empty() { f.lang = "en-US".into(); }
+            self.modal = Some(Modal::Access(Box::new(f)));
+        }
+    }
+    fn open_blanks(&mut self) {
+        let Some(d) = self.doc() else { return };
+        d.settle();
+        let mut v = vec![];
+        for i in 0..d.sizes.len() { v.extend(crate::forms::blanks(&d.pdf, i).unwrap_or_default().into_iter().map(|b| (i, b))); d.pdf.trim_pages(24); }
+        if v.is_empty() { self.say("No blanks found. Add fields by hand with the buttons here."); } else { self.modal = Some(Modal::Blanks(v)); }
+    }
     fn check_signs(&mut self) {
         let Some(d) = self.doc() else { return };
         let Some(p) = d.path.clone() else { return self.say("This PDF hasn’t been saved yet, so it has no signatures.") };
@@ -917,6 +976,7 @@ impl App {
             match self.tab {
                 Tab::Edit => {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
+                    if big(ui, ic::TEXT_AA, "Spelling", false, !ro) { self.open_spell(); }
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
                     for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo, background", "logo")] {
@@ -932,6 +992,7 @@ impl App {
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro || *x == Mode::Measure) { set = Some(*x); } };
                     m(ui, &[(ic::CHAT_TEXT, "Note", Mode::Note), (ic::TEXTBOX, "Text box", Mode::TextBox), (ic::CHAT_CENTERED_TEXT, "Callout", Mode::Callout), (ic::STAMP, "Stamp", Mode::Stamp), (ic::RULER, "Measure", Mode::Measure)]);
                     ui.separator();
+                    if big(ui, ic::FILE_TEXT, "Summary", false, true) { self.open_tool("comments"); }
                     if big(ui, ic::CHATS, "All comments", side == Side::Comments, true) { let d = self.doc().unwrap(); d.side = if side == Side::Comments { Side::None } else { Side::Comments }; }
                 }
                 Tab::Forms => {
@@ -941,10 +1002,12 @@ impl App {
                     ui.separator();
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro) { set = Some(*x); } };
                     m(ui, &[(ic::TEXTBOX, "Text field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::RADIO_BUTTON, "Radio", Mode::Field(Field::Radio)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice))]);
+                    if big(ui, ic::MAGIC_WAND, "Find blanks", false, !ro) { self.open_blanks(); }
                 }
                 Tab::Pages => {
                     if big(ui, ic::SQUARES_FOUR, "Organize", grid, true) { let d = self.doc().unwrap(); d.grid = !grid; }
                     if big(ui, ic::FILE_PLUS, "Insert file", false, !ro) { self.pick(Pick::InsertPdf); }
+                    if big(ui, ic::TAG, "Page labels", false, !ro) { self.open_labels(); }
                     if big(ui, ic::SCAN, "From scanner", false, !ro) { self.modal = Some(Modal::Scan(Box::new(ToolPage::new(tools::find("scan").unwrap())))); }
                     ui.separator();
                     for (g, n, t) in [(ic::SCISSORS, "Split", "split"), (ic::GRID_FOUR, "Per sheet", "nup"), (ic::FRAME_CORNERS, "Resize", "resize"), (ic::ARROWS_IN, "Compress", "compress")] { if big(ui, g, n, false, !ro) { self.open_tool(t); } }
@@ -955,6 +1018,7 @@ impl App {
                     if big(ui, ic::LOCK, "Password", false, !ro) { self.open_tool("protect"); }
                     if big(ui, ic::INFO, "Properties", false, true) { self.show_info(); }
                     if big(ui, ic::PAPERCLIP, "Attachments", false, true) { self.show_files(); }
+                    if big(ui, ic::PERSON_ARMS_SPREAD, "Accessibility", false, !ro) { self.open_access(); }
                 }
                 Tab::View => {
                     if big(ui, ic::ARROWS_OUT_LINE_HORIZONTAL, "Fit width", fit == Fit::Width, true) { self.doc().unwrap().fit = Fit::Width; }
@@ -968,6 +1032,7 @@ impl App {
                     if big(ui, ic::BOOKMARK_SIMPLE, "Bookmarks", side == Side::Outline, true) { let d = self.doc().unwrap(); d.side = if side == Side::Outline { Side::None } else { Side::Outline }; }
                     if big(ui, if self.voice.is_some() { ic::STOP } else { ic::SPEAKER_HIGH }, if self.voice.is_some() { "Stop" } else { "Read aloud" }, self.voice.is_some(), true) { self.read_aloud(); }
                     m(ui, &[(ic::CAMERA, "Snapshot", Mode::Snapshot)]);
+                    if big(ui, ic::STACK, "Layers", false, !ro) { self.open_layers(); }
                 }
             }
         });
@@ -1013,6 +1078,22 @@ impl App {
             if let Some(t) = &mut d.typing {
                 text_style(ui, &mut t.style);
                 if t.item.is_none() { self.pens.text = t.style; }
+                if t.para.is_some() {
+                    for (g, a, tip) in [(ic::TEXT_ALIGN_LEFT, Align::Left, "Left"), (ic::TEXT_ALIGN_CENTER, Align::Center, "Center"), (ic::TEXT_ALIGN_RIGHT, Align::Right, "Right"), (ic::TEXT_ALIGN_JUSTIFY, Align::Justify, "Justify")] {
+                        if ui.selectable_label(t.align == Some(a), g).on_hover_text(tip).clicked() { t.align = if t.align == Some(a) { None } else { Some(a) }; }
+                    }
+                    ui.add(egui::DragValue::new(&mut t.spacing).range(0.6..=4.0).speed(0.02).max_decimals(2).prefix("Spacing ×")).on_hover_text("Line spacing compared with now");
+                    ui.checkbox(&mut d.push_down, "Move text below").on_hover_text("When a paragraph gets longer, push down what is under it");
+                }
+                // Turn each line into a list item, or back.
+                for (g, num, tip) in [(ic::LIST_BULLETS, false, "Bullets"), (ic::LIST_NUMBERS, true, "Numbers")] {
+                    if ui.button(g).on_hover_text(tip).clicked() {
+                        let bare = |l: &str| -> String { let s = l.trim_start_matches("• "); match s.split_once(". ") { Some((n, r)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => r.into(), _ => s.into() } };
+                        let has = |l: &str| if num { bare(l) != *l && !l.starts_with('•') } else { l.starts_with("• ") };
+                        let on = t.buf.lines().all(has);
+                        t.buf = t.buf.lines().enumerate().map(|(n, l)| if on { bare(l) } else if num { format!("{}. {}", n + 1, bare(l)) } else { format!("• {}", bare(l)) }).collect::<Vec<_>>().join("\n");
+                    }
+                }
                 if t.item.is_some() && ui.button(format!("{}  Delete", ic::TRASH)).clicked() { t.buf.clear(); msg = Some(d.finish_typing().map(|_| ())); return; }
                 hint(ui, if t.para.as_ref().is_some_and(|q| q.line_count() > 1) { "Click outside or Ctrl+Enter to apply, Esc to cancel" } else if t.item.is_some() { "Enter to apply, Esc to cancel" } else { "Click outside or Ctrl+Enter to place, Esc to cancel" });
                 return;
@@ -1056,7 +1137,14 @@ impl App {
                 Mode::Callout => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Drag from the thing you mean to where the words should go."); }
                 Mode::PicCrop => hint(ui, "Drag a box around the part of the picture to keep. The rest is removed from the file."),
                 Mode::Crop => hint(ui, "Drag a box around the part to keep."),
-                Mode::Measure => hint(ui, "Drag between two points. Shows real size on paper."),
+                Mode::Measure => {
+                    if ui.selectable_label(!self.pens.area, "Distance").clicked() { self.pens.area = false; }
+                    if ui.selectable_label(self.pens.area, "Area").clicked() { self.pens.area = true; }
+                    ui.label("1 inch on paper =");
+                    ui.add(egui::DragValue::new(&mut self.pens.scale).range(0.001..=1e6).speed(0.1).max_decimals(3));
+                    egui::ComboBox::from_id_salt("unit").selected_text(self.pens.unit.clone()).width(54.).show_ui(ui, |ui| for u in ["in", "ft", "yd", "mi", "mm", "cm", "m", "km"] { if ui.selectable_label(self.pens.unit == u, u).clicked() { self.pens.unit = u.into(); } });
+                    hint(ui, if self.pens.area { "Click each corner, double-click to finish." } else { "Drag between two points." });
+                }
                 Mode::Snapshot => hint(ui, "Drag a box to copy that part as a picture."),
                 Mode::Field(Field::Radio) => hint(ui, "Drag a small box for each choice. Choices with the same group name belong together."),
                 Mode::Field(_) => hint(ui, "Drag a box where the field should go. Click a field to move or delete it. Choose Fill in to try it."),
@@ -1163,7 +1251,7 @@ impl App {
         let d = self.doc().unwrap();
         if all {
             let (a, b, n) = (d.search.text.clone(), d.search.with.clone(), d.sizes.len());
-            let r = d.op(None, |p| p.replace_all(0..n, &a, &b, case));
+            let r = d.op(None, |p| p.replace_all(0..n, &a, &b, case, false));
             if let Some((k, sub)) = self.check(r) { self.say(format!("Replaced {k}.{}", if sub { " Some words needed a similar font." } else { "" })); }
         } else if mark {
             let k = d.redact_hits();
@@ -1178,6 +1266,7 @@ impl App {
         let Some(mut m) = self.modal.take() else { return };
         let ctx = self.ctx.clone();
         let mut keep = true;
+        let mut again = false;
         let r = egui::Modal::new("modal".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(if matches!(m, Modal::Sign { .. }) { 520. } else { 400. });
             match &mut m {
@@ -1411,7 +1500,14 @@ impl App {
                         let (g, c) = match s.verdict { Good if !s.later => (ic::SEAL_CHECK, theme::GROUP[1]), Broken => (ic::SEAL_WARNING, theme::GROUP[0]), _ => (ic::SEAL_QUESTION, theme::GROUP[2]) };
                         ui.horizontal_top(|ui| {
                             ui.label(RichText::new(g).size(24.).color(c));
-                            ui.vertical(|ui| { ui.add(egui::Label::new(RichText::new(head).font(theme::semibold(14.))).wrap()); ui.add(egui::Label::new(RichText::new(more).color(theme::muted(ui))).wrap()); });
+                            let known = !s.print.is_empty() && self.cfg.trusted.contains(&s.print);
+                            ui.vertical(|ui| {
+                                if known { ui.label(RichText::new("You trust this signer’s certificate.").color(theme::GROUP[1])); }
+                                if !s.print.is_empty() && s.verdict == Good && !s.vouched && ui.button(if known { "Stop trusting" } else { "Trust this signer" }).on_hover_text("Do this only if you know this certificate is really theirs").clicked() {
+                                    if known { self.cfg.trusted.retain(|t| *t != s.print); } else { self.cfg.trusted.push(s.print.clone()); }
+                                    self.cfg.save();
+                                }
+                                ui.add(egui::Label::new(RichText::new(head).font(theme::semibold(14.))).wrap()); ui.add(egui::Label::new(RichText::new(more).color(theme::muted(ui))).wrap()); });
                         });
                         ui.add_space(8.);
                     });
@@ -1433,6 +1529,156 @@ impl App {
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
+                }
+                Modal::Spell { list, at, ideas, fix } => {
+                    ui.heading("Check spelling");
+                    let (page, word) = list[*at].clone();
+                    ui.label(RichText::new(format!("Word {} of {}, page {}", *at + 1, list.len(), page + 1)).color(theme::muted(ui)));
+                    ui.label(RichText::new(&word).font(theme::semibold(20.)).color(theme::GROUP[0]));
+                    ui.horizontal_wrapped(|ui| for i in ideas.iter() { if ui.selectable_label(fix == i, i).clicked() { *fix = i.clone(); } });
+                    ui.add(egui::TextEdit::singleline(fix).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let mut next = false;
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!fix.trim().is_empty() && *fix != word, theme::primary("Replace")).on_hover_text("Everywhere on this page").clicked() {
+                            let r = self.doc().map(|d| d.op(Some(page), |p| p.replace_all(page..page + 1, &word, fix.trim(), true, true)));
+                            next = r.and_then(|r| self.check(r)).is_some();
+                        }
+                        if ui.button("Skip").clicked() { next = true; }
+                        for (t, keep) in [("Ignore all", false), ("Add to dictionary", true)] {
+                            if ui.button(t).clicked() {
+                                crate::spell::learn(&word, keep);
+                                let low = word.to_lowercase();
+                                let mut k = 0;
+                                list.retain(|w| { k += 1; k - 1 <= *at || w.1.to_lowercase() != low });
+                                next = true;
+                            }
+                        }
+                        if ui.button("Close").clicked() { keep = false; }
+                    });
+                    let langs = crate::spell::languages();
+                    if langs.len() > 1 {
+                        let cur = if self.cfg.spell_lang.is_empty() { "en_US".to_string() } else { self.cfg.spell_lang.clone() };
+                        egui::ComboBox::from_label("Language").selected_text(&cur).show_ui(ui, |ui| for l in langs { if ui.selectable_label(l == cur, &l).clicked() { crate::spell::load(&l); self.cfg.spell_lang = l; self.cfg.save(); keep = false; again = true; } });
+                    }
+                    if next {
+                        *at += 1;
+                        if *at >= list.len() { keep = false; self.say("Spelling check finished."); } else {
+                            *ideas = crate::spell::suggest(&list[*at].1);
+                            *fix = ideas.first().cloned().unwrap_or(list[*at].1.clone());
+                            let p = list[*at].0;
+                            if let Some(d) = self.doc() { d.go(p); }
+                        }
+                    }
+                }
+                Modal::Layers(list) => {
+                    ui.heading("Layers");
+                    ui.label(RichText::new("Unticked layers are hidden on screen and in print.").color(theme::muted(ui)));
+                    egui::ScrollArea::vertical().max_height(360.).show(ui, |ui| for (id, name, on) in list.iter_mut() {
+                        if ui.checkbox(on, short(if name.is_empty() { "Unnamed" } else { name }, 48)).changed() {
+                            let (id, on) = (*id, *on);
+                            if let Some(r) = self.doc().map(|d| d.op(None, |x| x.restructure(|y| structure::show_layer(y, id, on)))) { self.check(r); }
+                        }
+                    });
+                    // Object numbers can change when the file is rewritten.
+                    if let Some(Ok(v)) = self.doc().map(|d| d.read_struct(structure::layers)) { *list = v; }
+                    if ui.button("Close").clicked() { keep = false; }
+                }
+                Modal::Labels { look, prefix, start, pages } => {
+                    ui.heading("Page labels");
+                    ui.label(RichText::new(format!("For {}. This changes what PDF apps call the pages, not what is printed on them.", if pages.len() == 1 { format!("page {} and the rest of its section", pages[0] + 1) } else { format!("{} selected pages", pages.len()) })).color(theme::muted(ui)));
+                    let looks = [(Some('D'), "1, 2, 3"), (Some('r'), "i, ii, iii"), (Some('R'), "I, II, III"), (Some('a'), "a, b, c"), (Some('A'), "A, B, C"), (None, "No number")];
+                    egui::ComboBox::from_label("Numbers").selected_text(looks.iter().find(|l| l.0 == *look).map(|l| l.1).unwrap_or("")).show_ui(ui, |ui| for (l, t) in looks { ui.selectable_value(look, l, t); });
+                    ui.horizontal(|ui| { ui.label("In front"); ui.add(egui::TextEdit::singleline(prefix).hint_text("e.g. A-").desired_width(120.)); ui.label("Start at"); ui.add(egui::DragValue::new(start).range(1..=99999)); });
+                    ui.label(format!("Looks like: {}, {}", structure::spell_label(&(*look, prefix.clone(), *start)), structure::spell_label(&(*look, prefix.clone(), *start + 1))));
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Apply")).clicked() {
+                            keep = false;
+                            let (l, p, s, v) = (*look, prefix.clone(), *start, pages.clone());
+                            let r = self.doc().map(|d| d.op(None, |x| x.restructure(|y| {
+                                let mut all = structure::page_labels(y);
+                                // One page stands for everything up to the next change of style.
+                                let v = if v.len() == 1 { let a = v[0]; let mut b = a + 1; while b < all.len() && all[b].0 == all[a].0 && all[b].1 == all[a].1 && all[b].2 == all[b - 1].2 + 1 { b += 1; } (a..b).collect() } else { v };
+                                for (n, i) in v.iter().enumerate() { all[*i] = (l, p.clone(), s + n as i64); }
+                                structure::set_page_labels(y, &all)
+                            })));
+                            if let Some(r) = r { self.check(r); }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Access(f) => {
+                    ui.heading("Accessibility");
+                    let row = |ui: &mut Ui, ok: bool, t: String| { ui.horizontal(|ui| { ui.label(RichText::new(if ok { ic::CHECK_CIRCLE } else { ic::WARNING_CIRCLE }).size(18.).color(if ok { theme::GROUP[1] } else { theme::GROUP[2] })); ui.add(egui::Label::new(t).wrap()); }); };
+                    row(ui, f.tagged, if f.tagged { "Has tags for screen readers".into() } else { "No tags, so screen readers have to guess".into() });
+                    row(ui, f.scans.is_empty(), if f.scans.is_empty() { "Every page has readable text".into() } else { format!("{} page{} only a picture. Run OCR first.", f.scans.len(), if f.scans.len() == 1 { " is" } else { "s are" }) });
+                    let blank = f.pictures.iter().filter(|p| p.2.trim().is_empty()).count();
+                    row(ui, blank == 0, if blank == 0 { "Every picture has a description".into() } else { format!("{blank} picture{} no description", if blank == 1 { " has" } else { "s have" }) });
+                    if f.unnamed_fields > 0 { row(ui, false, format!("{} form fields have no spoken name (fixed when you add tags)", f.unnamed_fields)); }
+                    if f.pages > 20 { row(ui, f.bookmarks, if f.bookmarks { "Has bookmarks".into() } else { "Long document without bookmarks".into() }); }
+                    ui.horizontal(|ui| { ui.label("Title"); ui.add(egui::TextEdit::singleline(&mut f.title).desired_width(f32::INFINITY)); });
+                    ui.horizontal(|ui| { ui.label("Language"); ui.add(egui::TextEdit::singleline(&mut f.lang).hint_text("en-US").desired_width(90.)); });
+                    if !f.pictures.is_empty() {
+                        ui.label("Describe each picture (leave decoration empty):");
+                        let mut go = None;
+                        egui::ScrollArea::vertical().max_height(190.).show(ui, |ui| for (p, n, t) in f.pictures.iter_mut() {
+                            ui.horizontal(|ui| { if ui.button(format!("Page {}, no. {}", *p + 1, *n + 1)).clicked() { go = Some(*p); } ui.add(egui::TextEdit::singleline(t).desired_width(f32::INFINITY)); });
+                        });
+                        if let (Some(p), Some(d)) = (go, self.doc()) { d.go(p); }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!f.title.trim().is_empty() && !f.lang.trim().is_empty(), theme::primary(if f.tagged { "Rebuild tags" } else { "Add tags" })).on_disabled_hover_text("Fill in the title and language first").clicked() {
+                            keep = false;
+                            let alts = f.pictures.iter().map(|(p, n, t)| ((*p, *n), t.trim().to_string())).collect();
+                            let r = self.doc().map(|d| d.op(None, |x| crate::access::tag(x, &f.title, &f.lang, &alts)));
+                            if let Some(n) = r.and_then(|r| self.check(r)) { self.say(if n == 0 { "Tags added. Tables and links get basic tags only, so have important documents checked by a person.".to_string() } else { format!("Tags added, except on {n} page{} built in an unusual way.", if n == 1 { "" } else { "s" }) }); }
+                        }
+                        if ui.button("Close").clicked() { keep = false; }
+                    });
+                }
+                Modal::Blanks(v) => {
+                    ui.heading(format!("Found {} blank{}", v.len(), if v.len() == 1 { "" } else { "s" }));
+                    let pages: std::collections::BTreeSet<usize> = v.iter().map(|b| b.0).collect();
+                    let n = |k: &dyn Fn(Field) -> bool| v.iter().filter(|b| k(b.1.kind)).count();
+                    ui.label(format!("{} to type in, {} to tick, on {} page{}.", n(&|k| k != Field::Check), n(&|k| k == Field::Check), pages.len(), if pages.len() == 1 { "" } else { "s" }));
+                    ui.label(RichText::new("Check the result afterwards. Click any field with a field tool active to move or delete it.").color(theme::muted(ui)));
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Make them fillable")).clicked() {
+                            keep = false;
+                            let r = self.doc().map(|d| d.op(None, |x| {
+                                let m: Vec<Mat> = v.iter().map(|b| x.view_matrix(b.0).map(|m| m.inv())).collect::<Result<_>>()?;
+                                x.restructure(|y| v.iter().zip(&m).try_for_each(|((p, b), m)| structure::add_field(y, *p, &m.rect(&b.area), b.kind, &b.name, &[], structure::Rules::default())))?;
+                                x.enable_form();
+                                Ok(())
+                            }));
+                            if let Some(r) = r { if self.check(r).is_some() { self.mode = Mode::Select; self.say("Fields added. Click one to fill it in."); } }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Calendar(y, m) => {
+                    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+                    ui.horizontal(|ui| {
+                        if ui.button(ic::CARET_LEFT).clicked() { if *m == 1 { (*y, *m) = (*y - 1, 12); } else { *m -= 1; } }
+                        if ui.button(ic::CARET_RIGHT).clicked() { if *m == 12 { (*y, *m) = (*y + 1, 1); } else { *m += 1; } }
+                        ui.label(RichText::new(MONTHS[*m as usize - 1]).font(theme::semibold(16.)));
+                        ui.add(egui::DragValue::new(y).range(1900..=2200).speed(0.1));
+                    });
+                    let leap = (*y % 4 == 0 && *y % 100 != 0) || *y % 400 == 0;
+                    let days = [31, 28 + leap as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][*m as usize - 1];
+                    // Weekday of the first (Zeller's rule, Sunday = 0)
+                    let (mm, yy) = if *m < 3 { (*m as i64 + 12, *y - 1) } else { (*m as i64, *y) };
+                    let first = ((1 + 13 * (mm + 1) / 5 + yy + yy / 4 - yy / 100 + yy / 400).rem_euclid(7) + 6) % 7;
+                    let mut pick = None;
+                    egui::Grid::new("cal").spacing([4., 4.]).show(ui, |ui| {
+                        for d in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] { ui.label(RichText::new(d).color(theme::muted(ui))); }
+                        ui.end_row();
+                        for c in 0..(first as u64 + days) {
+                            if c >= first as u64 { let d = c - first as u64 + 1; if ui.add_sized([44., 28.], egui::Button::new(d.to_string())).clicked() { pick = Some(d); } } else { ui.label(""); }
+                            if c % 7 == 6 { ui.end_row(); }
+                        }
+                    });
+                    if let Some(x) = pick { keep = false; let t = format!("{y:04}-{m:02}-{x:02}"); if let Some(d) = self.doc() { d.type_answer(&t); } }
+                    if ui.button("Type it instead").clicked() { keep = false; }
                 }
                 Modal::Recover(list) => {
                     ui.heading("Recover unsaved work?");
@@ -1504,9 +1750,10 @@ impl App {
             }
         });
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_))) { keep = false; self.after_save = None; }
+        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_) | Modal::Spell { .. } | Modal::Access(_))) { keep = false; self.after_save = None; }
         // A step inside may have opened the next dialog.
         if keep { self.modal = Some(m); }
+        if again { self.open_spell(); }
     }
 
     fn show_toasts(&mut self) {
@@ -1625,6 +1872,7 @@ impl App {
             let keys_on = self.modal.is_none();
             let mut mark = None;
             let mut drop = None;
+            let mut settle = None;
             if let Some(d) = self.docs.iter_mut().find(|d| Some(d.id) == a) {
                 d.keys_on = keys_on;
                 if !d.grid && d.side != Side::None && roomy {
@@ -1651,19 +1899,21 @@ impl App {
                                         let (p, a) = &d.comments[n];
                                         let kind = match a.subtype { _ if depth > 0 => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or stamp", _ => "Markup" };
                                         let first = if depth > 0 { kind.to_string() } else { format!("Page {}  ·  {kind}", p + 1) };
-                                        let who: Vec<&str> = [a.author.as_str(), a.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+                                        let who: Vec<&str> = [if a.resolved { "✓ Resolved" } else { "" }, a.author.as_str(), a.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
                                         let t = format!("{first}{}{}{}", if a.contents.is_empty() { "" } else { "\n" }, short(a.contents.trim(), 300), if who.is_empty() { String::new() } else { format!("\n{}", who.join(", ")) });
                                         ui.horizontal(|ui| {
                                             ui.add_space(depth.min(4) as f32 * 14.);
                                             let b = ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(egui::Button::new(t).wrap())).inner;
                                             if b.clicked() { go = Some((*p, a.rect.y0)); }
-                                            if !d.read_only { b.on_hover_text("Right-click to reply or delete").context_menu(|ui| {
+                                            if !d.read_only { b.on_hover_text("Right-click to reply, resolve or delete").context_menu(|ui| {
                                                 if ui.button("Reply").clicked() { mark = Some(Modal::Reply { page: *p, index: a.index, to: a.contents.clone(), text: String::new() }); ui.close_menu(); }
+                                                if depth == 0 && ui.button(if a.resolved { "Open again" } else { "Mark resolved" }).clicked() { settle = Some((*p, a.index, !a.resolved)); ui.close_menu(); }
                                                 if ui.button("Delete").clicked() { drop = Some((*p, a.index)); ui.close_menu(); }
                                             }); }
                                         });
                                     }
                                 });
+                                if let Some((p, i, on)) = settle { if let Err(e) = d.op(Some(p), |x| x.resolve(p, i, on)) { acts.push(Act::Fail(cli::explain(&e))); } }
                                 if let Some((p, i)) = drop { if let Err(e) = d.op(Some(p), |x| x.delete_annot(p, i)) { acts.push(Act::Fail(cli::explain(&e))); } }
                                 if let Some((p, y)) = go { d.show(p, y); }
                             }
@@ -1699,6 +1949,7 @@ impl App {
                 self.cfg.save();
             }
             self.act(acts);
+            if self.doc().is_some_and(|d| std::mem::take(&mut d.ask_date)) { let t = crate::cert::local(); self.modal = Some(Modal::Calendar(t.0, t.1)); }
         }
         self.modals();
         self.show_toasts();

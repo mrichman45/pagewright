@@ -74,6 +74,11 @@ pub struct Pens {
     pub paragraphs: bool,
     pub text: Style,
     pub stamp: String,
+    /// Measure areas instead of distances
+    pub area: bool,
+    /// What one inch on paper stands for
+    pub scale: f64,
+    pub unit: String,
     pub image: Option<Armed>,
     pub signature: Option<Armed>,
 }
@@ -141,6 +146,8 @@ pub struct Typing {
     pub at: Pt,
     pub buf: String,
     pub style: Style,
+    pub align: Option<Align>,
+    pub spacing: f64,
     fresh: bool,
 }
 #[derive(PartialEq, Clone, Copy)]
@@ -237,6 +244,12 @@ pub struct DocView {
     pub on_thumbs: bool,
     /// Pages the last redaction had to turn into pictures
     pub hard: usize,
+    /// Longer paragraphs move what is below them
+    pub push_down: bool,
+    /// Corners of an area being measured, and whether it is finished
+    poly: Option<(usize, Vec<Pt>, bool)>,
+    /// Set when a date field was clicked
+    pub ask_date: bool,
     /// How many copied pages are waiting to be pasted
     pub pasteable: usize,
     /// Number of pages from another PDF being dragged in
@@ -287,7 +300,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -302,6 +315,7 @@ impl DocView {
         self.text_sel = None;
         self.search.ran.clear();
         self.measure = None;
+        self.poly = None;
         self.comments.clear();
         self.comments_at = 0;
         match page {
@@ -619,13 +633,34 @@ impl DocView {
     pub fn finish_typing(&mut self) -> Result<Option<String>> {
         let Some(t) = self.typing.take() else { return Ok(None) };
         if let Some(q) = &t.para {
-            if q.text == t.buf && q.style == t.style {
+            if q.text == t.buf && q.style == t.style && t.align.is_none() && t.spacing == 1. {
                 return Ok(None);
             }
             if t.buf.trim().is_empty() {
                 return self.op(Some(t.page), |d| d.delete_item(t.page, &q.as_item())).map(|_| None);
             }
-            let sub = self.op(Some(t.page), |d| d.rewrite(t.page, &[q.rewrite(&t.buf, &t.style)]))?;
+            let push = self.push_down;
+            let mut stuck = false;
+            let sub = self.op(Some(t.page), |d| {
+                let sub = d.rewrite(t.page, &[q.rewrite(&t.buf, &t.style).lay_out(t.align, t.spacing)])?;
+                let d_ = d.grown;
+                if push && d_ > 1. {
+                    // Best effort: the edit itself stands either way.
+                    let before = d.save()?;
+                    match d.make_room(t.page, &q.rect, d_) {
+                        Ok(ok) => stuck = !ok,
+                        Err(_) => {
+                            stuck = true;
+                            *d = Pdf::load(Arc::new(before), None)?;
+                            d.enable_form();
+                        }
+                    }
+                }
+                Ok(sub)
+            })?;
+            if stuck {
+                return Ok(Some("The paragraph got longer, but the things below it couldn’t be moved safely. Check for overlap.".into()));
+            }
             return Ok(sub.then(|| "The original font doesn’t include some of those letters, so a similar font was used for those words.".into()));
         }
         match &t.item {
@@ -808,7 +843,7 @@ impl DocView {
                     }
                 }
                 if !self.present {
-                    self.overlays(&paint, i, r, k, *mode, pens.paragraphs);
+                    self.overlays(&paint, i, r, k, *mode, pens);
                 }
             }
             if self.present {
@@ -885,10 +920,28 @@ impl DocView {
         }
     }
 
-    fn overlays(&mut self, paint: &egui::Painter, i: usize, f: egui::Rect, k: f32, mode: Mode, whole: bool) {
+    fn overlays(&mut self, paint: &egui::Painter, i: usize, f: egui::Rect, k: f32, mode: Mode, pens: &Pens) {
+        let whole = pens.paragraphs;
         if let Some((p, a, b)) = self.measure {
             if p == i {
-                measure(paint, f, k, &a, &b);
+                measure(paint, f, k, &a, &b, pens);
+            }
+        }
+        if let Some((p, v, closed)) = &self.poly {
+            if *p == i {
+                let s: Vec<Pos2> = v.iter().map(|p| f.min + vec2(p.x as f32 * k, p.y as f32 * k)).collect();
+                let st = Stroke::new(2.0_f32, theme::ACCENT);
+                s.windows(2).for_each(|w| { paint.line_segment([w[0], w[1]], st); });
+                if *closed || s.len() > 2 { paint.line_segment([s[s.len() - 1], s[0]], if *closed { st } else { Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.5)) }); }
+                s.iter().for_each(|p| { paint.circle_filled(*p, 3.5, theme::ACCENT); });
+                if s.len() > 2 {
+                    let z = pens.scale / 72.;
+                    let n = v.len();
+                    let area = (0..n).map(|k| v[k].x * v[(k + 1) % n].y - v[(k + 1) % n].x * v[k].y).sum::<f64>().abs() / 2. * z * z;
+                    let round = (0..n).map(|k| (v[k].x - v[(k + 1) % n].x).hypot(v[k].y - v[(k + 1) % n].y)).sum::<f64>() * z;
+                    let mid = s.iter().fold(Vec2::ZERO, |a, p| a + p.to_vec2()) / n as f32;
+                    tag(paint, mid.to_pos2(), &format!("{area:.2} sq {0}  ·  {round:.2} {0} around", pens.unit));
+                }
             }
         }
         if let Mode::Field(_) = mode {
@@ -1117,8 +1170,12 @@ impl DocView {
         if started && self.drag.is_none() {
             let from = conv(press, i);
             self.sel = None;
+            if m == Mode::Measure && pens.area {
+                return;
+            }
             if m.draws() || m.marks() {
                 self.measure = None;
+                self.poly = None;
                 self.drag = Some(Drag::Shape(i, vec![from, at]));
             } else if m == Mode::Edit {
                 if let Some(it) = pick(&self.editable(i, pens.paragraphs), from) {
@@ -1196,6 +1253,8 @@ impl DocView {
                     if !self.read_only && self.pdf.field_at(i, at) {
                         self.form_page = Some(i);
                         (0..3).for_each(|w| self.pdf.form_mouse(i, at, w));
+                        let date = self.get_annots(i).iter().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).map(|a| a.index);
+                        self.ask_date = date.is_some_and(|k| lopdf::Document::load_mem(&self.cur).is_ok_and(|d| crate::structure::is_date(&d, i, k)));
                         self.after_form(i);
                     } else {
                         self.settle();
@@ -1214,7 +1273,7 @@ impl DocView {
                     Some(it) => {
                         if let ItemKind::Text { text, style, .. } = &it.kind {
                             let para = self.get_paras(i).iter().find(|q| pens.paragraphs && q.as_item().objs == it.objs).cloned();
-                            self.typing = Some(Typing { para, page: i, at: pt(it.rect.x0, it.rect.y0), buf: text.clone(), style: *style, item: Some(it.clone()), fresh: true });
+                            self.typing = Some(Typing { para, page: i, at: pt(it.rect.x0, it.rect.y0), buf: text.clone(), style: *style, align: None, spacing: 1., item: Some(it.clone()), fresh: true });
                         }
                         self.sel = Some(Sel::Item(i, it));
                     }
@@ -1228,12 +1287,22 @@ impl DocView {
                     }
                 },
                 Mode::AddText => {
-                    self.typing = Some(Typing { para: None, page: i, item: None, at: pt(at.x, at.y - pens.text.size * 0.6), buf: String::new(), style: pens.text, fresh: true });
+                    self.typing = Some(Typing { para: None, page: i, item: None, at: pt(at.x, at.y - pens.text.size * 0.6), buf: String::new(), style: pens.text, align: None, spacing: 1., fresh: true });
                 }
                 Mode::Field(_) => {
                     self.sel = self.get_annots(i).iter().rev().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).cloned().map(|a| Sel::Annot(i, a));
                 }
                 Mode::TextBox => out.push(new_box(i, Rect::new(at.x, at.y - 12., at.x + 170., at.y + 12.), None, pens)),
+                Mode::Measure if pens.area => {
+                    self.measure = None;
+                    let done = resp.double_clicked();
+                    match &mut self.poly {
+                        Some((p, v, closed @ false)) if *p == i => {
+                            if done && v.len() > 2 { *closed = true } else if !done { v.push(at) }
+                        }
+                        _ => self.poly = Some((i, vec![at], false)),
+                    }
+                }
                 Mode::Note => out.push(Act::Note { page: i, index: None, at, text: String::new() }),
                 Mode::Stamp => {
                     let r = self.op(Some(i), |d| d.add_stamp_text(i, at, &pens.stamp, pens.ink));
@@ -1274,6 +1343,15 @@ impl DocView {
         match self.pdf.read_box(i, index) {
             Ok(b) => out.push(Act::Words(i, Some(index), Box::new(b))),
             Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
+        }
+    }
+    /// Put a whole answer into the field that has the keyboard.
+    pub fn type_answer(&mut self, t: &str) {
+        if let Some(p) = self.form_page {
+            self.pdf.form_select_all(p);
+            self.pdf.form_paste(p, t);
+            self.after_form(p);
+            self.stale.insert(p);
         }
     }
     fn after_form(&mut self, p: usize) {
@@ -1318,7 +1396,20 @@ impl DocView {
         // White text would vanish on a white box.
         let light = t.style.color.iter().all(|c| *c > 200);
         let bg = if light { Color32::from_rgb(60, 66, 64) } else { Color32::WHITE };
-        let mut layout = |ui: &Ui, s: &str, _: f32| ui.fonts(|f| match wrap { Some((w, _)) => f.layout(s.to_string(), font.clone(), color, w), None => f.layout_no_wrap(s.to_string(), font.clone(), color) });
+        let mut layout = |ui: &Ui, s: &str, _: f32| {
+            let mut job = egui::text::LayoutJob { text: s.into(), ..Default::default() };
+            job.wrap.max_width = wrap.map(|w| w.0).unwrap_or(f32::INFINITY);
+            job.halign = egui::Align::LEFT;
+            let plain = egui::TextFormat::simple(font.clone(), color);
+            let mut k = 0;
+            for r in crate::spell::wrong(s) {
+                job.sections.push(egui::text::LayoutSection { leading_space: 0., byte_range: k..r.start, format: plain.clone() });
+                job.sections.push(egui::text::LayoutSection { leading_space: 0., byte_range: r.clone(), format: egui::TextFormat { underline: Stroke::new(1.5_f32, Color32::from_rgb(220, 40, 40)), ..plain.clone() } });
+                k = r.end;
+            }
+            job.sections.push(egui::text::LayoutSection { leading_space: 0., byte_range: k..s.len(), format: plain });
+            ui.fonts(|f| f.layout_job(job))
+        };
         let galley = layout(ui, &t.buf, 0.);
         let w = if let Some((w, _)) = wrap { w } else { 0. }.max(if wrap.is_some() { 0. } else { galley.size().x + px * 2. }).max(t.item.as_ref().map(|i| i.rect.w() as f32 * k).unwrap_or(120.) + 12.);
         let h = galley.size().y.max(px * 1.2);
@@ -1489,7 +1580,7 @@ impl DocView {
                         }
                         let here = i == current && !big;
                         ui.painter().rect_stroke(pr, 0., Stroke::new(if here { 2.0_f32 } else { 1.0 }, if here { theme::ACCENT } else { Color32::from_black_alpha(50) }), StrokeKind::Outside);
-                        ui.painter().text(pos2(r.center().x, r.max.y - 13.), egui::Align2::CENTER_CENTER, i + 1, egui::FontId::proportional(12.), ui.visuals().text_color());
+                        ui.painter().text(pos2(r.center().x, r.max.y - 13.), egui::Align2::CENTER_CENTER, { let l = self.pdf.page_label(i); if l == (i + 1).to_string() { l } else { format!("{l}  ({})", i + 1) } }, egui::FontId::proportional(12.), ui.visuals().text_color());
                         if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                             self.on_thumbs = true;
                             self.sel = None;
@@ -1660,14 +1751,20 @@ fn preview(paint: &egui::Painter, f: egui::Rect, k: f32, v: &[Pt], m: Mode, pens
         Mode::Line => { paint.line_segment([a, b], st); }
         Mode::Arrow => { paint.arrow(a, b - a, st); }
         Mode::Callout => { paint.arrow(b, a - b, Stroke::new(1.5_f32, col(pens.ink))); }
-        Mode::Measure => measure(paint, f, k, &v[0], &v[v.len() - 1]),
+        Mode::Measure => measure(paint, f, k, &v[0], &v[v.len() - 1], pens),
         Mode::Link | Mode::Crop | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::PicCrop => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(14, 124, 116, 40), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Inside); }
         Mode::Redact => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside); }
         _ => {}
     }
 }
 
-fn measure(paint: &egui::Painter, f: egui::Rect, k: f32, a: &Pt, b: &Pt) {
+fn tag(paint: &egui::Painter, at: Pos2, t: &str) {
+    let g = paint.layout_no_wrap(t.into(), egui::FontId::proportional(13.), Color32::WHITE);
+    let at = at - g.size() / 2.;
+    paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand(5.), 4., theme::ACCENT);
+    paint.galley(at, g, Color32::WHITE);
+}
+fn measure(paint: &egui::Painter, f: egui::Rect, k: f32, a: &Pt, b: &Pt, pens: &Pens) {
     let s = |p: &Pt| f.min + vec2(p.x as f32 * k, p.y as f32 * k);
     let d = (a.x - b.x).hypot(a.y - b.y) / 72.;
     let st = Stroke::new(2.0_f32, theme::ACCENT);
@@ -1675,7 +1772,7 @@ fn measure(paint: &egui::Painter, f: egui::Rect, k: f32, a: &Pt, b: &Pt) {
     for p in [a, b] {
         paint.circle_filled(s(p), 3.5, theme::ACCENT);
     }
-    let g = paint.layout_no_wrap(format!("{d:.2} in  ·  {:.1} mm", d * 25.4), egui::FontId::proportional(13.), Color32::WHITE);
+    let g = paint.layout_no_wrap(if pens.scale == 1. && pens.unit == "in" { format!("{d:.2} in  ·  {:.1} mm", d * 25.4) } else { format!("{:.2} {}", d * pens.scale, pens.unit) }, egui::FontId::proportional(13.), Color32::WHITE);
     let at = s(a) + (s(b) - s(a)) / 2. + vec2(10., -28.);
     paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand(5.), 4., theme::ACCENT);
     paint.galley(at, g, Color32::WHITE);

@@ -333,9 +333,9 @@ fn unchanged_paragraph_text_lands_where_it_was() {
 fn find_and_replace() {
     let _g = lock();
     let mut p = basic();
-    assert_eq!(p.replace_all(0..3, "line", "row", false).unwrap().0, 1);
-    assert_eq!(p.replace_all(0..3, "INVOICE", "Receipt", false).unwrap().0, 1);
-    assert_eq!(p.replace_all(0..3, "INVOICE", "x", true).unwrap().0, 0);
+    assert_eq!(p.replace_all(0..3, "line", "row", false, false).unwrap().0, 1);
+    assert_eq!(p.replace_all(0..3, "INVOICE", "Receipt", false, false).unwrap().0, 1);
+    assert_eq!(p.replace_all(0..3, "INVOICE", "x", true, false).unwrap().0, 0);
     let q = again(&p);
     assert!(q.text(0).unwrap().contains("Receipt number 4471 for March") && q.text(2).unwrap().contains("Public row"));
 }
@@ -969,4 +969,44 @@ fn tags_for_screen_readers() {
         if f == "basic.pdf" { assert_eq!(l.pictures, [(0, 0, "A red box".to_string())]); }
         std::fs::write(format!("/tmp/pwtag_{f}"), p.save().unwrap()).unwrap();
     }
+}
+
+#[test]
+fn spelling() {
+    use crate::spell::*;
+    load("en_US");
+    let t = "The quikc brown fox’s e-mail (PDF) costs $40 at a.b@c.com, isn't recieve?";
+    assert_eq!(wrong(t).into_iter().map(|r| &t[r]).collect::<Vec<_>>(), ["quikc", "recieve"]);
+    assert!(suggest("recieve").contains(&"receive".to_string()));
+    learn("quikc", false);
+    assert_eq!(wrong(t).len(), 1);
+}
+#[test]
+fn paragraphs_align_space_and_make_room() {
+    let _g = lock();
+    let find = |p: &Pdf, s: &str| p.paras(0).unwrap().into_iter().find(|q| q.text.starts_with(s)).unwrap_or_else(|| panic!("{s}: {:?}", p.paras(0).unwrap().iter().map(|q| q.text.clone()).collect::<Vec<_>>()));
+    let base = para_doc();
+    let q = find(&base, "The quick");
+    for (a, side) in [(Align::Right, 1), (Align::Center, 0)] {
+        let mut p = para_doc();
+        p.rewrite(0, &[q.rewrite(&q.text, &q.style).lay_out(Some(a), 1.)]).unwrap();
+        let last = p.items(0).unwrap().into_iter().find(|i| matches!(&i.kind, ItemKind::Text { text, .. } if text.starts_with("estimates"))).unwrap().rect;
+        if side == 1 { assert!((last.x1 - q.rect.x1).abs() < 2., "{last:?}") } else { assert!(((last.x0 + last.x1) / 2. - (q.rect.x0 + q.rect.x1) / 2.).abs() < 2., "{last:?}") }
+    }
+    let mut p = para_doc();
+    let below = find(&p, "Gradient").rect;
+    p.rewrite(0, &[q.rewrite(&format!("{} {}", q.text, q.text), &q.style).lay_out(None, 1.5)]).unwrap();
+    assert!(p.grown > 40., "{}", p.grown);
+    let d = p.grown;
+    assert!(p.make_room(0, &q.rect, d).unwrap());
+    let now = find(&p, "Gradient").rect;
+    assert!((now.y0 - below.y0 - d).abs() < 1., "{now:?} {below:?} {d}");
+    // Bullets: the second line of an item hangs under its text.
+    let mut p = para_doc();
+    p.rewrite(0, &[q.rewrite(&format!("1. {}\n2. Short", q.text), &q.style)]).unwrap();
+    let c = p.chars(0).unwrap();
+    let at = |t: &str| c[find_in(&c, t)[0].0].r;
+    let (one, two) = (at("1. The"), at("2. Short"));
+    let second = c.iter().filter(|x| !x.c.is_whitespace() && x.r.y0 > one.y0 + 8. && x.r.y0 < one.y0 + 18.).map(|x| x.r.x0).fold(1e9, f64::min);
+    assert!((one.x0 - two.x0).abs() < 1.5 && second > one.x0 + 6., "{one:?} {two:?} {second}");
 }

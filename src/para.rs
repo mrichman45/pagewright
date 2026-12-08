@@ -34,6 +34,22 @@ pub struct Rewrite {
     chars: Vec<(char, usize)>,
     from: usize,
     style: Option<Style>,
+    align: Option<Align>,
+    /// Line spacing, 1 being as it was
+    spacing: f64,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+impl Rewrite {
+    pub fn lay_out(mut self, align: Option<Align>, spacing: f64) -> Self {
+        (self.align, self.spacing) = (align, spacing);
+        self
+    }
 }
 impl Para {
     pub fn line_count(&self) -> usize {
@@ -72,14 +88,14 @@ impl Para {
         let mut chars = old[..a].to_vec();
         chars.extend(new[a..new.len() - b].iter().map(|c| (*c, like)));
         chars.extend(&old[old.len() - b..]);
-        Rewrite { para: self.clone(), chars, from: a, style: (*style != self.style).then_some(*style) }
+        Rewrite { para: self.clone(), chars, from: a, style: (*style != self.style).then_some(*style), align: None, spacing: 1. }
     }
-    pub fn replace(&self, find: &str, with: &str, case: bool) -> Option<(Rewrite, usize)> {
+    pub fn replace(&self, find: &str, with: &str, case: bool, whole: bool) -> Option<(Rewrite, usize)> {
         let low = |c: char| if case { c } else { c.to_lowercase().next().unwrap_or(c) };
         let need: Vec<char> = find.chars().map(low).collect();
         let (mut out, mut k, mut n, mut from) = (vec![], 0, 0, usize::MAX);
         while k < self.chars.len() {
-            if !need.is_empty() && k + need.len() <= self.chars.len() && self.chars[k..k + need.len()].iter().map(|c| low(c.0)).eq(need.iter().copied()) {
+            if !need.is_empty() && k + need.len() <= self.chars.len() && self.chars[k..k + need.len()].iter().map(|c| low(c.0)).eq(need.iter().copied()) && (!whole || !(k > 0 && self.chars[k - 1].0.is_alphanumeric() || self.chars.get(k + need.len()).is_some_and(|c| c.0.is_alphanumeric()))) {
                 from = from.min(out.len());
                 out.extend(with.chars().map(|c| (c, self.chars[k].1)));
                 k += need.len();
@@ -89,7 +105,7 @@ impl Para {
                 k += 1;
             }
         }
-        (n > 0).then(|| (Rewrite { para: self.clone(), chars: out, from, style: None }, n))
+        (n > 0).then(|| (Rewrite { para: self.clone(), chars: out, from, style: None, align: None, spacing: 1. }, n))
     }
 }
 
@@ -232,6 +248,7 @@ impl Pdf {
         let view = self.view_matrix(i)?;
         let inv = view.inv();
         let mut subs: Vec<Sub> = vec![];
+        let mut grown = 0.;
         self.surgery(i, &[], |pdf, doc, page, runs| {
             let mut ch = content::Changes::default();
             for e in edits {
@@ -240,7 +257,8 @@ impl Pdf {
                 let color = e.style.filter(|s| s.color != p.style.color).map(|s| s.color);
                 let swap_face = e.style.is_some_and(|s| (s.family, s.bold, s.italic) != (p.style.family, p.style.bold, p.style.italic));
                 // Lines above the first change stay exactly as they are.
-                let k = if e.style.is_some() { 0 } else { p.starts.iter().rposition(|s| *s <= e.from).unwrap_or(0) };
+                let laid = e.align.is_some() || (e.spacing - 1.).abs() > 0.01;
+                let k = if e.style.is_some() || laid { 0 } else { p.starts.iter().rposition(|s| *s <= e.from).unwrap_or(0) };
                 let blank: Vec<usize> = p.lines[k..].iter().flat_map(|l| l.objs.clone()).collect();
                 ch.blank.extend(runs.slots(&blank)?);
                 let chars = &e.chars[p.starts[k].min(e.chars.len())..];
@@ -283,17 +301,22 @@ impl Pdf {
                 let left = p.lines.get(1).map(|l| l.rect.x0).unwrap_or(p.lines[0].rect.x0);
                 let x_of = |n: usize| if n == 0 { p.lines[0].start } else { p.lines.get(1).map(|l| l.start).unwrap_or(left) };
                 let wraps = p.lines.len() > 1;
-                let lead = if wraps { (p.lines[p.lines.len() - 1].base - p.lines[0].base) / (p.lines.len() - 1) as f64 } else { p.lines[0].size * 1.2 } * scale;
+                let lead = if wraps { (p.lines[p.lines.len() - 1].base - p.lines[0].base) / (p.lines.len() - 1) as f64 } else { p.lines[0].size * 1.2 } * scale * e.spacing;
+                // Lines after a bullet or number start under its text, not under the bullet.
+                let hang = |w: &Word| if chars.iter().any(|c| c.0 == '\n') && bullet(&w.c.iter().copied().chain([(' ', 0)]).collect::<Vec<_>>()) { w.w + gap_of(w) } else { 0. };
+                let (mut inset, mut hangs) = (0., vec![0.]);
                 let mut rows: Vec<(Vec<Word>, bool)> = vec![(vec![], false)];
                 let mut x = 0.;
                 for w in words {
                     let row = k + rows.len() - 1;
-                    let room = p.rect.x1 - x_of(row) + 0.75;
+                    let room = p.rect.x1 - x_of(row) - hangs[rows.len() - 1] + 0.75;
+                    if w.brk || (rows.len() == 1 && rows[0].0.is_empty()) { inset = hang(&w); }
                     let cur = rows.last_mut().unwrap();
                     let add = if cur.0.is_empty() { w.w } else { gap_of(cur.0.last().unwrap()) + w.w };
                     if w.brk || (wraps && !cur.0.is_empty() && x + add > room) {
                         cur.1 = w.brk;
                         x = w.w;
+                        hangs.push(if w.brk { 0. } else { inset });
                         rows.push((vec![w], false));
                     } else {
                         x += add;
@@ -305,9 +328,16 @@ impl Pdf {
                 let mut far = p.rect.x1;
                 for (n, (row, forced)) in rows.iter().enumerate() {
                     let base = p.lines[k].base + lead * n as f64;
-                    let mut x = x_of(k + n);
+                    let mut x = x_of(k + n) + hangs[n];
                     let natural: f64 = row.iter().map(|w| w.w).sum::<f64>() + row.iter().take(row.len().saturating_sub(1)).map(gap_of).sum::<f64>();
-                    let extra = if p.justified && n + 1 < count && !forced && row.len() > 1 { ((p.rect.x1 - x - natural) / (row.len() - 1) as f64).max(0.) } else { 0. };
+                    let edge = p.lines.iter().map(|l| l.start).fold(f64::MAX, f64::min);
+                    match e.align {
+                        Some(Align::Center) => x = (edge + p.rect.x1 - natural) / 2.,
+                        Some(Align::Right) => x = p.rect.x1 - natural,
+                        _ => {}
+                    }
+                    let justified = e.align.map(|a| a == Align::Justify).unwrap_or(p.justified);
+                    let extra = if justified && n + 1 < count && !forced && row.len() > 1 { ((p.rect.x1 - x - natural) / (row.len() - 1) as f64).max(0.) } else { 0. };
                     // consecutive letters that share a look become one piece of text
                     let mut seg: Option<(usize, f64, Vec<u8>)> = None;
                     let flush = |seg: &mut Option<(usize, f64, Vec<u8>)>, ch: &mut content::Changes| {
@@ -353,12 +383,14 @@ impl Pdf {
                     flush(&mut seg, &mut ch);
                     far = far.max(x);
                 }
+                grown = p.lines[k].base + lead * (count - 1) as f64 - p.lines[p.lines.len() - 1].base;
                 let s = p.style.size * scale.max(1.) * 1.3;
                 let bottom = (p.lines[k].base + lead * count as f64).max(p.rect.y1);
                 ch.touched.push(Rect::new(p.rect.x0 - 3., p.lines[k].rect.y0.min(p.lines[k].base - s), far + s, bottom + 2.));
             }
             Ok(ch)
         })?;
+        self.grown = grown;
         if subs.is_empty() {
             return Ok(false);
         }
@@ -368,16 +400,58 @@ impl Pdf {
             }
             Ok(())
         })?;
+        self.grown = grown;
         Ok(edits.iter().all(|e| e.style.is_none_or(|s| (s.family, s.bold, s.italic) == (e.para.style.family, e.para.style.bold, e.para.style.italic))))
     }
 
+    /// Move what is below `old` (a paragraph's former box) down by `d`. False if there is no room,
+    /// or if drawings there would end up in the wrong place.
+    pub fn make_room(&mut self, i: usize, old: &Rect, d: f64) -> Result<bool> {
+        let (_, h) = self.page_size(i);
+        let below = |r: &Rect| r.y0 > old.y1 - old.h().min(12.) * 0.3 && r.x0 < old.x1 && r.x1 > old.x0;
+        let foot = |r: &Rect| r.y0 > h - 62.;
+        let items = self.items(i)?;
+        let moving: Vec<&Item> = items.iter().filter(|x| below(&x.rect) && !foot(&x.rect)).collect();
+        let floor = items.iter().filter(|x| foot(&x.rect)).map(|x| x.rect.y0 - 4.).fold(h - 30., f64::min);
+        if moving.is_empty() {
+            return Ok(old.y1 + d < floor);
+        }
+        // Only if it would touch; a big gap can absorb the change.
+        let next = moving.iter().map(|x| x.rect.y0).fold(f64::MAX, f64::min);
+        if next - old.y1 > d + 6. {
+            return Ok(true);
+        }
+        let end = moving.iter().map(|x| x.rect.y1).fold(0., f64::max);
+        let drawn = self.other_shapes(i)?;
+        if end + d > floor || drawn.iter().any(|r| below(r) && !foot(r) && r.y0 < end + 2.) {
+            return Ok(false);
+        }
+        let view = self.view_matrix(i)?;
+        let t = view.then(&Mat::new(1., 0., 0., 1., 0., d)).then(&view.inv());
+        let words: Vec<usize> = moving.iter().filter(|x| x.kind != ItemKind::Image).flat_map(|x| x.objs.clone()).collect();
+        let pics: Vec<usize> = moving.iter().filter(|x| x.kind == ItemKind::Image).map(|x| x.objs[0]).collect();
+        let touched = Rect::new(-1e5, old.y0.min(next) - 2., 1e5, end + d + 4.);
+        self.surgery(i, &[touched], |pdf, _, _, runs| {
+            let n = if words.is_empty() { vec![] } else { runs.slots(&words)? };
+            let mut ch = content::Changes { draw: n.iter().map(|k| content::Draw { like: *k, at: runs.at[*k].then(&t), body: None, color: None, plain: false }).collect(), blank: n.into_iter().collect(), ..Default::default() };
+            for o in &pics {
+                let c = obj_matrix(unsafe { FPDFPage_GetObject(pdf.page(i)?, *o as c_int) });
+                ch.images.push((runs.pic(*o)?, content::Pic::Move(c.then(&t).then(&c.inv()))));
+            }
+            Ok(ch)
+        })?;
+        for a in self.annots(i)?.into_iter().filter(|a| below(&a.rect) && !foot(&a.rect) && a.reply_to.is_none()) {
+            self.place_annot(i, a.index, &a.rect.shift(0., d))?;
+        }
+        Ok(true)
+    }
     /// Returns (replacements made, whether a substitute font was needed).
-    pub fn replace_all(&mut self, pages: std::ops::Range<usize>, find: &str, with: &str, case: bool) -> Result<(usize, bool)> {
+    pub fn replace_all(&mut self, pages: std::ops::Range<usize>, find: &str, with: &str, case: bool, whole: bool) -> Result<(usize, bool)> {
         let (mut total, mut sub) = (0, false);
         for i in pages {
             let mut edits = vec![];
             for p in self.paras(i)? {
-                if let Some((r, n)) = p.replace(find, with, case) {
+                if let Some((r, n)) = p.replace(find, with, case, whole) {
                     edits.push(r);
                     total += n;
                 }

@@ -156,6 +156,7 @@ api! {
     FPDFPageObj_SetLineCap(o: H, j: c_int) -> c_int;
     FPDFPageObj_CreateNewPath(x: c_float, y: c_float) -> H;
     FPDFPageObj_SetIsActive(o: H, on: c_int) -> c_int;
+    FPDF_GetPageLabel(d: H, i: c_int, b: *mut c_void, n: c_ulong) -> c_ulong;
     FPDFPath_CountSegments(o: H) -> c_int;
     FPDFPath_LineTo(o: H, x: c_float, y: c_float) -> c_int;
     FPDFPath_BezierTo(o: H, x1: c_float, y1: c_float, x2: c_float, y2: c_float, x3: c_float, y3: c_float) -> c_int;
