@@ -2,11 +2,11 @@
 
 Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 
-- **Edit:** whole paragraphs that re-wrap (alignment, spacing, lists, text below moves down), spell check, single lines, pictures (turn, crop, replace), links, crop, find and replace. Headers, page numbers, watermarks, logos and backgrounds with a live preview; update or remove them later.
-- **Comment:** highlight, underline, strike out, draw, notes, text boxes, callouts, replies, resolve, stamps, measure (distance, area, scale), printable summary, list of all comments.
-- **Forms and sign:** fill in, create fields (with radio buttons, dates, required fields and sums), find the blanks on a flat form, fill many forms from a table,, drawn/typed/photo signatures, certificate signatures, signature check.
-- **Pages:** reorder, cut, copy, paste, duplicate, rotate, flip, delete, extract, print a selection. Drop PDFs, Word, Excel, OpenDocument files or pictures on the thumbnails to insert them, drag pages onto another PDF’s tab to copy them, or scan straight in. **Protect:** redact (removes only what you mark, with a private-info finder), passwords, properties, attachments, accessibility check and tags.
-- **View:** two pages, sepia, night, full-screen presenting, layers, bookmarks, read aloud, snapshot.
+- **Edit:** whole paragraphs that re-wrap (alignment, spacing, lists, text below moves down), spell check, single lines, pictures (turn, crop, replace), drawn shapes (move, resize, recolor), video and sound, links, crop, find and replace. Writes Chinese, Japanese, Korean, Arabic, Hebrew, Hindi and more with your installed fonts. Headers, page numbers, watermarks, logos and backgrounds with a live preview; update or remove them later.
+- **Comment:** highlight, underline, strike out, draw, polygons and clouds, notes, text boxes, callouts, replies, resolve, search, your own stamps, measure (distance, area, scale), printable summary, list of all comments.
+- **Forms and sign:** fill in, create fields (with radio buttons, dates, required fields and sums), find the blanks on a flat form, run the form’s own scripts, fill many forms from a table, “Sign here” fields, drawn/typed/photo signatures, certificate signatures, signature check.
+- **Pages:** reorder, cut, copy, paste, duplicate, rotate, flip, delete, extract, print a selection. Drop PDFs, Word, Excel, OpenDocument files or pictures on the thumbnails to insert them, drag pages onto another PDF’s tab to copy them, or scan straight in. **Protect:** redact (removes only what you mark, with a private-info finder), passwords, locking to certain people’s certificates, properties, attachments, accessibility check and tags.
+- **View:** side by side, two pages, your last tabs and pages, your own shortcuts, sepia, night, full-screen presenting, layers, bookmarks, read aloud, snapshot.
 - **44 tools** for merging, splitting, compressing, OCR, converting, signing, stamping and protecting in bulk, plus batch actions, folder search, comparison, scan cleanup and print-shop checks.
 
 ## Install
@@ -30,16 +30,19 @@ Optional helpers: LibreOffice (Office files and spreadsheets), Tesseract (OCR), 
 | `src/engine.rs` | one open PDF: rendering, text, annotations, forms, pages |
 | `src/content.rs` | edits page instructions in place, then checks nothing else moved |
 | `src/merge.rs` | joins PDFs, keeping forms, links and bookmarks |
+| `src/script.rs` | writing systems: shaping, right-to-left, a small font per line |
+| `src/formjs.rs` | form scripts, run in a separate process |
 | `src/surgery.rs` | passwords, compression, redaction |
 | `src/tools.rs`, `src/export.rs` | batch tools, Word/Excel/PowerPoint output |
 | `src/ui/` | the window (egui) |
 
 ## Known limits
 - Text below a growing paragraph only moves if no lines or boxes are drawn there and the page has room.
-- New text: Latin, Greek and Cyrillic only.
+- Arabic and Hebrew look right on the page but not in the box while typing. Editing a paragraph in a joined-up script gives it one look throughout. Color emoji can’t be written.
 - Redaction turns a page into a picture when it can’t take it apart safely. Document title and bookmarks are left alone.
 - Certificate signing supports RSA IDs, without a timestamp server. The signature check says whether the content changed. It confirms who signed only if the certificate leads to an authority this computer trusts; it does not check for revoked certificates.
-- Form sums use the standard sum, product, average, smallest and largest. Other form scripts do not run.
-- Text boxes and callouts: Western European letters only.
-- Accessibility tags cover headings, paragraphs and pictures, not tables or links.
+- Form scripts cover what most forms use (calculating, formatting, checking, buttons), not all of Acrobat’s. Scripts that react to every keystroke, send data or open windows do nothing.
+- Accessibility tags miss tables whose columns almost touch.
+- Files locked to people with the older (pre-AES-256) method don’t open.
+- Video, sound and 3D open in the computer’s own player, not inside the page.
 - On Windows, scanning takes one page at a time.

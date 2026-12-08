@@ -130,8 +130,8 @@ pub fn create(name: &str, email: &str, password: &str) -> Result<Vec<u8>> {
         dn.push(set(vec![seq(&[oid("1.2.840.113549.1.9.1"), der(0x16, email.trim().as_bytes())])]));
     }
     let dn = seq(&dn);
-    // digital signature + non-repudiation
-    let usage = seq(&[oid("2.5.29.15"), der(1, &[255]), der(4, &der(3, &[6, 0xC0]))]);
+    // digital signature, non-repudiation, and receiving locked files
+    let usage = seq(&[oid("2.5.29.15"), der(1, &[255]), der(4, &der(3, &[5, 0xE0]))]);
     let t = now();
     let tbs = seq(&[der(0xA0, &der(2, &[2])), der(2, &serial), alg(RSA_SHA256), dn.clone(), seq(&[time(t - 86400), time(t + 5 * 365 * 86400)]), dn, spki, der(0xA3, &seq(&[usage]))]);
     let sig = key.sign(Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(&tbs))?;
@@ -551,4 +551,123 @@ impl Checked {
         }
         (head, d)
     }
+}
+
+// ---- locking a PDF to certain people's certificates
+
+/// (issuer, serial, public key) of a certificate
+fn who(cert: &[u8]) -> Option<(Vec<u8>, Vec<u8>, &[u8])> {
+    let tbs = kids(kids(cert)?.first()?)?;
+    let o = (tbs.first()?[0] == 0xA0) as usize;
+    Some((tbs.get(o + 2)?.to_vec(), tbs.get(o)?.to_vec(), tbs.get(o + 5)?))
+}
+/// Reads .cer, .crt and .pem files. Returns the person's name and the certificate.
+pub fn read_public(data: &[u8]) -> Result<(String, Vec<u8>)> {
+    let bad = || anyhow!("That is not a certificate.");
+    let d = match data.windows(27).position(|w| w == b"-----BEGIN CERTIFICATE-----") {
+        Some(p) => {
+            let (mut out, mut acc, mut n) = (vec![], 0u32, 0);
+            for b in data[p + 27..].iter().take_while(|b| **b != b'-').filter_map(|b| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|x| x == b)) {
+                acc = acc << 6 | b as u32;
+                n += 6;
+                if n >= 8 {
+                    n -= 8;
+                    out.push((acc >> n) as u8);
+                }
+            }
+            out
+        }
+        None => data.to_vec(),
+    };
+    let len = head(&d).filter(|h| h.0 == 0x30).ok_or_else(bad)?.2;
+    let d = d[..len].to_vec();
+    let tbs = kids(&d).and_then(|k| kids(k.first()?)).ok_or_else(bad)?;
+    let o = (tbs.first().ok_or_else(bad)?[0] == 0xA0) as usize;
+    let name = common_name(tbs.get(o + 4).ok_or_else(bad)?).unwrap_or_else(|| "Unnamed".into());
+    use rsa::pkcs8::DecodePublicKey;
+    rsa::RsaPublicKey::from_public_key_der(tbs.get(o + 5).ok_or_else(bad)?).map_err(|_| anyhow!("{name}: only RSA certificates can be used for this."))?;
+    // Key usage, if given, has to include scrambling keys.
+    let mark = oid("2.5.29.15");
+    if let Some(p) = d.windows(mark.len()).position(|w| w == mark) {
+        let rest = &d[p + mark.len()..];
+        let rest = if rest.first() == Some(&1) { &rest[3..] } else { rest };
+        if rest.get(2) == Some(&3) && rest.get(5).is_some_and(|b| b & 0x20 == 0) {
+            bail!("{name}: this certificate is for signing only. One made with Create digital ID in Pagewright 0.5 or later works.");
+        }
+    }
+    Ok((name, d))
+}
+/// The part of a digital ID that can be given to anyone
+pub fn public_part(p12: &[u8], password: &str) -> Result<(String, Vec<u8>)> {
+    let id = open(p12, password)?;
+    read_public(&id.certs[0])
+}
+fn pubsec_key(seed: &[u8], blobs: &[Vec<u8>], meta: bool) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(seed);
+    blobs.iter().for_each(|b| h.update(b));
+    if !meta {
+        h.update([255; 4]);
+    }
+    h.finalize().into()
+}
+/// Only the owners of these certificates will be able to open the result.
+pub fn lock_to(pdf: &[u8], people: &[Vec<u8>]) -> Result<Vec<u8>> {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use rsa::pkcs8::DecodePublicKey;
+    if people.is_empty() {
+        bail!("Add at least one person.");
+    }
+    let (seed, key, iv): ([u8; 20], [u8; 32], [u8; 16]) = (rand::random(), rand::random(), rand::random());
+    let mut to = vec![];
+    for p in people {
+        let (issuer, serial, spki) = who(p).ok_or_else(|| anyhow!("A certificate could not be read."))?;
+        let k = rsa::RsaPublicKey::from_public_key_der(spki)?.encrypt(&mut rsa::rand_core::OsRng, rsa::Pkcs1v15Encrypt, &key)?;
+        to.push(seq(&[der(2, &[0]), seq(&[issuer, serial]), alg("1.2.840.113549.1.1.1"), der(4, &k)]));
+    }
+    let secret = cbc::Encryptor::<aes::Aes256>::new(&key.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(&[&seed[..], &[255; 4]].concat());
+    let how = seq(&[oid("2.16.840.1.101.3.4.1.42"), der(4, &iv)]);
+    let env = seq(&[der(2, &[0]), set(to), seq(&[oid("1.2.840.113549.1.7.1"), how, der(0x80, &secret)])]);
+    let blob = seq(&[oid("1.2.840.113549.1.7.3"), der(0xA0, &env)]);
+    let file = pubsec_key(&seed, std::slice::from_ref(&blob), true);
+    crate::surgery::scramble(pdf, &file, dictionary! { "Filter" => "Adobe.PubSec", "SubFilter" => "adbe.pkcs7.s5", "V" => 5, "R" => 5, "Length" => 256, "StmF" => "DefaultCryptFilter", "StrF" => "DefaultCryptFilter", "EncryptMetadata" => true,
+        "CF" => dictionary! { "DefaultCryptFilter" => dictionary! { "Type" => "CryptFilter", "CFM" => "AESV3", "AuthEvent" => "DocOpen", "Length" => 256, "EncryptMetadata" => true, "Recipients" => vec![Object::String(blob, StringFormat::Hexadecimal)] } } })
+}
+pub fn locked_to_people(pdf: &[u8]) -> bool {
+    Document::load_mem(pdf).ok().and_then(|d| Some(d.dereference(d.trailer.get(b"Encrypt").ok()?).ok()?.1.as_dict().ok()?.get(b"Filter").ok()?.as_name().ok()? == b"Adobe.PubSec")).unwrap_or(false)
+}
+/// Open such a file with a digital ID. Returns it without the lock.
+pub fn unlock(pdf: &[u8], p12: &[u8], password: &str) -> Result<Vec<u8>> {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    let id = open(p12, password)?;
+    let doc = Document::load_mem(pdf)?;
+    let e = doc.dereference(doc.trailer.get(b"Encrypt")?)?.1.as_dict()?;
+    if e.get(b"V")?.as_i64()? != 5 {
+        bail!("This PDF uses an older kind of lock that Pagewright can’t open.");
+    }
+    let name = e.get(b"StmF")?.as_name()?;
+    let cf = crate::structure::dict(&doc, e, b"CF").and_then(|c| crate::structure::dict(&doc, c, name)).ok_or_else(|| anyhow!("The lock on this PDF is damaged."))?;
+    let blobs: Vec<Vec<u8>> = match doc.dereference(cf.get(b"Recipients").or_else(|_| e.get(b"Recipients"))?)?.1 {
+        Object::Array(a) => a.iter().filter_map(|b| doc.dereference(b).ok()?.1.as_str().ok().map(|s| s.to_vec())).collect(),
+        o => vec![o.as_str()?.to_vec()],
+    };
+    let meta = [cf, e].iter().find_map(|d| d.get(b"EncryptMetadata").ok()?.as_bool().ok()).unwrap_or(true);
+    let mine = who(&id.certs[0]).ok_or_else(|| anyhow!("The certificate could not be read."))?;
+    let find = |b: &[u8]| -> Option<Vec<u8>> {
+        let env = kids(kids(b)?.get(1)?)?;
+        let env = kids(env.first()?)?;
+        let at = env.iter().position(|x| x[0] == 0x31)?;
+        let r = kids(env[at])?.into_iter().find_map(|r| { let k = kids(r)?; let w = kids(k.get(1)?)?; (w.first()? == &mine.0.as_slice() && w.get(1)? == &mine.1.as_slice()).then_some(k) })?;
+        let body = |d: &[u8]| head(d).map(|h| d[h.1..h.2].to_vec());
+        let key = id.key.decrypt(rsa::Pkcs1v15Encrypt, &body(r.get(3)?)?).ok()?;
+        let c = kids(env.get(at + 1)?)?;
+        let how = kids(c.get(1)?)?;
+        let (o, iv, last) = (how.first()?.to_vec(), body(how.get(1)?)?, c.get(2)?);
+        // The secret may come in one part or several.
+        let data = if last[0] & 0x20 != 0 { kids(last)?.into_iter().filter_map(body).collect::<Vec<_>>().concat() } else { body(last)? };
+        macro_rules! un { ($t:ty) => { cbc::Decryptor::<$t>::new_from_slices(&key, &iv).ok()?.decrypt_padded_vec_mut::<Pkcs7>(&data).ok() } }
+        if o == oid("2.16.840.1.101.3.4.1.42") { un!(aes::Aes256) } else if o == oid("2.16.840.1.101.3.4.1.2") { un!(aes::Aes128) } else if o == oid("1.2.840.113549.3.7") { un!(des::TdesEde3) } else { None }
+    };
+    let seed = blobs.iter().find_map(|b| find(b)).filter(|s| s.len() >= 20).ok_or_else(|| anyhow!("This PDF was not locked for that digital ID."))?;
+    crate::surgery::unscramble(pdf, &pubsec_key(&seed[..20], &blobs, meta), meta)
 }

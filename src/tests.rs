@@ -968,7 +968,10 @@ fn tags_for_screen_readers() {
         let l = crate::access::look(&p).unwrap();
         assert!(l.tagged && l.title == "My title" && l.lang == "en-US" && l.unnamed_fields == 0);
         if f == "basic.pdf" { assert_eq!(l.pictures, [(0, 0, "A red box".to_string())]); }
-        std::fs::write(format!("/tmp/pwtag_{f}"), p.save().unwrap()).unwrap();
+        std::fs::write(std::env::temp_dir().join(format!("pwtag_{f}")), p.save().unwrap()).unwrap();
+        let kinds = doc(&p).objects.values().filter_map(|o| o.as_dict().ok()?.get(b"S").ok()?.as_name().ok().map(|n| String::from_utf8_lossy(n).into_owned())).fold(BTreeMap::<String, usize>::new(), |mut m, k| { *m.entry(k).or_default() += 1; m });
+        println!("{f} {kinds:?}");
+        assert_eq!(kinds.contains_key("Table"), f == "table.pdf", "{f} {kinds:?}");
     }
 }
 
@@ -1169,4 +1172,59 @@ fn form_scripts() {
     let v = p.save().unwrap();
     assert!(everything(&v).contains("($2,001.00) Tj"));
     std::fs::write(std::env::temp_dir().join("js.pdf"), v).ok();
+}
+#[test]
+#[ignore]
+fn corpus_tags() {
+    let _g = lock();
+    for f in std::fs::read_dir(std::env::var("PAGEWRIGHT_CORPUS").unwrap()).unwrap().map(|f| f.unwrap().path()) {
+        let Ok(mut p) = Pdf::open(&f, None) else { continue };
+        if p.page_count() > 40 { continue; }
+        let r = crate::access::tag(&mut p, "T", "en", &BTreeMap::new());
+        let n = |k: &str| doc(&p).objects.values().filter(|o| o.as_dict().is_ok_and(|d| d.get(b"S").is_ok_and(|s| s.as_name().is_ok_and(|s| s == k.as_bytes())))).count();
+        println!("{} pages {} failed {:?} tables {} links {}", f.file_name().unwrap().to_string_lossy(), p.page_count(), r.map_err(|e| e.to_string()), n("Table"), n("Link"));
+        std::fs::write(std::path::Path::new("/tmp/tg").join(f.file_name().unwrap()), p.save().unwrap()).ok();
+    }
+}
+#[test]
+fn locks_to_people() {
+    use crate::cert::*;
+    let _g = lock();
+    let ids: Vec<Vec<u8>> = ["Ann", "Bob", "Eve"].iter().map(|n| create(n, "", "secret1").unwrap()).collect();
+    let (name, ann) = public_part(&ids[0], "secret1").unwrap();
+    let bob = public_part(&ids[1], "secret1").unwrap().1;
+    assert_eq!(name, "Ann");
+    let src = basic().save().unwrap();
+    let v = lock_to(&src, &[ann, bob]).unwrap();
+    assert!(locked_to_people(&v) && !locked_to_people(&src));
+    assert!(Pdf::load(Arc::new(v.clone()), None).is_err());
+    for id in &ids[..2] {
+        let open = Pdf::load(Arc::new(unlock(&v, id, "secret1").unwrap()), None).unwrap();
+        assert_eq!((open.page_count(), open.text(0).unwrap(), open.is_encrypted()), (3, basic().text(0).unwrap(), false));
+    }
+    assert!(unlock(&v, &ids[2], "secret1").unwrap_err().to_string().contains("not locked for"));
+    let t = std::env::temp_dir();
+    std::fs::write(t.join("pw-people.pdf"), v).unwrap();
+    std::fs::write(t.join("pw-bob.p12"), &ids[1]).unwrap();
+    // One made by another program, if it is there
+    if let (Ok(v), Ok(id)) = (std::fs::read(t.join("pyh.pdf")), std::fs::read(t.join("pyh.p12"))) {
+        let open = Pdf::load(Arc::new(unlock(&v, &id, "secret1").unwrap()), None).unwrap();
+        println!("other program: {}", open.text(0).unwrap().len());
+    }
+}
+#[test]
+fn media_goes_in_and_comes_out() {
+    use crate::structure::*;
+    let _g = lock();
+    let mut p = basic();
+    for (k, n) in ["clip.mp4", "part.stl", "run.exe"].iter().enumerate() {
+        let r = Rect::new(60., 300. + 120. * k as f64, 220., 400. + 120. * k as f64);
+        let v = p.view_matrix(0).unwrap();
+        let x = p.restructure(|d| add_media(d, 0, &r, &v, n, vec![k as u8; 5000]));
+        assert_eq!(x.is_ok(), k < 2);
+        if k < 2 { assert!(ink(&p, 0, r) > 8000); }
+    }
+    let got: Vec<_> = p.annots(0).unwrap().iter().filter(|a| AN_MEDIA.contains(&a.subtype)).filter_map(|a| media_at(&doc(&p), 0, a.index)).collect();
+    assert_eq!(got, [("clip.mp4".to_string(), vec![0; 5000]), ("part.stl".to_string(), vec![1; 5000])]);
+    std::fs::write(std::env::temp_dir().join("pw-media.pdf"), p.save().unwrap()).unwrap();
 }

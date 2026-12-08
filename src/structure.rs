@@ -23,7 +23,7 @@ fn rect(r: &Rect) -> Object {
 fn page_id(doc: &Document, i: usize) -> Result<ObjectId> {
     doc.get_pages().get(&(i as u32 + 1)).copied().ok_or_else(|| anyhow!("Page {} is missing.", i + 1))
 }
-fn dict<'a>(doc: &'a Document, d: &'a Dictionary, k: &[u8]) -> Option<&'a Dictionary> {
+pub fn dict<'a>(doc: &'a Document, d: &'a Dictionary, k: &[u8]) -> Option<&'a Dictionary> {
     doc.dereference(d.get(k).ok()?).ok()?.1.as_dict().ok()
 }
 fn add_annot(doc: &mut Document, i: usize, a: Dictionary) -> Result<ObjectId> {
@@ -530,7 +530,7 @@ pub fn stamp() -> String {
     format!("D:{:04}{:02}{:02}{:02}{:02}{:02}{}{:02}'{:02}'", c.0, c.1, c.2, c.3, c.4, c.5, if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60)
 }
 /// Ids of a page's comments and fields, in order; each gets an object of its own.
-fn annot_ids(doc: &mut Document, i: usize) -> Result<Vec<ObjectId>> {
+pub fn annot_ids(doc: &mut Document, i: usize) -> Result<Vec<ObjectId>> {
     let pid = page_id(doc, i)?;
     let mut list = match doc.get_dictionary(pid)?.get(b"Annots").cloned() {
         Ok(o) => doc.dereference(&o)?.1.as_array().cloned().unwrap_or_default(),
@@ -987,4 +987,85 @@ pub fn set_info(doc: &mut Document, v: &[String; 4]) -> Result<()> {
     // The XML copy would otherwise contradict the new values.
     doc.catalog_mut()?.remove(b"Metadata");
     Ok(())
+}
+
+// -------------------------------------------------------------------- video, sound, 3D
+
+pub const MEDIA: [&str; 29] = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "ogv", "mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "aif", "wma", "u3d", "prc", "glb", "gltf", "stl", "obj", "step", "stp"];
+fn ending(name: &str) -> String {
+    name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default()
+}
+/// Put a video, sound or 3D file on a page. Other PDF apps that can play video do so in place.
+pub fn add_media(doc: &mut Document, i: usize, r: &Rect, view: &Mat, name: &str, data: Vec<u8>) -> Result<()> {
+    let end = ending(name);
+    let k = MEDIA.iter().position(|m| *m == end).ok_or_else(|| anyhow!("That is not a video, sound or 3D file."))?;
+    let (kind, word) = match end.as_str() {
+        "mp4" | "m4v" => ("video/mp4", "Video"), "mov" => ("video/quicktime", "Video"), "webm" => ("video/webm", "Video"), "avi" => ("video/avi", "Video"), "mpg" | "mpeg" => ("video/mpeg", "Video"), "wmv" => ("video/x-ms-wmv", "Video"),
+        "mp3" => ("audio/mpeg", "Sound"), "wav" => ("audio/wav", "Sound"), "m4a" | "aac" => ("audio/mp4", "Sound"),
+        _ if k < 11 => ("video/x-matroska", "Video"), _ if k < 21 => ("audio/ogg", "Sound"), _ => ("model/octet-stream", "3D model"),
+    };
+    let n = data.len() as i64;
+    let file = doc.add_object(Stream::new(dictionary! { "Type" => "EmbeddedFile", "Subtype" => Object::Name(kind.as_bytes().to_vec()), "Params" => dictionary! { "Size" => n } }, data));
+    let spec = doc.add_object(dictionary! { "Type" => "Filespec", "F" => text(name), "UF" => text(name), "EF" => dictionary! { "F" => file } });
+    let (w, h) = (r.w(), r.h());
+    let (cx, cy, s) = (w / 2., h / 2. + 6., (w.min(h) * 0.2).min(26.));
+    let label = format!("{word}: {}", name.chars().take(((w - 16.) / 5.) as usize).collect::<String>());
+    let label = winansi(&label).unwrap_or_else(|_| word.to_string());
+    let body = format!("0.13 0.16 0.16 rg 0 0 {w:.2} {h:.2} re f 0.05 0.49 0.45 rg {:.2} {:.2} {:.2} {:.2} re f 1 g {:.2} {:.2} m {:.2} {:.2} l {:.2} {cy:.2} l f BT /Helv 9 Tf 0.9 g 8 8 Td ({label}) Tj ET", cx - s * 1.3, cy - s, s * 2.6, s * 2., cx - s * 0.4, cy - s * 0.55, cx - s * 0.4, cy + s * 0.55, cx + s * 0.6);
+    let helv = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let inv = view.inv();
+    let turn = Mat::new(1., 0., 0., -1., 0., 0.).then(&Mat { e: 0., f: 0., ..inv });
+    let ap = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), Object::Real(w as f32), Object::Real(h as f32)], "Matrix" => [turn.a, turn.b, turn.c, turn.d, 0., 0.].iter().map(|v| Object::Real(*v as f32)).collect::<Vec<_>>(), "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv } } }, body.into_bytes()));
+    let mut a = dictionary! { "Type" => "Annot", "Rect" => rect(&inv.rect(r)), "F" => 4, "Contents" => text(name), "AP" => dictionary! { "N" => ap } };
+    if k < 21 {
+        a.set("Subtype", "Screen");
+        a.set("T", text(name));
+        a.set("P", page_id(doc, i)?);
+        let id = add_annot(doc, i, a)?;
+        let clip = dictionary! { "Type" => "MediaClip", "S" => "MCD", "N" => text(name), "CT" => text(kind), "D" => spec, "P" => dictionary! { "TF" => Object::string_literal("TEMPACCESS") } };
+        let play = dictionary! { "Type" => "Rendition", "S" => "MR", "N" => text(name), "C" => clip, "P" => dictionary! { "BE" => dictionary! { "C" => true } } };
+        doc.get_object_mut(id)?.as_dict_mut()?.set("A", dictionary! { "Type" => "Action", "S" => "Rendition", "OP" => 0, "AN" => id, "R" => play });
+    } else {
+        a.set("Subtype", "FileAttachment");
+        a.set("FS", spec);
+        add_annot(doc, i, a)?;
+    }
+    if doc.version.as_str() < "1.5" {
+        doc.version = "1.5".into();
+    }
+    Ok(())
+}
+/// The video, sound or 3D file behind box number `index` on page `i`, made by any app
+pub fn media_at(doc: &Document, i: usize, index: usize) -> Option<(String, Vec<u8>)> {
+    let p = doc.get_dictionary(page_id(doc, i).ok()?).ok()?;
+    let d = doc.dereference(doc.dereference(p.get(b"Annots").ok()?).ok()?.1.as_array().ok()?.get(index)?).ok()?.1.as_dict().ok()?;
+    let sub = d.get(b"Subtype").ok()?.as_name().ok()?;
+    let data = |o: &Object| { let s = doc.dereference(o).ok()?.1.as_stream().ok()?; if s.dict.has(b"Filter") { s.decompressed_content().ok() } else { Some(s.content.clone()) } };
+    let file = |spec: &Object| {
+        let f = doc.dereference(spec).ok()?.1.as_dict().ok()?;
+        let name = f.get(b"UF").or(f.get(b"F")).map(untext).unwrap_or_default();
+        let name = name.rsplit(['/', '\\']).next().unwrap_or("").replace([':', '\0'], "_");
+        // Only things a player opens, never programs.
+        if !MEDIA.contains(&ending(&name).as_str()) || name.starts_with(['.', '-']) {
+            return None;
+        }
+        let ef = dict(doc, f, b"EF")?;
+        Some((name, data(ef.get(b"F").or(ef.get(b"UF")).ok()?)?))
+    };
+    match sub {
+        b"FileAttachment" => file(d.get(b"FS").ok()?),
+        b"Screen" => file(dict(doc, dict(doc, dict(doc, d, b"A")?, b"R")?, b"C")?.get(b"D").ok()?),
+        b"Movie" => file(dict(doc, d, b"Movie")?.get(b"F").ok()?),
+        b"RichMedia" => {
+            let names = dict(doc, dict(doc, d, b"RichMediaContent")?, b"Assets")?;
+            let list = doc.dereference(names.get(b"Names").ok()?).ok()?.1.as_array().ok()?;
+            list.iter().skip(1).step_by(2).find_map(file)
+        }
+        b"3D" => {
+            let o = d.get(b"3DD").ok()?;
+            let s = doc.dereference(o).ok()?.1.as_stream().ok()?;
+            Some((format!("model.{}", if s.dict.get(b"Subtype").ok()?.as_name().ok()? == b"PRC" { "prc" } else { "u3d" }), data(o)?))
+        }
+        _ => None,
+    }
 }

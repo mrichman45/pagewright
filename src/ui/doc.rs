@@ -104,6 +104,8 @@ pub enum Act {
     /// Page, number when it exists already, area, what it points at, words
     Words(usize, Option<usize>, Box<TextBox>),
     Pages(PageJob),
+    /// Open a video, sound or 3D file in the computer's own player
+    Play(String, Vec<u8>),
     Certify(crate::cert::Spot),
     Done,
 }
@@ -1302,7 +1304,10 @@ impl DocView {
         }
         // ---- clicks
         if resp.double_clicked() && m == Mode::Select {
-            if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_FREETEXT && !self.read_only) {
+            let media = self.annot_at(i, at).filter(|a| AN_MEDIA.contains(&a.subtype)).and_then(|a| crate::structure::media_at(&lopdf::Document::load_mem(&self.cur).ok()?, i, a.index));
+            if let Some((n, d)) = media {
+                out.push(Act::Play(n, d));
+            } else if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_FREETEXT && !self.read_only) {
                 self.edit_box(i, a.index, out);
             } else if let Some(a) = self.annot_at(i, at).filter(|a| a.subtype == AN_TEXT && !self.read_only) {
                 out.push(Act::Note { page: i, index: Some(a.index), at, text: a.contents });

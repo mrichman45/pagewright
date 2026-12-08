@@ -26,6 +26,57 @@ pub fn encrypt(data: &[u8], password: &str) -> Result<Vec<u8>> {
     }
     lock(data, password, password, Permissions::all())
 }
+fn aes256<'a>(key: &'a [u8; 32], user: &'a str, owner: &'a str, allow: Permissions, meta: bool) -> Result<EncryptionState> {
+    let f: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+    EncryptionState::try_from(EncryptionVersion::V5 {
+        encrypt_metadata: meta,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), f)]),
+        file_encryption_key: key,
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: owner,
+        user_password: user,
+        permissions: allow,
+    }).map_err(|e| anyhow!("Encryption failed: {e}"))
+}
+/// Encrypt with a given key, described by a given security dictionary.
+pub fn scramble(data: &[u8], key: &[u8; 32], how: lopdf::Dictionary) -> Result<Vec<u8>> {
+    let mut doc = load(data)?;
+    if doc.trailer.get(b"ID").is_err() {
+        let id: [u8; 16] = rand::rng().random();
+        let s = Object::String(id.to_vec(), lopdf::StringFormat::Hexadecimal);
+        doc.trailer.set("ID", Object::Array(vec![s.clone(), s]));
+    }
+    doc.encrypt(&aes256(key, "x", "x", Permissions::all(), true)?).map_err(|e| anyhow!("Encryption failed: {e}"))?;
+    let id = doc.trailer.get(b"Encrypt")?.as_reference()?;
+    doc.set_object(id, how);
+    store(doc)
+}
+/// The other way. An added note at the end says the same key belongs to an empty password, which PDFium understands.
+pub fn unscramble(data: &[u8], key: &[u8; 32], meta: bool) -> Result<Vec<u8>> {
+    let old = lopdf::Document::load_mem(data)?;
+    let mut dummy = lopdf::Document::with_version("1.7");
+    let c = dummy.add_object(lopdf::dictionary! { "Type" => "Catalog" });
+    dummy.trailer.set("Root", c);
+    dummy.trailer.set("ID", old.trailer.get(b"ID")?.clone());
+    dummy.encrypt(&aes256(key, "", "", Permissions::all(), meta)?).map_err(|e| anyhow!("{e}"))?;
+    let e = dummy.get_object(dummy.trailer.get(b"Encrypt")?.as_reference()?)?.as_dict()?.clone();
+    let text = String::from_utf8_lossy(&data[data.len().saturating_sub(2048)..]).into_owned();
+    let prev: usize = text.rsplit("startxref").next().and_then(|t| t.split_whitespace().next()).and_then(|t| t.parse().ok()).ok_or_else(|| anyhow!("This PDF is damaged."))?;
+    let n = old.trailer.get(b"Size").and_then(|s| s.as_i64()).unwrap_or(0).max(old.max_id as i64 + 1);
+    let hex = |o: &Object| format!("<{}>", o.as_str().unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let get = |k: &[u8]| e.get(k).map(hex).unwrap_or_default();
+    let id = old.trailer.get(b"ID")?.as_array()?.iter().map(hex).collect::<String>();
+    let root = old.trailer.get(b"Root")?.as_reference()?;
+    let mut out = data.to_vec();
+    out.push(b'\n');
+    let at = out.len();
+    out.extend(format!("{n} 0 obj\n<</Filter/Standard/V 5/R {}/Length 256/P {}/EncryptMetadata {meta}/CF<</StdCF<</CFM/AESV3/AuthEvent/DocOpen/Length 32>>>>/StmF/StdCF/StrF/StdCF/O{}/U{}/OE{}/UE{}/Perms{}>>\nendobj\n", e.get(b"R")?.as_i64()?, e.get(b"P")?.as_i64()?, get(b"O"), get(b"U"), get(b"OE"), get(b"UE"), get(b"Perms")).bytes());
+    let x = out.len();
+    out.extend(format!("xref\n{n} 1\n{at:010} 00000 n \ntrailer\n<</Size {}/Root {} {} R/Encrypt {n} 0 R/ID[{id}]/Prev {prev}>>\nstartxref\n{x}\n%%EOF\n", n + 1, root.0, root.1).bytes());
+    let p = Pdf::load(Arc::new(out), None)?;
+    p.save()
+}
 /// `user` opens the file (empty: anyone can); `owner` lifts the limits in `allow`.
 pub fn lock(data: &[u8], user: &str, owner: &str, allow: Permissions) -> Result<Vec<u8>> {
     if owner.is_empty() {
@@ -41,18 +92,7 @@ pub fn lock(data: &[u8], user: &str, owner: &str, allow: Permissions) -> Result<
         doc.trailer.set("ID", Object::Array(vec![s.clone(), s]));
     }
     let key: [u8; 32] = rand::rng().random();
-    let f: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
-    let v = EncryptionVersion::V5 {
-        encrypt_metadata: true,
-        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), f)]),
-        file_encryption_key: &key,
-        stream_filter: b"StdCF".to_vec(),
-        string_filter: b"StdCF".to_vec(),
-        owner_password: owner,
-        user_password: user,
-        permissions: allow,
-    };
-    let st = EncryptionState::try_from(v).map_err(|e| anyhow!("Encryption failed: {e}"))?;
+    let st = aes256(&key, user, owner, allow, true)?;
     doc.encrypt(&st).map_err(|e| anyhow!("Encryption failed: {e}"))?;
     let out = store(doc)?;
     // Never hand back a "protected" file that opens without the password, or not at all.

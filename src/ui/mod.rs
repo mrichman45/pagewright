@@ -96,6 +96,10 @@ pub enum Pick {
     InsertPdf,
     ReplacePicture,
     StampPicture,
+    Media,
+    People,
+    SavePublic(Vec<u8>),
+    SaveLocked,
     CertId,
     SaveSigned,
     SaveAs(u64),
@@ -119,6 +123,10 @@ enum Modal {
     /// A tool run on the open document itself
     Quick(Box<ToolPage>),
     Lock { new: String, again: String },
+    /// Lock to certain people: name and certificate of each
+    People { list: Vec<(String, Vec<u8>)>, password: String },
+    /// Open a file that is locked that way
+    UseId { path: PathBuf, password: String },
     Certify { spot: crate::cert::Spot, password: String, reason: String, place: String },
     Stamp { text: String, color: Rgb },
     /// Action waiting for its new keys
@@ -223,6 +231,8 @@ pub struct App {
     radio: String,
     split: Option<Split>,
     signed_bytes: Vec<u8>,
+    /// Media files being played, removed on exit
+    playing: Vec<tools::Scratch>,
     /// Tabs and pages as last written down
     noted: (f64, Vec<(PathBuf, usize)>),
     leaving: bool,
@@ -297,7 +307,7 @@ impl App {
         let (recovery, lost) = recover::Recovery::start(&cfg_dir().join("recovery"));
         let modal = (!lost.is_empty()).then_some(Modal::Recover(lost));
         let mut a = App {
-            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), split: None, signed_bytes: vec![], noted: (0., vec![]), leaving: false, filter: (String::new(), "", false), copied: None,
+            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), split: None, signed_bytes: vec![], playing: vec![], noted: (0., vec![]), leaving: false, filter: (String::new(), "", false), copied: None,
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), stamp_pic: None, area: false, scale: 1., unit: "in".into(), image: None, signature },
             modal, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
@@ -347,6 +357,10 @@ impl App {
                 d.add_filter("Documents and spreadsheets", &both(tools::OFFICE_EXT)).add_filter("Pictures", &both(tools::IMG_EXT))
             }
             Pick::ToolFiles => { let e = self.tool.as_ref().map(|t| t.exts()).unwrap_or(&["pdf"]); if e.is_empty() { d } else { d.add_filter("Files", e) } }
+            Pick::Media => d.add_filter("Video, sound, 3D", &structure::MEDIA),
+            Pick::People => d.add_filter("Certificate", &["cer", "crt", "pem", "der"]),
+            Pick::SavePublic(_) => d.add_filter("Certificate", &["cer"]).set_file_name("My certificate.cer"),
+            Pick::SaveLocked => { let t = self.doc().map(|d| d.title.clone()).unwrap_or_default(); d.add_filter("PDF", &["pdf"]).set_file_name(format!("{} locked.pdf", t.trim_end_matches(".pdf"))) }
             Pick::CertId => d.add_filter("Digital ID", &["p12", "pfx"]),
             Pick::SaveSigned => { let t = self.doc().map(|d| d.title.clone()).unwrap_or_default(); d.add_filter("PDF", &["pdf"]).set_file_name(format!("{} signed.pdf", t.trim_end_matches(".pdf"))) }
             Pick::Image | Pick::SignImage | Pick::ReplacePicture | Pick::StampPicture => d.add_filter("Pictures", tools::IMG_EXT),
@@ -371,7 +385,7 @@ impl App {
             let r = match what {
                 Pick::Open | Pick::ToolFiles | Pick::InsertPdf => d.pick_files(),
                 Pick::ToolDir | Pick::ToolFolder(_) => d.pick_folder().map(|p| vec![p]),
-                Pick::SaveAs(_) | Pick::Extract(_) | Pick::SaveSigned => d.save_file().map(|p| vec![if p.extension().is_none() { p.with_extension("pdf") } else { p }]),
+                Pick::SaveAs(_) | Pick::Extract(_) | Pick::SaveSigned | Pick::SavePublic(_) | Pick::SaveLocked => d.save_file().map(|p| vec![if p.extension().is_none() { p.with_extension("pdf") } else { p }]),
                 Pick::SaveAttachment(..) => d.save_file().map(|p| vec![p]),
                 _ => d.pick_file().map(|p| vec![p]),
             };
@@ -419,6 +433,30 @@ impl App {
                     self.say("Click the page where the picture should go.");
                 }
             }
+            Pick::Media => {
+                let name = files[0].file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let r = std::fs::metadata(&files[0]).map_err(anyhow::Error::from).and_then(|m| if m.len() > 500 << 20 { anyhow::bail!("That file is over 500 MB, which is too big to put in a PDF.") } else { Ok(std::fs::read(&files[0])?) });
+                if let Some(data) = self.check(r) {
+                    let done = self.doc().map(|d| {
+                        let p = d.page;
+                        let (w, h) = d.sizes[p];
+                        let bw = (w * 0.6).min(320.);
+                        let r = Rect::new((w - bw) / 2., (h - bw * 0.56) / 2., (w + bw) / 2., (h + bw * 0.56) / 2.);
+                        d.op(Some(p), |x| { let v = x.view_matrix(p)?; x.restructure(|s| structure::add_media(s, p, &r, &v, &name, data))?; x.enable_form(); Ok(()) })
+                    });
+                    if done.and_then(|r| self.check(r)).is_some() { self.set_mode(Mode::Select); self.say("Drag it where you want it. Double-click plays it."); }
+                }
+            }
+            Pick::People => {
+                let mut new = vec![];
+                for f in &files {
+                    let r = std::fs::read(f).map_err(anyhow::Error::from).and_then(|d| crate::cert::read_public(&d));
+                    new.extend(self.check(r));
+                }
+                if let Some(Modal::People { list, .. }) = &mut self.modal { new.retain(|n| list.iter().all(|l| l.1 != n.1)); list.extend(new); }
+            }
+            Pick::SavePublic(v) => { let r = tools::write_atomic(&files[0], &v); if self.check(r).is_some() { self.say("Saved. Send this file to people who want to lock PDFs for you. It holds nothing secret."); } }
+            Pick::SaveLocked => { let r = tools::write_atomic(&files[0], &std::mem::take(&mut self.signed_bytes)); if self.check(r).is_some() { self.say("Locked copy saved."); } }
             Pick::CertId => { self.cfg.cert_id = files[0].to_string_lossy().into_owned(); self.cfg.save(); }
             Pick::SaveSigned => {
                 let r = tools::write_atomic(&files[0], &std::mem::take(&mut self.signed_bytes));
@@ -869,6 +907,10 @@ impl App {
                     self.modal = Some(Modal::Password { path, buf: String::new(), wrong: password.is_some(), lost: None });
                     return;
                 }
+                Err(_) if std::fs::read(&path).is_ok_and(|v| crate::cert::locked_to_people(&v)) => {
+                    self.modal = Some(Modal::UseId { path, password: String::new() });
+                    return;
+                }
                 Err(e) => return self.fail(format!("{}: {}", path.file_name().unwrap_or_default().to_string_lossy(), cli::explain(&e))),
             }
         }
@@ -1211,6 +1253,7 @@ impl App {
                 Tab::Edit => {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::SHAPES, "Shapes", Mode::Shapes), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
                     if big(ui, ic::TEXT_AA, "Spelling", false, !ro) { self.open_spell(); }
+                    if big(ui, ic::FILM_STRIP, "Media", false, !ro) { self.pick(Pick::Media); }
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
                     for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo, background", "logo")] {
@@ -1529,6 +1572,7 @@ impl App {
         let mut keep = true;
         let mut again = false;
         let mut more = false;
+        let mut people = false;
         let mut settings = false;
         let r = egui::Modal::new("modal".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(match &m { Modal::Sign { .. } => 520., #[cfg(not(windows))] Modal::Print(_) => 590., _ => 400. });
@@ -1719,7 +1763,8 @@ impl App {
                     let has = self.doc().is_some_and(|d| d.password.is_some());
                     ui.heading(if has { "Change the password" } else { "Add a password" });
                     ui.label(RichText::new("Needed to open the PDF from the next save on. There is no way to recover a forgotten password.").color(theme::muted(ui)));
-                    ui.add(egui::TextEdit::singleline(new).password(true).hint_text("New password").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let r = ui.add(egui::TextEdit::singleline(new).password(true).hint_text("New password").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
                     ui.add(egui::TextEdit::singleline(twice).password(true).hint_text("Type it again").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     let same = new == twice;
                     if !twice.is_empty() && !same { ui.label(RichText::new("They don’t match.").color(theme::GROUP[0])); }
@@ -1728,7 +1773,64 @@ impl App {
                         if has && ui.button("Remove password").clicked() { keep = false; if let Some(d) = self.doc() { d.password = None; d.dirty = true; } self.say("Save to remove the password."); }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
-                    if ui.button("Limit printing, copying or changes…").clicked() { keep = false; more = true; }
+                    ui.horizontal(|ui| {
+                        if ui.button("Limit what others can do…").clicked() { keep = false; more = true; }
+                        if ui.button("Lock to people…").clicked() { keep = false; people = true; }
+                    });
+                }
+                Modal::People { list, password } => {
+                    ui.heading("Lock to certain people");
+                    ui.label(RichText::new("Only the people listed can open the copy, using their digital ID. Ask each for their certificate file, and add your own if you want to open it too.").color(theme::muted(ui)));
+                    let mut rm = None;
+                    for (n, p) in list.iter().enumerate() { ui.horizontal(|ui| { ui.label(format!("{}  {}", ic::USER, p.0)); if ui.add(egui::Button::new(ic::X).frame(false)).clicked() { rm = Some(n); } }); }
+                    if let Some(n) = rm { list.remove(n); }
+                    if ui.button(format!("{}  Add certificates", ic::PLUS)).clicked() { self.pick(Pick::People); }
+                    ui.separator();
+                    let f = self.cfg.cert_id.clone();
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{}  {}", ic::FOLDER_OPEN, if f.is_empty() { "Your digital ID".to_string() } else { short(&Path::new(&f).file_name().unwrap_or_default().to_string_lossy(), 22) })).clicked() { self.pick(Pick::CertId); }
+                        ui.add(egui::TextEdit::singleline(password).password(true).hint_text("Its password").desired_width(130.));
+                    });
+                    ui.horizontal(|ui| {
+                        let ready = !f.is_empty() && !password.is_empty();
+                        let (add, save) = (ui.add_enabled(ready, egui::Button::new("Add me")).clicked(), ui.add_enabled(ready, egui::Button::new("Save my certificate to share")).clicked());
+                        if add || save {
+                            let r = std::fs::read(&f).map_err(anyhow::Error::from).and_then(|d| crate::cert::public_part(&d, password));
+                            if let Some(p) = self.check(r) { if save { self.pick(Pick::SavePublic(p.1)); } else if list.iter().all(|l| l.1 != p.1) { list.push(p); } }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!list.is_empty(), theme::primary("Save locked copy")).clicked() {
+                            let to: Vec<Vec<u8>> = list.iter().map(|p| p.1.clone()).collect();
+                            let r = self.doc().map(|d| { d.settle(); if d.purges() { anyhow::bail!("Save first, so that deleted pages are really gone.") } crate::cert::lock_to(d.data(), &to) });
+                            if let Some(v) = r.and_then(|r| self.check(r)) { keep = false; self.signed_bytes = v; self.pick(Pick::SaveLocked); }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::UseId { path, password } => {
+                    ui.heading("Locked to certain people");
+                    ui.label(format!("{} opens with a digital ID.", path.file_name().unwrap_or_default().to_string_lossy()));
+                    let f = self.cfg.cert_id.clone();
+                    if ui.button(format!("{}  {}", ic::FOLDER_OPEN, if f.is_empty() { "Choose your digital ID".to_string() } else { short(&Path::new(&f).file_name().unwrap_or_default().to_string_lossy(), 34) })).clicked() { self.pick(Pick::CertId); }
+                    let r = ui.add(egui::TextEdit::singleline(password).password(true).hint_text("Password of the digital ID").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!f.is_empty(), theme::primary("Open")).clicked() || (enter && !f.is_empty()) {
+                            let r = (|| { let v = crate::cert::unlock(&std::fs::read(&*path)?, &std::fs::read(&f)?, password)?; DocView::new(self.next_id, Arc::new(v), None, None) })();
+                            if let Some(mut d) = self.check(r) {
+                                keep = false;
+                                d.title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                self.active = Some(d.id);
+                                self.next_id += 1;
+                                self.docs.push(d);
+                                self.say("Saving makes a copy without the lock. To keep it locked, use Protect, Password, Lock to people.");
+                            }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
                 }
                 Modal::Certify { spot, password, reason, place } => {
                     ui.heading("Sign with a digital ID");
@@ -1737,11 +1839,13 @@ impl App {
                         if ui.button(format!("{}  {}", ic::FOLDER_OPEN, if f.is_empty() { "Choose your digital ID".to_string() } else { short(&Path::new(&f).file_name().unwrap_or_default().to_string_lossy(), 34) })).clicked() { self.pick(Pick::CertId); }
                         if f.is_empty() { ui.label(RichText::new("None yet? Home, Create digital ID").color(theme::muted(ui))); }
                     });
-                    ui.add(egui::TextEdit::singleline(password).password(true).hint_text("Password of the digital ID").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let r = ui.add(egui::TextEdit::singleline(password).password(true).hint_text("Password of the digital ID").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
                     ui.add(egui::TextEdit::singleline(reason).hint_text("Reason (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     ui.add(egui::TextEdit::singleline(place).hint_text("Location (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!f.is_empty(), theme::primary("Sign and save as")).clicked() {
+                        if ui.add_enabled(!f.is_empty(), theme::primary("Sign and save as")).clicked() || (enter && !f.is_empty()) {
                             let (s, p, r, l) = (spot.clone(), password.clone(), reason.clone(), place.clone());
                             let r = self.doc().map(|d| -> Result<Vec<u8>> { let id = std::fs::read(&f)?; Ok(crate::cert::sign(&d.bytes()?, &id, &p, &r, &l, s)?.0) });
                             if let Some(v) = r.and_then(|r| self.check(r)) { keep = false; self.signed_bytes = v; self.mode = Mode::Select; self.pick(Pick::SaveSigned); }
@@ -2160,11 +2264,12 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
             }
         });
         let esc = ctx.input(|i| i.key_pressed(Key::Escape)) && !matches!(m, Modal::Settings(Some(_)));
-        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_) | Modal::Spell { .. } | Modal::Access(_) | Modal::Certify { .. } | Modal::Lock { .. } | Modal::Stamp { .. } | Modal::Settings(_))) { keep = false; self.after_save = None; }
+        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_) | Modal::Spell { .. } | Modal::Access(_) | Modal::Certify { .. } | Modal::People { .. } | Modal::UseId { .. } | Modal::Lock { .. } | Modal::Stamp { .. } | Modal::Settings(_))) { keep = false; self.after_save = None; }
         // A step inside may have opened the next dialog.
         if keep { self.modal = Some(m); }
         if again { self.open_spell(); }
         if settings { self.modal = Some(Modal::Settings(None)); }
+        if people { self.modal = Some(Modal::People { list: vec![], password: String::new() }); }
         if more { self.open_tool("protect"); }
     }
 
@@ -2230,6 +2335,10 @@ impl App {
                 Act::Note { page, index, at, text } => self.modal = Some(Modal::Note { page, index, at, text }),
                 Act::NeedSignature => self.open_sign(),
                 Act::NeedImage => self.pick(Pick::Image),
+                Act::Play(name, data) => {
+                    let r = (|| { let s = tools::Scratch::new()?; let f = s.0.join(&name); std::fs::write(&f, &data)?; open::that_detached(&f)?; Ok(s) })();
+                    if let Some(s) = self.check(r) { self.playing.push(s); self.say("Opening in your player."); }
+                }
                 Act::Url(u) => { let _ = open::that_detached(u); }
                 Act::Done => self.mode = Mode::Select,
             }

@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -38,6 +38,9 @@ p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rustls-native-certs = "0.8"
 spellbook = "0.4"
 rustybuzz = "0.20"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+des = "0.8"
 boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 unicode-bidi = "0.3"
 

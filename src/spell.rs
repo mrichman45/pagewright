@@ -50,7 +50,7 @@ pub fn wrong(text: &str) -> Vec<std::ops::Range<usize>> {
             let w = raw.trim_matches(['\'', '’', '.', '/', '_']);
             let at = s + raw.find(w).unwrap_or(0);
             // Codes, addresses, initials and single letters are not words.
-            let skip = w.chars().count() < 2 || w.contains(['@', '/', '_', '.']) || w.chars().any(|c| c.is_numeric()) || (w.chars().count() < 6 && w.chars().all(|c| c.is_uppercase()));
+            let skip = w.chars().count() < 2 || w.chars().any(crate::script::complex) || w.contains(['@', '/', '_', '.']) || w.chars().any(|c| c.is_numeric()) || (w.chars().count() < 6 && w.chars().all(|c| c.is_uppercase()));
             let plain = w.replace('’', "'").replace('\u{ad}', "");
             if !skip && !b.mine.contains(&plain.to_lowercase()) && !b.dict.check(&plain) {
                 out.push(at..at + w.len());

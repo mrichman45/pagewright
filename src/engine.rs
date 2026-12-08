@@ -103,6 +103,8 @@ pub const AN_HIGHLIGHT: i32 = 9;
 pub const AN_UNDERLINE: i32 = 10;
 pub const AN_STRIKE: i32 = 12;
 pub const AN_STAMP: i32 = 13;
+/// Attached file, sound, film, screen, 3D, rich media
+pub const AN_MEDIA: [i32; 6] = [17, 18, 19, 21, 25, 26];
 pub const AN_POPUP: i32 = 16;
 pub const AN_WIDGET: i32 = 20;
 

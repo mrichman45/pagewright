@@ -292,7 +292,7 @@ pub fn wording(a: &Pdf, b: &Pdf, pairs: &[(Option<usize>, Option<usize>)]) -> Ve
 pub fn comment_list(d: &Pdf) -> Vec<(usize, usize, Annot)> {
     let mut out = vec![];
     for i in 0..d.page_count() {
-        let all: Vec<Annot> = d.annots(i).unwrap_or_default().into_iter().filter(|a| !matches!(a.subtype, AN_LINK | AN_POPUP | AN_WIDGET)).collect();
+        let all: Vec<Annot> = d.annots(i).unwrap_or_default().into_iter().filter(|a| !matches!(a.subtype, AN_LINK | AN_POPUP | AN_WIDGET) && !AN_MEDIA[1..].contains(&a.subtype)).collect();
         fn add(all: &[Annot], a: &Annot, page: usize, depth: usize, out: &mut Vec<(usize, usize, Annot)>) {
             if depth > 20 { return; }
             out.push((page, depth, a.clone()));
