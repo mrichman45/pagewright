@@ -63,6 +63,8 @@ smithay-clipboard = "0.7.3"
 x11rb = "0.13"
 
 [patch.crates-io]
+# Unchanged, except that it no longer also builds a DLL, which is too big for Windows linkers.
+office2pdf = { path = "vendor/office2pdf" }
 # Reports files dragged in on Wayland, which the window library does not.
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
