@@ -32,7 +32,23 @@ pub struct Show {
     flows: bool,
     st: State,
 }
+/// Who labeled a stretch of the page as what
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mark {
+    Header,
+    Footer,
+    /// Put there by Pagewright, which changes it in its own way
+    Ours,
+    Other,
+}
+fn mark_of(p: &[u8]) -> Mark {
+    let has = |w: &[u8]| p.windows(w.len()).any(|x| x == w);
+    if has(b"/PWLayer") { Mark::Ours } else if has(b"/Watermark") || has(b"/Background") { Mark::Other } else if has(b"/Header") { Mark::Header } else if has(b"/Footer") { Mark::Footer } else if has(b"/Pagination") && has(b"/Top") { Mark::Header } else if has(b"/Pagination") && has(b"/Bottom") { Mark::Footer } else { Mark::Other }
+}
 pub struct Page {
+    /// Uses of drawings kept elsewhere in the file
+    pub forms: Vec<Range<usize>>,
+    marks: Vec<(Range<usize>, Mark)>,
     pub src: Vec<u8>,
     pub shows: Vec<Show>,
     pub images: Vec<Range<usize>>,
@@ -170,25 +186,47 @@ impl Page {
             src.extend(c);
             src.push(b'\n');
         }
-        let (mut fonts, mut xobj) = (Dictionary::new(), Dictionary::new());
+        let (mut fonts, mut xobj, mut props) = (Dictionary::new(), Dictionary::new(), Dictionary::new());
         let mut cur = Some(id);
         for _ in 0..32 {
             let Some(c) = cur else { break };
             let d = doc.get_dictionary(c)?;
             if let Ok(r) = d.get(b"Resources").and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()) {
                 let sub = |k: &[u8]| r.get(k).and_then(|r| doc.dereference(r)).and_then(|r| r.1.as_dict()).cloned().unwrap_or_default();
-                (fonts, xobj) = (sub(b"Font"), sub(b"XObject"));
+                (fonts, xobj, props) = (sub(b"Font"), sub(b"XObject"), sub(b"Properties"));
                 break;
             }
             cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
         }
         let is_image = |n: &[u8]| xobj.get(n).and_then(|o| doc.dereference(o)).and_then(|o| o.1.as_stream()).is_ok_and(|s| s.dict.get(b"Subtype").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Image"));
-        let mut p = Page { src, shows: vec![], images: vec![], paths: vec![], depth: 0, min_depth: 0, id, fonts };
-        p.scan(&is_image)?;
+        let label = |n: &[u8]| {
+            let d = props.get(n).and_then(|o| doc.dereference(o)).and_then(|o| o.1.as_dict()).cloned().unwrap_or_default();
+            // Layers have properties too; only artifacts say what kind they are.
+            let flat: Vec<u8> = d.iter().filter(|(k, _)| matches!(k.as_slice(), b"Type" | b"Subtype" | b"Attached")).flat_map(|(_, v)| match v {
+                Object::Name(n) => vec![n.clone()],
+                Object::Array(a) => a.iter().filter_map(|x| x.as_name().ok().map(|n| n.to_vec())).collect(),
+                _ => vec![],
+            }).flat_map(|n| [b"/".to_vec(), n].concat()).collect();
+            mark_of(&flat)
+        };
+        let mut p = Page { forms: vec![], marks: vec![], src, shows: vec![], images: vec![], paths: vec![], depth: 0, min_depth: 0, id, fonts };
+        p.scan(&is_image, &label)?;
         Ok(p)
     }
 
-    fn scan(&mut self, is_image: &dyn Fn(&[u8]) -> bool) -> Result<()> {
+    pub fn mark(&self, r: &Range<usize>) -> Mark {
+        self.marks.iter().find(|m| m.0.start <= r.start && m.0.end >= r.end).map_or(Mark::Other, |m| m.1)
+    }
+    pub fn show_span(&self, n: usize) -> Range<usize> {
+        self.shows[n].span.clone()
+    }
+    /// Does this shape also cut out what is drawn after it?
+    pub fn clips(&self, n: usize) -> bool {
+        self.src[self.paths[n].clone()].split(|c| ws(*c)).any(|w| w == b"W" || w == b"W*")
+    }
+
+    fn scan(&mut self, is_image: &dyn Fn(&[u8]) -> bool, label: &dyn Fn(&[u8]) -> Mark) -> Result<()> {
+        let mut open: Vec<(usize, Mark)> = vec![];
         let s = std::mem::take(&mut self.src);
         let mut args: Vec<Range<usize>> = vec![];
         let (mut st, mut stack) = (State::default(), vec![]);
@@ -279,6 +317,19 @@ impl Page {
                 b"Do" => {
                     if args.last().is_some_and(|r| is_image(&s[r.start + 1..r.end])) {
                         self.images.push(span);
+                    } else {
+                        self.forms.push(span);
+                    }
+                }
+                b"BMC" => open.push((e, Mark::Other)),
+                b"BDC" => {
+                    let tag = args.first().map(|r| &s[r.clone()]).unwrap_or_default();
+                    let p = args.last().map(|r| &s[r.clone()]).unwrap_or_default();
+                    open.push((e, if tag != b"/Artifact" { Mark::Other } else if p.starts_with(b"/") { label(&p[1..]) } else { mark_of(p) }));
+                }
+                b"EMC" => {
+                    if let Some((a, m)) = open.pop().filter(|o| o.1 != Mark::Other) {
+                        self.marks.push((a..i, m));
                     }
                 }
                 b"BI" => {
@@ -372,11 +423,12 @@ impl Page {
             };
             edits.push((r, v));
         }
+        edits.extend(ch.forms.iter().map(|n| (self.forms[*n].clone(), vec![])));
         for (n, m) in &ch.paths {
             let r = self.paths[*n].clone();
             let body = &self.src[r.clone()];
             // A shape that also clips what follows can't be wrapped up by itself.
-            if body.split(|c| ws(*c)).any(|w| w == b"W" || w == b"W*") {
+            if self.clips(*n) {
                 bail!("That shape also cuts out what is drawn after it, so it can’t be changed safely.");
             }
             let v = match m {
@@ -465,6 +517,8 @@ pub enum Pic {
 #[derive(Default)]
 pub struct Changes {
     pub blank: HashSet<usize>,
+    /// Drawings to leave out
+    pub forms: Vec<usize>,
     pub images: Vec<(usize, Pic)>,
     pub paths: Vec<(usize, Line)>,
     pub draw: Vec<Draw>,

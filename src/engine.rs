@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 #[path = "para.rs"]
 mod para;
+#[path = "margins.rs"]
+pub mod margins;
 #[path = "redact.rs"]
 mod redact;
 pub use para::{Align, Para};
@@ -167,7 +169,7 @@ pub struct Pdf {
     lines: RefCell<HashMap<(String, Family, bool, bool), (H, Vec<u32>)>>,
 }
 
-const FONT_DATA: [&[u8]; 12] = [
+pub const FONT_DATA: [&[u8]; 12] = [
     include_bytes!("../assets/fonts/LiberationSans-Regular.ttf"),
     include_bytes!("../assets/fonts/LiberationSans-Bold.ttf"),
     include_bytes!("../assets/fonts/LiberationSans-Italic.ttf"),

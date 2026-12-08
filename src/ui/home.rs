@@ -405,8 +405,29 @@ pub fn this_app() -> std::io::Result<PathBuf> {
         _ => p,
     })
 }
+/// How far a background job is, and a way to stop it
+#[derive(Clone, Default)]
+pub struct Tick {
+    pub at: Arc<Mutex<(f64, String)>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    halt: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Tick {
+    pub fn set(&self, frac: f64, what: impl Into<String>) {
+        *self.at.lock().unwrap() = (frac, what.into());
+    }
+    pub fn halted(&self) -> bool {
+        self.halt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn stop(&self) {
+        self.halt.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+    }
+}
 /// Run a tool in a child process and wait. Returns its files and remarks.
-pub fn run_job(job: Job) -> anyhow::Result<(Vec<PathBuf>, Vec<String>)> {
+pub fn run_job(job: Job, tick: &Tick) -> anyhow::Result<(Vec<PathBuf>, Vec<String>)> {
     let mut c = Command::new(this_app()?);
     c.arg("--job").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -416,17 +437,21 @@ pub fn run_job(job: Job) -> anyhow::Result<(Vec<PathBuf>, Vec<String>)> {
     }
     let mut child = c.spawn()?;
     child.stdin.take().unwrap().write_all(&serde_json::to_vec(&job)?)?;
+    let out = child.stdout.take().unwrap();
+    *tick.child.lock().unwrap() = Some(child);
+    let end = || if let Some(mut c) = tick.child.lock().unwrap().take() { let _ = c.wait(); };
     let (mut files, mut notes) = (vec![], vec![]);
-    for m in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Msg>(&l).ok()) {
+    for m in std::io::BufReader::new(out).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Msg>(&l).ok()) {
         match m {
             Msg::Output(p) => files.push(p),
             Msg::Note(n) => notes.push(n),
-            Msg::Error(e) => { let _ = child.wait(); anyhow::bail!(e) }
-            Msg::Done => { let _ = child.wait(); return Ok((files, notes)); }
+            Msg::Progress(f, w) => tick.set(f, w),
+            Msg::Error(e) => { end(); anyhow::bail!(e) }
+            Msg::Done => { end(); return Ok((files, notes)); }
             _ => {}
         }
     }
-    let _ = child.wait();
+    end();
     anyhow::bail!("It stopped before it finished.")
 }
 
@@ -494,6 +519,7 @@ pub fn icon(id: &str) -> &'static str {
         "pdf2json" => ic::BRACKETS_CURLY,
         "zip" => ic::FILE_ZIP,
         "sanitize" => ic::SHIELD_CHECK,
+        "unheader" => ic::ERASER,
         "uncomment" => ic::CHAT_SLASH,
         _ => ic::BROOM,
     }

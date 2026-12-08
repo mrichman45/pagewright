@@ -11,6 +11,14 @@ pub struct SysFont {
     /// regular, bold, italic, bold italic
     files: [Option<PathBuf>; 4],
 }
+/// Drawn to the same widths as Calibri, for computers that have neither
+pub const CARLITO: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/Carlito-Regular.ttf"),
+    include_bytes!("../assets/fonts/Carlito-Bold.ttf"),
+    include_bytes!("../assets/fonts/Carlito-Italic.ttf"),
+    include_bytes!("../assets/fonts/Carlito-BoldItalic.ttf"),
+];
+const INSIDE: &str = "inside:Carlito";
 static LIST: OnceLock<Vec<SysFont>> = OnceLock::new();
 pub const BUILT_IN: [(Family, &str); 3] = [(Family::Sans, "Helvetica"), (Family::Serif, "Times"), (Family::Mono, "Courier")];
 const BIGGEST: u64 = 8 << 20;
@@ -37,6 +45,7 @@ pub fn load() -> &'static [SysFont] {
                 all.entry(name.clone()).or_default()[slot].get_or_insert(p.clone());
             }
         }
+        all.entry("Carlito".into()).or_insert_with(|| std::array::from_fn(|k| Some(format!("{INSIDE}{k}").into())));
         let mut v: Vec<SysFont> = all.into_iter().filter(|f| !BUILT_IN.iter().any(|b| b.1.eq_ignore_ascii_case(&f.0))).map(|(name, files)| SysFont { key: key(&name), name, files }).collect();
         v.sort_by_key(|f| f.name.to_lowercase());
         v.truncate(60_000);
@@ -76,7 +85,9 @@ pub fn matching(pdf_name: &str) -> Option<Family> {
     if k.is_empty() || ["helvetica", "times", "courier"].contains(&k.as_str()) {
         return None;
     }
-    ready().iter().position(|f| f.key == k).map(|i| Family::System(i as u16))
+    // Same letter widths, drawn to stand in for fonts that only come with Windows or Office.
+    let twin = match k.as_str() { "calibri" => "carlito", "cambria" => "caladea", _ => "" };
+    ready().iter().position(|f| f.key == k).or_else(|| ready().iter().position(|f| f.key == twin)).map(|i| Family::System(i as u16))
 }
 /// Font file for a style, falling back to a lighter or upright cut when there is no exact one.
 pub fn data(st: &Style) -> Result<&'static [u8]> {
@@ -85,6 +96,9 @@ pub fn data(st: &Style) -> Result<&'static [u8]> {
     let f = ready().get(n as usize).ok_or_else(|| anyhow!("That font is not available."))?;
     let (b, i) = (st.bold as usize, 2 * st.italic as usize);
     let p = [b + i, i, b, 0, 1, 2, 3].iter().find_map(|k| f.files[*k].as_ref()).ok_or_else(|| anyhow!("That font is not available."))?;
+    if let Some(k) = p.to_str().and_then(|p| p.strip_prefix(INSIDE)).and_then(|k| k.parse::<usize>().ok()) {
+        return Ok(CARLITO[k]);
+    }
     let mut c = CACHE.lock().unwrap();
     let c = c.get_or_insert_with(HashMap::new);
     if let Some(d) = c.get(p) {

@@ -15,7 +15,7 @@ Windows: run `Pagewright.exe` (one file, nothing to install) or `Pagewright-Setu
 
 Virtual machines without a graphics driver (WinBoat, for example) are fine: the window is then drawn on the CPU. `--software` forces that.
 
-Optional helpers: LibreOffice (Office files and spreadsheets), Tesseract (OCR), Ghostscript (PDF/A, PDF/X, ink preview), SANE (scanning on Linux), qpdf (fast web view), DjVuLibre (DjVu) and MuPDF tools (XPS). Unsaved work is copied aside every 30 seconds and offered again after a crash.
+Optional helpers: LibreOffice (only for old or unusual formats such as .doc, .ppt and .odt; used for other Office files too when installed), Tesseract (OCR), Ghostscript (PDF/A, PDF/X, ink preview), SANE (scanning on Linux), qpdf (fast web view), DjVuLibre (DjVu) and MuPDF tools (XPS). Unsaved work is copied aside every 30 seconds and offered again after a crash.
 
 ## If something goes wrong
 Start it from a terminal with `--debug` to see a log, on Windows too. Compress in versions before 0.5.1 could lose content: Repair PDF in newer versions brings it back.

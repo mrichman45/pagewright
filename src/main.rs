@@ -11,6 +11,7 @@ mod fonts;
 mod formjs;
 mod forms;
 mod geom;
+mod html;
 mod import;
 mod merge;
 mod more;

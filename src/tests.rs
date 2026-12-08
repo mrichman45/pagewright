@@ -1302,3 +1302,118 @@ fn page_shuffles() {
 fn pieces_of(t: &str) -> Vec<(bool, String)> {
     crate::script::pieces(t)
 }
+#[test]
+fn inserting_in_the_background_keeps_everything() {
+    let _g = lock();
+    let t = crate::tools::Scratch::new().unwrap();
+    let (a, b, c) = (t.0.join("a.pdf"), t.0.join("b.pdf"), t.0.join("c.png"));
+    std::fs::write(&a, basic().save().unwrap()).unwrap();
+    std::fs::write(&b, basic().extract(&[2]).unwrap()).unwrap();
+    image::RgbImage::from_pixel(200, 100, image::Rgb([9, 9, 200])).save(&c).unwrap();
+    let mut out = None;
+    let mut last = 0.;
+    crate::tools::run("insert", &[a, b, c], Some(&t.0), &[("at".to_string(), "1".to_string())].into(), &mut |e| match e {
+        crate::tools::Event::Output(p) => out = Some(p),
+        crate::tools::Event::Progress(f, _) => { assert!(f >= last && f <= 1.); last = f; }
+        _ => {}
+    }).unwrap();
+    let p = Pdf::open(&out.unwrap(), None).unwrap();
+    let o = basic();
+    assert_eq!(p.page_count(), 5);
+    assert_eq!([p.text(0).unwrap(), p.text(1).unwrap(), p.text(3).unwrap()], [o.text(0).unwrap(), o.text(2).unwrap(), o.text(1).unwrap()]);
+    assert_eq!(p.page_size(2), (150., 75.));
+}
+#[test]
+fn a_canceled_save_leaves_the_old_file() {
+    let t = crate::tools::Scratch::new().unwrap();
+    let f = t.0.join("a.pdf");
+    let new = vec![7u8; 3 << 20];
+    std::fs::write(&f, b"old").unwrap();
+    let e = crate::tools::write_steps(&f, &new, &mut |p| p < 0.5).unwrap_err();
+    assert_eq!(e.to_string(), crate::tools::CANCELED);
+    assert_eq!(std::fs::read(&f).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
+    crate::tools::write_atomic(&f, &new).unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), new);
+    crate::tools::write_atomic(&f, b"").unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"");
+}
+#[test]
+fn pasted_paths_become_files() {
+    let t = crate::tools::Scratch::new().unwrap();
+    let f = t.0.join("a b.docx");
+    std::fs::write(&f, b"x").unwrap();
+    let get = crate::ui::pasted_files;
+    let p = f.display().to_string();
+    assert_eq!(get(&p), Some(vec![f.clone()]));
+    if cfg!(unix) { assert_eq!(get(&format!("file://{}\n", p.replace(' ', "%20"))), Some(vec![f])); }
+    assert_eq!(get("some words"), None);
+    assert_eq!(get(&format!("{p}\nwords")), None);
+}
+#[test]
+fn other_programs_headers_come_off() {
+    let _g = lock();
+    for (marked, form) in [(true, false), (false, false), (false, true)] {
+        let d = Pdf::new().unwrap();
+        for i in 0..5 { d.insert_blank(i, 612., 792.).unwrap(); }
+        let mut x = lopdf::Document::load_mem(&d.save().unwrap()).unwrap();
+        for (n, id) in x.get_pages() {
+            use lopdf::{dictionary, Stream};
+            let font = x.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+            let head = "BT /F1 10 Tf 72 750 Td (Maple School) Tj ET 72 745 400 1 re f ".to_string();
+            let foot = format!("BT /F1 10 Tf 280 30 Td (Page {} of 6) Tj ET ", n + 1);
+            let (a, b) = if marked { ("/Artifact <</Type /Pagination /Subtype /Header>> BDC ", "/Artifact <</Attached [/Bottom]/Type/Pagination/Subtype/Footer>> BDC ") } else { ("/Span BMC ", "/Span BMC ") };
+            let fx = x.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 20.into(), 612.into(), 45.into()], "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } }, foot.clone().into_bytes()));
+            let body = format!("{a}{head}EMC BT /F1 12 Tf 72 600 Td (Body text {}) Tj ET {b}{}EMC", ["one", "two", "three", "four", "five"][n as usize - 1], if form { "/Fx Do " } else { &foot });
+            let c = x.add_object(Stream::new(dictionary! {}, body.into_bytes()));
+            let p = x.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+            p.set("Contents", c);
+            p.set("Resources", dictionary! { "Font" => dictionary! { "F1" => font }, "XObject" => dictionary! { "Fx" => fx } });
+        }
+        let mut v = vec![];
+        x.save_to(&mut v).unwrap();
+        let mut d = Pdf::load(std::sync::Arc::new(v), None).unwrap();
+        let f = d.margins().unwrap();
+        let foot = f.iter().find(|f| !f.top && f.text.is_some()).unwrap();
+        assert_eq!((foot.code.as_str(), foot.first, foot.side), ("Page {n} of {t}", 2, 'c'), "{marked} {form}");
+        assert_eq!(f.iter().find(|f| f.top && f.text.is_some()).unwrap().code, "Maple School");
+        assert_eq!(d.strip_margins(&|top, _| !top, &mut |_| {}).unwrap(), (5, 0));
+        let t = d.text(2).unwrap();
+        assert!(t.contains("Maple") && t.contains("Body text three") && !t.contains("Page"), "{t}");
+        assert_eq!(d.strip_margins(&|_, _| true, &mut |_| {}).unwrap(), (5, 0));
+        assert_eq!(d.text(4).unwrap().trim(), "Body text five");
+        assert!(d.shapes(0).unwrap().is_empty());
+        assert!(d.margins().unwrap().is_empty());
+    }
+}
+#[test]
+fn word_bullets_without_symbol_fonts() {
+    let f = crate::import::plain_symbols;
+    assert_eq!(f(r#"<w:r><w:sym w:font="Wingdings" w:char="F0A8"/></w:r>"#), "<w:r><w:t>☐</w:t></w:r>");
+    let l = "<w:lvl w:ilvl=\"0\"><w:lvlText w:val=\"\u{f0b7}\"/><w:rPr><w:rFonts w:ascii=\"Symbol\" w:hAnsi=\"Symbol\"/></w:rPr></w:lvl>";
+    assert_eq!(f(l), "<w:lvl w:ilvl=\"0\"><w:lvlText w:val=\"•\"/><w:rPr><w:rFonts w:ascii=\"Arial\" w:hAnsi=\"Arial\"/></w:rPr></w:lvl>");
+}
+#[test]
+fn files_become_pages_without_libreoffice() {
+    let _g = lock();
+    let t = crate::tools::Scratch::new().unwrap();
+    let go = |n: &str, d: &[u8]| {
+        let f = t.0.join(n);
+        std::fs::write(&f, d).unwrap();
+        let p = Pdf::open(&crate::import::by_itself(&f, &t.0).unwrap(), None).unwrap();
+        (p.page_count(), p.text(0).unwrap())
+    };
+    let has = |x: (usize, String), w: &str| assert!(x.1.replace(['\r', '\n'], " ").contains(w), "{x:?}");
+    has(go("a.txt", "Plain café words".as_bytes()), "Plain café words");
+    has(go("a.csv", b"Name,Cost\n\"Smith, J\",12.50\n"), "Smith, J");
+    has(go("a.html", b"<h1>Big</h1><p>One <b>two</b> three<ul><li>Item</ul><table border=1><tr><th>H<td>Cell</table>"), "One two three");
+    has(go("a.rtf", br"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Hello \b bold\b0  caf\'e9 \u8212? end\par}"), "Hello bold café — end");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| go("x.docx", b"PK nonsense"))).is_err());
+    // Samples on the build machine
+    for f in std::fs::read_dir("/tmp/ob/t").into_iter().flatten().flatten().map(|e| e.path()).filter(|f| crate::import::own(f)) {
+        match crate::import::by_itself(&f, &t.0) {
+            Ok(p) => { std::fs::copy(p, format!("/tmp/ob/own/{}.pdf", f.file_name().unwrap().to_string_lossy())).unwrap(); }
+            Err(e) => println!("{}: {e}", f.display()),
+        }
+    }
+}

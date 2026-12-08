@@ -2,6 +2,8 @@ mod doc;
 mod drops;
 mod home;
 pub use home::this_app;
+#[cfg(test)]
+pub use doc::pasted_files;
 mod recover;
 mod soft;
 pub mod theme;
@@ -206,6 +208,10 @@ enum Piece {
 }
 #[derive(Clone)]
 enum Goal {
+    /// This version of this document went to this file
+    Save(u64, usize, PathBuf),
+    /// These files went into this document (at this version) before this page
+    Put(u64, usize, Vec<PathBuf>, usize),
     /// Into this document, before this page
     Insert(u64, usize),
     /// Swap this document's contents, if it is still at this version
@@ -220,9 +226,14 @@ struct Work {
     rx: mpsc::Receiver<Result<(Vec<(String, Piece)>, tools::Scratch)>>,
     goal: Goal,
     what: String,
+    tick: home::Tick,
+    shown: f64,
+    since: f64,
 }
 /// Header, page numbers or watermark for the open document, shown live.
 struct Panel {
+    /// Headers and footers from other programs, and whether each is ticked
+    found: Vec<(crate::engine::margins::Found, bool)>,
     doc: u64,
     t: ToolPage,
     /// The document has one already
@@ -254,6 +265,10 @@ pub struct App {
     filter: (String, &'static str, bool),
     /// Pages copied with Ctrl+C, as a small PDF
     copied: Option<(Pdf, usize)>,
+    copied_tag: String,
+    /// When the copied pages that all Pagewright windows share were last read or written
+    copied_at: Option<std::time::SystemTime>,
+    copied_mine: bool,
     ctx: egui::Context,
     cfg: Config,
     dark: bool,
@@ -270,6 +285,8 @@ pub struct App {
     rx: mpsc::Receiver<(Pick, Vec<PathBuf>)>,
     after_open: Option<(Mode, bool)>,
     after_save: Option<u64>,
+    /// Asked for while the same document was still being saved
+    save_next: Option<(u64, PathBuf)>,
     quitting: bool,
     tab: Tab,
     voice: Option<speech::Voice>,
@@ -322,10 +339,10 @@ impl App {
         let (recovery, lost) = recover::Recovery::start(&cfg_dir().join("recovery"));
         let modal = (!lost.is_empty()).then_some(Modal::Recover(lost));
         let mut a = App {
-            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), closed: vec![], has_menu: None, find_tool: String::new(), find_mark: String::new(), split: None, signed_bytes: vec![], playing: vec![], noted: (0., vec![]), leaving: false, filter: (String::new(), "", false), copied: None,
+            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), closed: vec![], has_menu: None, find_tool: String::new(), find_mark: String::new(), split: None, signed_bytes: vec![], playing: vec![], noted: (0., vec![]), leaving: false, filter: (String::new(), "", false), copied: None, copied_tag: String::new(), copied_at: None, copied_mine: false,
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), stamp_pic: None, area: false, scale: 1., unit: "in".into(), image: None, signature },
-            modal, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
+            modal, toasts: vec![], tx, rx, after_open: None, after_save: None, save_next: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
         };
         if let Err(e) = crate::ffi::init() {
             a.fail(e);
@@ -520,10 +537,7 @@ impl App {
                 if let Some(at) = self.doc().map(|d| d.target_pages().last().map(|p| p + 1).unwrap_or(0)) { self.insert_files(&files, at); }
             }
             Pick::SaveAs(id) => {
-                let r = self.by_id(id).map(|d| d.bytes().and_then(|b| tools::write_atomic(&files[0], &b)));
-                if let Some(r) = r {
-                    if self.check(r).is_some() { self.saved(id, files[0].clone()); } else { (self.after_save, self.quitting) = (None, false); }
-                }
+                self.write(id, files[0].clone());
             }
             Pick::Extract(id) => {
                 let r = self.by_id(id).map(|d| {
@@ -536,7 +550,18 @@ impl App {
         }
     }
     fn insert_files(&mut self, files: &[PathBuf], at: usize) {
-        if let Some(id) = self.active { self.bring(files.to_vec(), Goal::Insert(id, at)); }
+        let Some(d) = self.doc() else { return };
+        d.settle();
+        if d.read_only { return self.fail(ERR_RESTRICTED); }
+        if !d.redactions.is_empty() { return self.fail("Apply or clear your redaction marks before rearranging pages."); }
+        let (id, version, data) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone());
+        let list = files.to_vec();
+        self.background("Inserting".into(), Goal::Put(id, version, files.to_vec(), at), move |dir, tick| {
+            let base = dir.join("This PDF.pdf");
+            std::fs::write(&base, &**data)?;
+            let (made, notes) = home::run_job(cli::Job { tool: "insert".into(), files: [vec![base], list].concat(), out: Some(dir.join("out")), opts: [("at".to_string(), at.to_string())].into() }, tick)?;
+            Ok(vec![(String::new(), Piece::Done(std::fs::read(&made[0])?, notes))])
+        });
     }
     /// Turn files into pages, going through LibreOffice in the background where needed.
     fn bring(&mut self, files: Vec<PathBuf>, goal: Goal) {
@@ -545,9 +570,10 @@ impl App {
         if office.is_empty() {
             return self.arrived(goal, files.into_iter().map(|f| (name(&f), Piece::File(f))).collect());
         }
-        if let Some(m) = tools::missing("office2pdf") { return self.fail(m); }
-        self.background(format!("Converting {}", if office.len() == 1 { short(&office[0], 40) } else { format!("{} documents", office.len()) }), goal, move |dir| {
+        self.background(format!("Converting {}", if office.len() == 1 { short(&office[0], 40) } else { format!("{} documents", office.len()) }), goal, move |dir, tick| {
+            let all = files.len();
             files.into_iter().enumerate().map(|(n, f)| {
+                tick.set(n as f64 / all as f64, format!("Converting {}", name(&f)));
                 if !tools::OFFICE_EXT.contains(&ext(&f).as_str()) { return Ok((name(&f), Piece::File(f))); }
                 let d = dir.join(n.to_string());
                 std::fs::create_dir(&d)?;
@@ -555,14 +581,17 @@ impl App {
             }).collect()
         });
     }
-    fn background(&mut self, what: String, goal: Goal, f: impl FnOnce(&Path) -> Result<Vec<(String, Piece)>> + Send + 'static) {
+    fn background(&mut self, what: String, goal: Goal, f: impl FnOnce(&Path, &home::Tick) -> Result<Vec<(String, Piece)>> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
+        let tick = home::Tick::default();
+        let mine = tick.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(tools::Scratch::new().and_then(|t| Ok((f(&t.0)?, t))));
+            let _ = tx.send(tools::Scratch::new().and_then(|t| Ok((f(&t.0, &mine)?, t))));
             ctx.request_repaint();
         });
-        self.work.push(Work { rx, goal, what });
+        let since = self.ctx.input(|i| i.time);
+        self.work.push(Work { rx, goal, what, tick, shown: 0., since });
     }
     fn finish_work(&mut self) {
         let mut k = 0;
@@ -572,6 +601,12 @@ impl App {
                 r => {
                     let w = self.work.remove(k);
                     let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("{} stopped unexpectedly.", w.what)));
+                    if let (Goal::Save(..), Err(e)) = (&w.goal, &r) {
+                        (self.after_save, self.quitting) = (None, false);
+                        if e.to_string() == tools::CANCELED { self.say("Saving canceled. The file on your disk is unchanged."); } else { self.fail(cli::explain(e)); }
+                        if let Some((i, p)) = self.save_next.take() { self.write(i, p); }
+                        continue;
+                    }
                     if let Some((v, _keep)) = self.check(r) { self.arrived(w.goal, v); }
                 }
             }
@@ -582,20 +617,33 @@ impl App {
             match p {
                 Piece::Sheets(v) => tools::bind(v),
                 Piece::Done(v, _) => Pdf::load(Arc::new(v.clone()), None),
-                Piece::File(f) if tools::IMG_EXT.contains(&ext(f).as_str()) => {
-                    let (img, jpg) = tools::load_image(f)?;
-                    let z = 0.75f64.min(1000. / img.width().max(img.height()) as f64);
-                    let (w, h) = (img.width() as f64 * z, img.height() as f64 * z);
-                    let d = Pdf::new()?;
-                    d.insert_blank(0, w, h)?;
-                    d.add_image_new_page(0, &img, jpg.as_deref(), &Rect::new(0., 0., w, h))?;
-                    d.close_pages();
-                    Ok(d)
-                }
+                Piece::File(f) if tools::IMG_EXT.contains(&ext(f).as_str()) => tools::picture_page(f),
                 Piece::File(f) => Pdf::open_rw(f, None).map_err(|e| anyhow::anyhow!("{name}: {}{}", cli::explain(&e), if e.to_string() == ERR_PASSWORD { " Use Unlock PDF first." } else { "" })),
             }
         };
         match goal {
+            Goal::Save(id, version, path) => self.saved(id, version, path),
+            Goal::Put(id, version, files, at) => {
+                let Some(Piece::Done(v, notes)) = pieces.into_iter().next().map(|p| p.1) else { return };
+                let Some(d) = self.by_id(id) else { return };
+                d.settle();
+                if Arc::as_ptr(d.data()) as usize != version {
+                    // Edited while this ran: do it again on the newer contents.
+                    let now = self.active.replace(id);
+                    self.insert_files(&files, at);
+                    self.active = now;
+                    return;
+                }
+                let n: usize = notes.first().and_then(|n| n.parse().ok()).unwrap_or(1);
+                let at = at.min(d.sizes.len());
+                let r = d.pages_op(|p| p.replace_with(v));
+                if r.is_ok() {
+                    d.picked = (at..at + n).collect();
+                    d.on_thumbs = true;
+                    if !d.grid { d.go(at); }
+                }
+                if self.check(r).is_some() { self.say(format!("Inserted {n} page{} as page {}.", if n == 1 { "" } else { "s" }, at + 1)); notes.into_iter().skip(1).for_each(|n| self.say(n)); }
+            }
             Goal::Words(id, version) => {
                 let Some(Piece::Done(v, _)) = pieces.into_iter().next().map(|p| p.1) else { return };
                 let words: Vec<crate::more::Word> = serde_json::from_slice(&v).unwrap_or_default();
@@ -625,6 +673,7 @@ impl App {
                     self.active = Some(d.id);
                     self.docs.push(d);
                     self.say(format!("Opened {} as a new PDF. Save to keep it; the original file stays as it is.", short(&name, 50)));
+                    if tools::own_word(Path::new(&name)) { self.say(tools::OWN_WORD); }
                 }
             },
             Goal::Insert(id, at) => {
@@ -706,7 +755,7 @@ impl App {
         if self.tab == Tab::Pages { self.tab = Tab::Edit; }
         self.close_panel();
         self.mode = Mode::Select;
-        self.panel = Some(Panel { doc, t, had: old.is_some(), key: (0, String::new()), problem: None });
+        self.panel = Some(Panel { found: vec![], doc, t, had: old.is_some(), key: (0, String::new()), problem: None });
     }
     fn close_panel(&mut self) {
         if let Some(p) = self.panel.take() { if let Some(d) = self.by_id(p.doc) { d.set_ghost(None); } }
@@ -716,7 +765,7 @@ impl App {
         let Some(mut p) = self.panel.take() else { return };
         let id = p.t.tool.id;
         let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
-        let mut want = None;
+        let (mut want, mut strip, mut take) = (None, false, false);
         egui::SidePanel::right("layer").resizable(false).exact_width(390.).show(ctx, |ui| {
             ui.add_space(8.);
             ui.horizontal(|ui| {
@@ -724,6 +773,27 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
             });
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if !p.found.is_empty() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Already in this PDF").font(theme::semibold(14.)));
+                        for top in [true, false] {
+                            if !p.found.iter().any(|f| f.0.top == top) { continue; }
+                            ui.label(RichText::new(if top { "Header" } else { "Footer" }).size(12.5).color(theme::muted(ui)));
+                            for (f, on) in p.found.iter_mut().filter(|f| f.0.top == top) {
+                                let t = f.text.as_ref().map(|t| short(t, 44)).unwrap_or("Picture or line".into());
+                                ui.checkbox(on, t).on_hover_text(format!("On {} page{}", f.pages, if f.pages == 1 { "" } else { "s" }));
+                            }
+                        }
+                        let any = p.found.iter().any(|f| f.1);
+                        let words = p.found.iter().any(|f| f.1 && f.0.text.is_some());
+                        ui.horizontal(|ui| {
+                            take = ui.add_enabled(words, egui::Button::new(format!("{}  Change", ic::PENCIL_SIMPLE))).on_hover_text("Takes the text off the pages and puts it in the boxes below, for you to edit and add back. Pictures stay.").clicked();
+                            strip = ui.add_enabled(any, egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
+                        });
+                    });
+                    ui.add_space(8.);
+                }
                 ui.horizontal_wrapped(|ui| { if let Err(e) = p.t.profile_row(ui) { fail = Some(e); } });
                 ui.add_space(4.);
                 if id == "header" { ui.label(RichText::new("Codes: {n} page, {t} last page, {date}, {file}, {bates}. Acrobat’s <<1>> and <<mm/dd/yyyy>> work too.").size(12.5).color(theme::muted(ui))); }
@@ -740,6 +810,23 @@ impl App {
             });
         });
         p.t.range_box(ctx);
+        let pick: Vec<(bool, String)> = p.found.iter().filter(|f| f.1 && (!take || f.0.text.is_some())).map(|f| (f.0.top, f.0.key.clone())).collect();
+        if take {
+            for k in ["tl", "tc", "tr", "bl", "bc", "br"] { if !p.had { p.t.opts.insert(k.into(), String::new()); } }
+            let words: Vec<_> = p.found.iter().filter(|f| f.1 && f.0.text.is_some()).map(|f| f.0.clone()).collect();
+            for f in &words {
+                let b = p.t.opts.entry(format!("{}{}", if f.top { 't' } else { 'b' }, f.side)).or_default();
+                if !b.is_empty() { b.push_str("  "); }
+                b.push_str(&f.code);
+                if f.code.contains("{n}") { p.t.opts.insert("first".into(), f.first.to_string()); }
+            }
+            if let Some(s) = words.iter().find_map(|f| f.style) {
+                p.t.opts.insert("font".into(), crate::fonts::name(s.family).into());
+                p.t.opts.insert("size".into(), format!("{}", (s.size * 2.).round() / 2.));
+                p.t.opts.insert("color".into(), format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]));
+                p.t.opts.insert("look".into(), match (s.bold, s.italic) { (true, true) => "bolditalic", (true, _) => "bold", (_, true) => "italic", _ => "regular" }.into());
+            }
+        }
         let opts = p.t.opts.clone();
         if let Some(d) = self.by_id(p.doc) {
             let v = Arc::as_ptr(d.data()) as usize;
@@ -751,6 +838,7 @@ impl App {
                 if fresh {
                     g.base = None;
                     p.had = tools::recall_layer(d.data(), id).is_some();
+                    if id == "header" && !d.read_only { p.found = d.pdf.margins().unwrap_or_default().into_iter().map(|f| (f, true)).collect(); }
                     if p.had {
                         g.base = Pdf::load(d.data().clone(), None).ok().and_then(|mut b| { b.remove_layer(id).ok()?; b.enable_form(); Some(b) });
                     }
@@ -780,6 +868,12 @@ impl App {
         self.panel = Some(p);
         if let Some(w) = want { self.pick(w); }
         if close { self.close_panel(); }
+        if take || strip {
+            let mut t = ToolPage::new(tools::find("unheader").unwrap());
+            t.opts.insert("only".into(), serde_json::to_string(&pick).unwrap_or_default());
+            self.run_here(&t);
+            if take { self.say("Edit the boxes on the right, then press Add to this PDF."); }
+        }
     }
     fn open_spell(&mut self) {
         let Some(d) = self.doc() else { return };
@@ -841,10 +935,10 @@ impl App {
         if d.read_only { return self.fail(ERR_RESTRICTED); }
         let (id, version, data, name) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone(), t.tool.name);
         let (tool, opts) = (t.tool.id.to_string(), t.opts.clone());
-        self.background(name.into(), Goal::Replace(id, version, name), move |dir| {
+        self.background(name.into(), Goal::Replace(id, version, name), move |dir, tick| {
             let (input, out) = (dir.join("This PDF.pdf"), dir.join("out"));
             std::fs::write(&input, &**data)?;
-            let (files, notes) = home::run_job(cli::Job { tool, files: vec![input], out: Some(out), opts })?;
+            let (files, notes) = home::run_job(cli::Job { tool, files: vec![input], out: Some(out), opts }, tick)?;
             let notes = notes.into_iter().map(|n| n.trim_start_matches("This PDF: ").to_string()).collect();
             Ok(vec![(String::new(), Piece::Done(files.first().map(std::fs::read).transpose()?.unwrap_or_default(), notes))])
         });
@@ -853,10 +947,10 @@ impl App {
         let Some(d) = self.doc() else { return };
         d.settle();
         let (id, version, data) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone());
-        self.background("Reading the text".into(), Goal::Words(id, version), move |dir| {
+        self.background("Reading the text".into(), Goal::Words(id, version), move |dir, tick| {
             let input = dir.join("This PDF.pdf");
             std::fs::write(&input, &**data)?;
-            let (files, _) = home::run_job(cli::Job { tool: "ocrwords".into(), files: vec![input], out: Some(dir.join("out")), opts: [("lang".to_string(), lang)].into() })?;
+            let (files, _) = home::run_job(cli::Job { tool: "ocrwords".into(), files: vec![input], out: Some(dir.join("out")), opts: [("lang".to_string(), lang)].into() }, tick)?;
             Ok(vec![(String::new(), Piece::Done(std::fs::read(&files[0])?, vec![]))])
         });
     }
@@ -973,18 +1067,37 @@ impl App {
         self.cfg.recent.truncate(12);
         self.cfg.save();
     }
-    fn saved(&mut self, id: u64, path: PathBuf) {
+    fn saving(&self, id: Option<u64>) -> bool {
+        self.work.iter().any(|w| matches!(&w.goal, Goal::Save(i, ..) if id.is_none_or(|x| x == *i)))
+    }
+    fn write(&mut self, id: u64, path: PathBuf) {
+        if self.saving(Some(id)) { self.save_next = Some((id, path)); return; }
+        let Some(d) = self.by_id(id) else { return };
+        let pack = d.pack();
+        let version = Arc::as_ptr(d.data()) as usize;
+        let what = format!("Saving {}", path.file_name().unwrap_or_default().to_string_lossy());
+        self.background(what.clone(), Goal::Save(id, version, path.clone()), move |_, tick| {
+            let v = pack(&|f| tick.set(f * 0.5, what.clone()))?;
+            tools::write_steps(&path, &v, &mut |f| { tick.set(0.5 + f * 0.5, what.clone()); !tick.halted() })?;
+            Ok(vec![])
+        });
+    }
+    fn saved(&mut self, id: u64, version: usize, path: PathBuf) {
+        let mut newer = false;
         if let Some(d) = self.by_id(id) {
             d.title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             d.path = Some(path.clone());
-            d.dirty = false;
+            // Edited while it was being written?
+            newer = Arc::as_ptr(d.data()) as usize != version;
+            if !newer { d.dirty = false; }
         }
         let empty = self.by_id(id).filter(|d| d.pdf.has_form()).and_then(|d| d.read_struct(structure::unanswered).ok()).unwrap_or_default();
         self.remember(&path);
         self.say(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()));
         if !empty.is_empty() { self.say(format!("Still to fill in (required): {}", short(&empty.join(", "), 160))); }
-        if self.after_save.take() == Some(id) { self.drop_doc(id); }
-        if std::mem::take(&mut self.quitting) { self.ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        if let Some((i, p)) = self.save_next.take() { self.write(i, p); if i == id { return; } }
+        if self.after_save.take_if(|i| *i == id).is_some() { if newer { self.close(id); } else { self.drop_doc(id); } }
+        if !self.saving(None) && std::mem::take(&mut self.quitting) { self.ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
     }
     fn save(&mut self, id: u64, save_as: bool) {
         let Some(d) = self.by_id(id) else { return };
@@ -996,10 +1109,7 @@ impl App {
             return;
         }
         match d.path.clone() {
-            Some(p) if !save_as => {
-                let r = d.bytes().and_then(|b| tools::write_atomic(&p, &b));
-                if self.check(r).is_some() { self.saved(id, p); } else { (self.after_save, self.quitting) = (None, false); }
-            }
+            Some(p) if !save_as => self.write(id, p),
             _ => self.pick(Pick::SaveAs(id)),
         }
     }
@@ -1012,6 +1122,7 @@ impl App {
         }
     }
     fn close(&mut self, id: u64) {
+        if self.saving(Some(id)) { self.after_save = Some(id); return; }
         if let Some(d) = self.by_id(id) {
             d.settle();
             if d.dirty || d.typing.is_some() || !d.redactions.is_empty() { self.modal = Some(Modal::Close(id)); } else { self.drop_doc(id); }
@@ -1047,6 +1158,34 @@ impl App {
         for p in v { match out.last_mut() { Some(l) if l.1 + 1 == *p => l.1 = *p, _ => out.push((*p, *p)) } }
         out.iter().map(|(a, b)| if a == b { (a + 1).to_string() } else { format!("{}-{}", a + 1, b + 1) }).collect::<Vec<_>>().join(", ")
     }
+    /// Each PDF opened from a file manager gets its own window, so copied pages pass through a file.
+    fn shared() -> PathBuf {
+        cfg_dir().join("copied").join("pages.pdf")
+    }
+    fn share_copied(&mut self, c: &Pdf) {
+        let p = Self::shared();
+        let dir = p.parent().unwrap();
+        let _ = std::fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let r = std::fs::write(dir.join("tag"), &self.copied_tag).map_err(Into::into).and_then(|_| tools::write_atomic(&p, &c.save()?));
+        self.copied_mine = r.is_ok();
+        self.copied_at = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+    }
+    fn fetch_copied(&mut self) {
+        let Ok(t) = std::fs::metadata(Self::shared()).and_then(|m| m.modified()) else { return };
+        if self.copied_at == Some(t) { return; }
+        self.copied_at = Some(t);
+        self.copied_mine = false;
+        if let Ok(c) = Pdf::open(&Self::shared(), None) {
+            let n = c.page_count();
+            self.copied_tag = std::fs::read_to_string(Self::shared().with_file_name("tag")).unwrap_or_default();
+            self.copied = Some((c, n));
+        }
+    }
     fn page_job(&mut self, j: PageJob) {
         let Some(d) = self.doc() else { return };
         let pages = d.target_pages();
@@ -1055,14 +1194,17 @@ impl App {
         let take = |d: &mut DocView| -> Result<Pdf> { d.settle(); if d.read_only { anyhow::bail!(ERR_RESTRICTED); } Pdf::load(Arc::new(d.pdf.extract(&pages)?), None) };
         match j {
             PageJob::Print => return self.print_pages(&pages),
+            PageJob::Save => return self.pick(Pick::Extract(id)),
             PageJob::Copy | PageJob::Cut => {
                 if j == PageJob::Cut && n >= d.sizes.len() { return self.fail("A PDF needs at least one page."); }
                 let r = take(d);
                 let Some(c) = self.check(r) else { return };
+                self.copied_tag = format!("{title}, pages {}", Self::page_list(&pages));
+                self.share_copied(&c);
                 self.copied = Some((c, n));
                 // Ctrl+V is only reported when the system clipboard holds something.
-                self.ctx.copy_text(format!("{title}, pages {}", Self::page_list(&pages)));
-                if j == PageJob::Copy { return self.say(format!("Copied {}. Paste in this PDF or any other open one.", s(n))); }
+                self.ctx.copy_text(self.copied_tag.clone());
+                if j == PageJob::Copy { return self.say(format!("Copied {}. Paste with Ctrl+V in this PDF or any other.", s(n))); }
                 let r = self.doc().map(|d| d.delete_pages(&pages));
                 if r.and_then(|r| self.check(r)).is_some() { self.say(format!("Cut {}. Paste to put {} somewhere else.", s(n), if n == 1 { "it" } else { "them" })); }
             }
@@ -1410,7 +1552,9 @@ impl App {
                 if b(ui, ic::ARROW_COUNTER_CLOCKWISE, "Left") { msg = Some(d.op(None, |p| p.rotate(&t, -1))); }
                 if b(ui, ic::ARROW_CLOCKWISE, "Right") { msg = Some(d.op(None, |p| p.rotate(&t, 1))); }
                 if b(ui, ic::TRASH, "Delete") { msg = Some(d.delete_pages(&t)); }
-                if b(ui, ic::EXPORT, "Extract to new PDF") { want = Some(Pick::Extract(d.id)); }
+                if b(ui, ic::EXPORT, "Save as new PDF") { want = Some(Pick::Extract(d.id)); }
+                if b(ui, ic::COPY, "Copy") { acts.push(Act::Pages(PageJob::Copy)); }
+                if d.pasteable > 0 && b(ui, ic::CLIPBOARD, "Paste") { acts.push(Act::Pages(PageJob::Paste(t[n - 1] + 1))); }
                 if b(ui, ic::PLUS, "Blank page") { let s = d.sizes[t[n - 1]]; let at = t[n - 1] + 1; msg = Some(d.pages_op(|p| p.insert_blank(at, s.0, s.1))); }
                 if b(ui, ic::FILE_PLUS, "Insert file") { want = Some(Pick::InsertPdf); }
                 hint(ui, &format!("{n} selected. Drag to reorder, or onto another PDF’s tab to copy there."));
@@ -2176,7 +2320,7 @@ impl App {
                             keep = false;
                             let o = t.opts.clone();
                             if let Some((id, at)) = self.doc().map(|d| (d.id, d.target_pages().last().map(|p| p + 1).unwrap_or(0))) {
-                                self.background("Scanning".into(), Goal::Insert(id, at), move |dir| Ok(vec![("Scan".into(), Piece::Sheets(tools::scan(dir, &|k: &str| o.get(k).map(String::as_str).unwrap_or(""))?))]));
+                                self.background("Scanning".into(), Goal::Insert(id, at), move |dir, _| Ok(vec![("Scan".into(), Piece::Sheets(tools::scan(dir, &|k: &str| o.get(k).map(String::as_str).unwrap_or(""))?))]));
                             }
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
@@ -2426,11 +2570,32 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
             });
         }
         if let Some(n) = close { self.toasts.remove(n); }
-        if let Some(w) = self.work.first() {
-            egui::Area::new("work".into()).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16., -44.)).order(egui::Order::Tooltip).show(&self.ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(12).show(ui, |ui| ui.horizontal(|ui| { ui.spinner(); ui.label(format!("{}…", w.what)); }));
+        let now = self.ctx.input(|i| i.time);
+        let mut stop = None;
+        if self.work.iter().any(|w| now - w.since > 0.3) {
+            egui::Area::new("work".into()).anchor(egui::Align2::CENTER_BOTTOM, vec2(0., -150.)).order(egui::Order::Tooltip).show(&self.ctx, |ui| {
+                for (n, w) in self.work.iter_mut().enumerate().filter(|w| now - w.1.since > 0.3) {
+                    let (at, what) = w.tick.at.lock().unwrap().clone();
+                    // Some steps can't say how far they are, so the bar creeps on and never goes back.
+                    let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
+                    let aim = at.max(w.shown + (at + (1. - at) * 0.4 - w.shown).max(0.) * dt / 12.);
+                    w.shown += (aim - w.shown) * (dt * 8.).min(1.);
+                    egui::Frame::popup(ui.style()).inner_margin(14).show(ui, |ui| {
+                        ui.set_width(380.);
+                        ui.label(RichText::new(short(&if what.is_empty() || what == "This PDF" { format!("{}…", w.what) } else { format!("{what}…") }, 52)).font(theme::semibold(14.)));
+                        ui.horizontal(|ui| {
+                            ui.visuals_mut().extreme_bg_color = ui.visuals().widgets.inactive.bg_fill;
+                            ui.add(egui::ProgressBar::new(w.shown as f32).desired_width(260.).fill(theme::ACCENT));
+                            ui.add_sized(vec2(36., 20.), egui::Label::new(format!("{}%", (w.shown * 100.) as u32)));
+                            if ui.button("Cancel").clicked() { stop = Some(n); }
+                        });
+                    });
+                }
             });
         }
+        if !self.work.is_empty() { self.ctx.request_repaint_after(std::time::Duration::from_millis(40)); }
+        if let Some(w) = stop.and_then(|n| self.work.get(n)).filter(|w| matches!(w.goal, Goal::Save(..))) { w.tick.stop(); stop = None; }
+        if let Some(n) = stop { let w = self.work.remove(n); w.tick.stop(); self.say(format!("{} canceled. Nothing was changed.", w.what)); }
         if !self.toasts.is_empty() { self.ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
     }
 }
@@ -2455,6 +2620,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
     }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        // Don't leave pages of someone's document lying about.
+        let now = std::fs::metadata(Self::shared()).and_then(|m| m.modified()).ok();
+        if self.copied_mine && now == self.copied_at { let _ = std::fs::remove_dir_all(Self::shared().parent().unwrap()); }
+    }
 }
 impl App {
     /// What the page view asked for
@@ -2469,6 +2639,7 @@ impl App {
                 }
                 Act::Words(page, index, b) => self.modal = Some(Modal::Words { page, index, b }),
                 Act::Pages(j) => self.page_job(j),
+                Act::Files(f, at) => self.insert_files(&f, at),
                 Act::Certify(s) => self.certify(s),
                 Act::Say(s) => self.say(s),
                 Act::Fail(s) => self.fail(s),
@@ -2496,7 +2667,11 @@ impl App {
         if self.modal.is_none() { self.take_drop(now); }
         self.carry_step();
         if let Some(d) = self.doc() { d.thumb_area = None; }
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.saving(None) {
+            // Finish writing first, then close.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quitting = true;
+        } else if ctx.input(|i| i.viewport().close_requested()) {
             self.docs.iter_mut().for_each(|d| d.settle());
             if self.docs.iter().any(|d| d.dirty || d.typing.is_some() || !d.redactions.is_empty()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2529,8 +2704,10 @@ impl App {
             if self.panel.is_none() { self.split_ui(ctx); }
             let roomy = (self.panel.is_none() && self.split.is_none()) || ctx.screen_rect().width() > 1000.;
             let mut name = self.cfg.author.clone();
+            if ctx.input(|i| i.focused) { self.fetch_copied(); }
+            let tag = self.copied_tag.clone();
             let ready = self.copied.as_ref().map(|c| c.1).unwrap_or(0);
-            if let Some(d) = self.doc() { d.pasteable = ready; }
+            if let Some(d) = self.doc() { d.pasteable = ready; d.paste_tag = tag; }
             let mut acts = vec![];
             let dark = self.dark;
             let a = self.active;

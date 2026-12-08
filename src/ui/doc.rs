@@ -104,10 +104,37 @@ pub enum Act {
     /// Page, number when it exists already, area, what it points at, words
     Words(usize, Option<usize>, Box<TextBox>),
     Pages(PageJob),
+    /// Files pasted from a file manager, to go in before this page
+    Files(Vec<std::path::PathBuf>, usize),
     /// Open a video, sound or 3D file in the computer's own player
     Play(String, Vec<u8>),
     Certify(crate::cert::Spot),
     Done,
+}
+/// What a file manager puts on the clipboard: a path or file:// address on each line
+pub fn pasted_files(t: &str) -> Option<Vec<std::path::PathBuf>> {
+    let mut out = vec![];
+    for l in t.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "copy") {
+        let p = match l.strip_prefix("file://") {
+            Some(u) => {
+                let (b, mut v, mut i) = (u.as_bytes(), vec![], 0);
+                while i < b.len() {
+                    match u.get(i + 1..i + 3).filter(|_| b[i] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                        Some(c) => { v.push(c); i += 3; }
+                        None => { v.push(b[i]); i += 1; }
+                    }
+                }
+                let s = String::from_utf8(v).ok()?;
+                std::path::PathBuf::from(if cfg!(windows) { s.trim_start_matches('/') } else { &s })
+            }
+            None => l.trim_matches('"').into(),
+        };
+        let e = p.extension()?.to_string_lossy().to_lowercase();
+        let known = e == "pdf" || crate::tools::OFFICE_EXT.contains(&e.as_str()) || crate::tools::IMG_EXT.contains(&e.as_str());
+        if !known || !p.is_absolute() || !p.is_file() { return None; }
+        out.push(p);
+    }
+    (!out.is_empty()).then_some(out)
 }
 /// From the thumbnails' right-click menu, for the picked pages
 #[derive(Clone, Copy, PartialEq)]
@@ -122,6 +149,8 @@ pub enum PageJob {
     /// Left to right, or top to bottom
     Flip(bool),
     Print,
+    /// Into a PDF of their own
+    Save,
 }
 
 #[derive(Clone)]
@@ -278,6 +307,8 @@ pub struct DocView {
     led: (usize, f64),
     /// How many copied pages are waiting to be pasted
     pub pasteable: usize,
+    /// The words put on the clipboard along with those pages
+    pub paste_tag: String,
     /// Number of pages from another PDF being dragged in
     pub guests: usize,
     pub ghost: Option<Ghost>,
@@ -326,7 +357,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            paste_tag: String::new(), picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, thumb: 128., answers: Default::default(), press: None, said: vec![], top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -493,14 +524,17 @@ impl DocView {
     }
     /// Bytes ready for disk, password re-applied.
     pub fn bytes(&mut self) -> Result<Vec<u8>> {
+        self.pack()(&|_| {})
+    }
+    /// The same work, to do on another thread
+    pub fn pack(&mut self) -> impl FnOnce(&dyn Fn(f64)) -> Result<Vec<u8>> + Send + 'static {
         self.settle();
-        let mut v = (*self.cur).clone();
-        if self.purge {
-            v = surgery::purge_deleted(&v)?;
-        }
-        match &self.password {
-            Some(p) if !self.read_only => surgery::encrypt(&v, p),
-            _ => Ok(v),
+        let (cur, purge, lock) = (self.cur.clone(), self.purge, self.password.clone().filter(|_| !self.read_only));
+        move |step| {
+            let mut v = if purge { surgery::purge_deleted(&cur)? } else { (*cur).clone() };
+            step(0.5);
+            if let Some(p) = lock { v = surgery::encrypt(&v, &p)?; }
+            Ok(v)
         }
     }
     pub fn apply_redactions(&mut self) -> Result<()> {
@@ -1754,6 +1788,7 @@ impl DocView {
                                 b(ui, "Flip top to bottom".into(), "", PageJob::Flip(false));
                                 ui.separator();
                             }
+                            if !self.read_only { b(ui, format!("Save {} as a new PDF…", s(n)), "", PageJob::Save); }
                             b(ui, format!("Print {}", s(n)), "", PageJob::Print);
                         });
                         if resp.clicked() {
@@ -1790,9 +1825,18 @@ impl DocView {
                 Event::Key { key: Key::D, pressed: true, modifiers, .. } if modifiers.command => Some(PageJob::Duplicate),
                 Event::Copy => Some(PageJob::Copy),
                 Event::Cut => Some(PageJob::Cut),
-                Event::Paste(_) if ready => Some(paste),
+                Event::Paste(t) if ready && pasted_files(t).is_none() => Some(paste),
                 _ => None,
             })));
+        }
+        // Copied pages and files can be pasted without picking a thumbnail first.
+        if menu.is_none() && free && !self.read_only {
+            let at = self.target_pages().last().map_or(0, |p| p + 1);
+            match ui.input(|x| x.events.iter().find_map(|e| match e { Event::Paste(t) => Some(t.clone()), _ => None })) {
+                Some(t) if self.pasteable > 0 && t.trim() == self.paste_tag => menu = Some(PageJob::Paste(at)),
+                Some(t) => if let Some(f) = pasted_files(&t) { out.push(Act::Files(f, at)); },
+                None => {}
+            }
         }
         if let Some(j) = menu {
             out.push(Act::Pages(j));

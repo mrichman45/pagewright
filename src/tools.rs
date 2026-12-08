@@ -168,6 +168,8 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "pdf2json", name: "PDF to JSON", about: "Text and details as data", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "zip", name: "Files to ZIP", about: "Pack them together", group: 3, takes: Takes::Any, opts: &[] },
     Tool { id: "sanitize", name: "Remove hidden data", about: "Scripts, files, layers", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("comments", "Comments", &[("keep", "Keep"), ("remove", "Remove too")])] },
+    Tool { id: "unheader", name: "Remove header and footer", about: "Made by any program", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("which", "Remove", &[("both", "Headers and footers"), ("top", "Headers"), ("bottom", "Footers")])] },
     Tool { id: "uncomment", name: "Remove comments", about: "All of them at once", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "ocrwords", name: "", about: "", group: 9, takes: Takes::EachPdf, opts: &[Opt::Text("lang", "", "eng", "")] },
 ];
@@ -246,12 +248,33 @@ pub fn fresh(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..).map(|k| dir.join(if k == 1 { format!("{stem}{dot}") } else { format!("{stem} ({k}){dot}") })).find(|p| !p.exists()).unwrap()
 }
 /// Write to a temporary file first so a failure cannot leave a half-written PDF behind.
+pub const CANCELED: &str = "canceled";
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_steps(path, data, &mut |_| true)
+}
+/// The same, telling `step` how far it is. When that answers false, the old file stays as it was.
+pub fn write_steps(path: &Path, data: &[u8], step: &mut dyn FnMut(f64) -> bool) -> Result<()> {
+    use std::io::Write;
     // Follow symlinks so saving does not replace the link itself.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.{}.part", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let r = std::fs::write(&tmp, data).and_then(|_| {
+    let tmp = dir.join(format!(".{}.{}-{:04x}.part", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id(), rand::random::<u16>()));
+    let mut stopped = false;
+    let r = std::fs::File::create(&tmp).and_then(|mut f| {
+        for (n, c) in data.chunks(1 << 20).enumerate() {
+            if !step((n << 20) as f64 / data.len() as f64) {
+                stopped = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            f.write_all(c)?;
+        }
+        // Really on the disk before it takes the old file's place. Some network drives can't say.
+        let _ = f.sync_all();
+        drop(f);
+        if !step(1.) {
+            stopped = true;
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         if let Ok(m) = std::fs::metadata(&path) {
             let _ = std::fs::set_permissions(&tmp, m.permissions());
         }
@@ -260,6 +283,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    if stopped { bail!(CANCELED); }
     r.with_context(|| format!("Could not save {}", path.display()))
 }
 
@@ -325,7 +349,7 @@ pub fn missing(id: &str) -> Option<&'static str> {
     match id {
         "webview" if qpdf().is_none() => Some(if cfg!(windows) { "This needs the free qpdf program. In a terminal: winget install QPDF.QPDF" } else { "This needs qpdf. On CachyOS or Arch: sudo pacman -S qpdf" }),
         "ocr" | "ocrwords" if tesseract().is_none() => Some(if cfg!(windows) { "OCR needs the free Tesseract program. In a terminal: winget install UB-Mannheim.TesseractOCR" } else { "OCR needs Tesseract. On CachyOS or Arch: sudo pacman -S tesseract tesseract-data-eng" }),
-        "office2pdf" if libreoffice().is_none() => Some(if cfg!(windows) { "This needs LibreOffice. In a terminal: winget install TheDocumentFoundation.LibreOffice" } else { "This needs LibreOffice. On CachyOS or Arch: sudo pacman -S libreoffice-fresh" }),
+        "libre" if libreoffice().is_none() => Some(if cfg!(windows) { "Or install LibreOffice. In a terminal: winget install TheDocumentFoundation.LibreOffice" } else { "Or install LibreOffice. On CachyOS or Arch: sudo pacman -S libreoffice-fresh" }),
         "pdfx" | "inks" | "outlines" if ghostscript().is_none() => Some(if cfg!(windows) { "This needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "This needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
         "pdfa" if ghostscript().is_none() => Some(if cfg!(windows) { "PDF/A needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "PDF/A needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),
         "scan" if !cfg!(windows) && locate(&["scanimage"], &[]).is_none() => Some("Scanning needs SANE. On CachyOS or Arch: sudo pacman -S sane sane-airscan"),
@@ -341,7 +365,62 @@ pub enum Event {
     Hit(PathBuf, usize, String),
 }
 
+/// A picture as a page of its own size
+pub fn picture_page(f: &Path) -> Result<Pdf> {
+    let (img, jpg) = load_image(f)?;
+    let z = 0.75f64.min(1000. / img.width().max(img.height()) as f64);
+    let (w, h) = (img.width() as f64 * z, img.height() as f64 * z);
+    let d = Pdf::new()?;
+    d.insert_blank(0, w, h)?;
+    d.add_image_new_page(0, &img, jpg.as_deref(), &Rect::new(0., 0., w, h))?;
+    d.close_pages();
+    Ok(d)
+}
+/// For the editor: the first file with the others put in before page `at`.
+fn insert(files: &[PathBuf], at: usize, out: &Path, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    let (base, new) = files.split_first().ok_or_else(|| anyhow!("Add a file first."))?;
+    let ext = |f: &Path| f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    // A document to convert takes far longer than its size suggests.
+    let cost = |f: &PathBuf| std::fs::metadata(f).map(|m| m.len() as f64 / 1e6).unwrap_or(0.) + if OFFICE_EXT.contains(&ext(f).as_str()) { 30. } else { 1. };
+    let total = cost(base) * 2. + new.iter().map(cost).sum::<f64>();
+    let mut done = 0.;
+    emit(Event::Progress(0., "Getting ready".into()));
+    let mut doc = lopdf::Document::load_mem(&Pdf::open_rw(base, None)?.save()?)?;
+    done += cost(base);
+    let start = at.min(doc.get_pages().len());
+    let mut n = 0;
+    for f in new {
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let e = ext(f);
+        let office = OFFICE_EXT.contains(&e.as_str());
+        emit(Event::Progress(done / total, format!("{} {name}", if office { "Converting" } else { "Inserting" })));
+        let t = Scratch::new()?;
+        let src = if IMG_EXT.contains(&e.as_str()) { picture_page(f)? } else {
+            let p = if office { crate::tools::office(f, &t.0)? } else { f.clone() };
+            Pdf::open_rw(&p, None).map_err(|x| anyhow!("{name}: {}{}", crate::cli::explain(&x), if x.to_string() == ERR_PASSWORD { " Use Unlock PDF first." } else { "" }))?
+        };
+        let count = src.page_count();
+        crate::merge::graft_pages(&mut doc, lopdf::Document::load_mem(&src.save()?)?, start + n, None)?;
+        n += count;
+        done += cost(f);
+    }
+    emit(Event::Progress(done / total, "Finishing".into()));
+    doc.prune_objects();
+    let mut v = vec![];
+    doc.save_to(&mut v)?;
+    std::fs::create_dir_all(out)?;
+    let p = out.join("inserted.pdf");
+    std::fs::write(&p, v)?;
+    emit(Event::Output(p));
+    emit(Event::Note(n.to_string()));
+    if new.iter().any(|f| own_word(f)) { emit(Event::Note(OWN_WORD.into())); }
+    Ok(())
+}
+
 pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String, String>, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    if id == "insert" {
+        return insert(inputs, o.get("at").and_then(|a| a.parse().ok()).unwrap_or(usize::MAX), out.unwrap_or(Path::new(".")), emit);
+    }
     let tool = find(id).ok_or_else(|| anyhow!("There is no tool called “{id}”."))?;
     let mut opts = defaults(tool);
     opts.extend(o.clone());
@@ -385,7 +464,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         bail!("Add a file first.");
     }
     // Some kinds of file don't need LibreOffice.
-    if let Some(m) = missing(id).filter(|_| id != "office2pdf") {
+    if let Some(m) = missing(id) {
         bail!(m);
     }
     let dir_for = |p: &Path| out.map(Path::to_path_buf).unwrap_or_else(|| p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf());
@@ -856,6 +935,20 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     notes.push("Searchable text behind scans and cropped-off margins are kept. Pages to pictures removes those too.".into());
                     done.push((format!("{name} cleaned"), "pdf", v));
                 }
+                "unheader" => {
+                    let which = get("which").to_string();
+                    let only: Option<Vec<(bool, String)>> = o.get("only").and_then(|s| serde_json::from_str(s).ok());
+                    let mut ours = false;
+                    if only.is_none() && which == "both" {
+                        for k in ["header", "number"] { if d.remove_layer(k)? { remember_layer(&mut d, k, None)?; ours = true; } }
+                    }
+                    let (n, left) = d.strip_margins(&|top, key| (which == "both" || top == (which == "top")) && only.as_ref().is_none_or(|o| key == " " || o.iter().any(|x| x.0 == top && x.1 == key)), &mut step)?;
+                    if left > 0 { notes.push(format!("{left} page{} could not be changed without altering the rest of the page, so {} left as before.", if left == 1 { "" } else { "s" }, if left == 1 { "it was" } else { "they were" })); }
+                    if n == 0 && !ours { if left == 0 { notes.push(format!("{name} has no header or footer that repeats from page to page.")); } } else {
+                        if n > 0 { notes.push(format!("Removed from {n} page{}.", if n == 1 { "" } else { "s" })); }
+                        done.push((format!("{name} no header"), "pdf", d.save()?));
+                    }
+                }
                 "uncomment" => {
                     let mut k = 0;
                     d.restructure(|x| { k = crate::more::uncomment(x)?; x.prune_objects(); Ok(()) })?;
@@ -1007,15 +1100,21 @@ fn file_name(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
     t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>().trim_matches(['.', ' ']).to_string()
 }
+/// Will Pagewright lay this out itself, because LibreOffice isn't installed?
+pub fn own_word(f: &Path) -> bool {
+    libreoffice().is_none() && crate::import::own(f)
+}
+pub const OWN_WORD: &str = "Laid out by Pagewright itself, so check that the pages look right.";
 pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
     match crate::import::special(f, dir)? {
         Some(p) => Ok(p),
+        None if own_word(f) => crate::import::by_itself(f, dir),
         None => libre(f, dir, false),
     }
 }
 /// `web`: a page of HTML, laid out like a document
 pub fn libre(f: &Path, dir: &Path, web: bool) -> Result<PathBuf> {
-    let Some(exe) = libreoffice() else { bail!(missing("office2pdf").unwrap()) };
+    let Some(exe) = libreoffice() else { bail!("Pagewright can’t lay out {} by itself. Save it as a newer kind such as .docx, .xlsx or .pptx, or as PDF. {}", f.file_name().unwrap_or_default().to_string_lossy(), missing("libre").unwrap()) };
     let prof = dir.join("profile").to_string_lossy().replace('\\', "/");
     let slash = if prof.starts_with('/') { "" } else { "/" };
     let r = quiet(Command::new(exe).arg(format!("-env:UserInstallation=file://{slash}{}", prof.replace(' ', "%20"))).args(["--headless", if web { "--writer" } else { "--norestore" }, "--convert-to", if web { "pdf:writer_web_pdf_Export" } else { "pdf" }, "--outdir"]).arg(dir).arg(std::path::absolute(f)?)).output()?;

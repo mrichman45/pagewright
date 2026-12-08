@@ -149,6 +149,182 @@ fn ext(p: &Path) -> String {
 fn helper(names: &[&str], windows: &[&str], linux: &str, win: &str) -> Result<PathBuf> {
     locate(names, windows).ok_or_else(|| anyhow!("{}", if cfg!(windows) { win } else { linux }))
 }
+/// A Word file without LibreOffice
+pub fn word(f: &Path, dir: &Path) -> Result<PathBuf> {
+    use std::io::Write;
+    let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let raw = std::fs::read(f).with_context(|| f.display().to_string())?;
+    if raw.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) { bail!("{name} is locked with a password, or is an old Word file under a new name. Open it in Word and save it again without a password."); }
+    let bad = || anyhow!("{name} is damaged, or is not a Word file.");
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&raw)).map_err(|_| bad())?;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    let mut total = 0u64;
+    for k in 0..z.len() {
+        let mut e = z.by_index(k).map_err(|_| bad())?;
+        let n = e.name().to_string();
+        let mut v = vec![];
+        (&mut e).take((1 << 30) - total + 1).read_to_end(&mut v).map_err(|_| bad())?;
+        total += v.len() as u64;
+        if total > 1 << 30 { bail!("{name} unpacks to more than 1 GB, which is too much."); }
+        // Symbol and Wingdings only come with Windows: use ordinary characters for bullets and check boxes.
+        if !cfg!(windows) && n.starts_with("word/") && n.ends_with(".xml") { if let Ok(s) = std::str::from_utf8(&v) { v = plain_symbols(s).into_bytes(); } }
+        out.start_file(n, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
+        out.write_all(&v)?;
+    }
+    let docx = out.finish()?.into_inner();
+    lay_out(&docx, &name, dir)
+}
+fn fonts() -> impl Iterator<Item = Vec<u8>> {
+    crate::engine::FONT_DATA.iter().chain(&crate::fonts::CARLITO).map(|d| d.to_vec())
+}
+/// Nothing in someone's file may take the whole program down.
+fn guard<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow!("it uses something Pagewright can’t lay out"))).map_err(|e| anyhow!("{name} could not be converted: {e}"))
+}
+fn lay_out(docx: &[u8], name: &str, dir: &Path) -> Result<PathBuf> {
+    let o = fonts().fold(docxide_pdf::ConvertOptions::new().font_cache(false), |o, d| o.font(d));
+    let made = dir.join("made.pdf");
+    std::fs::write(&made, guard(name, || docxide_pdf::convert(docx, &o).map(|c| c.pdf).map_err(|e| anyhow!("{e}")))?)?;
+    Ok(made)
+}
+const WORD: &[&str] = &["docx", "docm", "dotx", "dotm"];
+const OFFICE: &[&str] = &["xlsx", "xlsm", "xltx", "pptx", "pptm", "ppsx"];
+const SHEETS: &[&str] = &["xls", "xlsb", "ods"];
+const PAGES: &[&str] = &["html", "htm", "txt", "csv", "tsv", "rtf", "epub"];
+/// Kinds of file that need no other program
+pub fn own(f: &Path) -> bool {
+    [WORD, OFFICE, SHEETS, PAGES].iter().any(|l| l.contains(&ext(f).as_str()))
+}
+fn words(d: Vec<u8>) -> String {
+    if d.starts_with(&[0xff, 0xfe]) || d.starts_with(&[0xfe, 0xff]) {
+        let big = d[0] == 0xfe;
+        return String::from_utf16_lossy(&d[2..].chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect::<Vec<_>>());
+    }
+    String::from_utf8(d).unwrap_or_else(|e| e.into_bytes().iter().map(|b| crate::structure::WIN_EXTRA.iter().find(|x| x.1 == *b).map_or(*b as char, |x| x.0)).collect())
+}
+pub fn by_itself(f: &Path, dir: &Path) -> Result<PathBuf> {
+    let e = ext(f);
+    let e = e.as_str();
+    if WORD.contains(&e) { return word(f, dir); }
+    let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let raw = std::fs::read(f).with_context(|| f.display().to_string())?;
+    if OFFICE.contains(&e) {
+        if raw.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) { bail!("{name} is locked with a password. Open it in Office and save it again without one."); }
+        let (kind, sheet) = if e.starts_with('x') { (office2pdf::config::Format::Xlsx, true) } else { (office2pdf::config::Format::Pptx, false) };
+        let o = office2pdf::config::ConvertOptions { xlsx_ui_script: office2pdf::config::XlsxUiScript::Latin, font_bytes: fonts().collect(), ..Default::default() };
+        let v = guard(&name, || office2pdf::convert_bytes(&raw, kind, &o).map(|r| r.pdf).map_err(|e| anyhow!("{e}")))?;
+        // Formulas that were never worked out have no result to show.
+        if sheet && unsolved(&raw) { bail!("{name} has formulas without saved results, so numbers would be missing. Open it in Excel, save it, and try again."); }
+        let made = dir.join("made.pdf");
+        std::fs::write(&made, v)?;
+        return Ok(made);
+    }
+    let mut turned = false;
+    let html = match e {
+        "txt" => format!("<pre>{}</pre>", crate::html::esc(&words(raw))),
+        "csv" | "tsv" => {
+            let t = words(raw);
+            let first = t.lines().next().unwrap_or("");
+            let sep = if e == "tsv" { '\t' } else { [',', ';', '\t'].into_iter().max_by_key(|s| (first.matches(*s).count(), *s == ',')).unwrap() };
+            let rows = crate::html::csv(&t, sep);
+            turned = rows.iter().any(|r| r.len() > 6);
+            crate::html::sheet(None, &rows)
+        }
+        "rtf" => crate::html::rtf(&raw),
+        "epub" => book(f)?,
+        "xls" | "xlsb" | "ods" => guard(&name, || {
+            use calamine::{Data, Reader};
+            let mut w = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(raw)).map_err(|e| anyhow!("{e}"))?;
+            let names = w.sheet_names().to_vec();
+            let mut out = String::new();
+            for n in &names {
+                let r = w.worksheet_range(n).map_err(|e| anyhow!("{e}"))?;
+                let rows: Vec<Vec<String>> = r.rows().map(|r| r.iter().map(|c| match c {
+                    Data::Float(x) => { let t = format!("{x:.10}"); t.trim_end_matches('0').trim_end_matches('.').to_string() }
+                    Data::DateTime(d) => { let (y, m, d, h, n, _, _) = d.to_ymd_hms_milli(); if (h, n) == (0, 0) { format!("{y}-{m:02}-{d:02}") } else { format!("{y}-{m:02}-{d:02} {h:02}:{n:02}") } },
+                    c => c.to_string(),
+                }).collect()).collect();
+                if rows.is_empty() { continue; }
+                turned |= rows[0].len() > 6;
+                if !out.is_empty() { out.push_str("<div style=\"page-break-before:always\"></div>"); }
+                out.push_str(&crate::html::sheet((names.len() > 1).then_some(n), &rows));
+            }
+            Ok(out)
+        })?,
+        _ => offline(&words(raw)),
+    };
+    lay_out(&crate::html::docx(&html, turned)?, &name, dir)
+}
+fn unsolved(raw: &[u8]) -> bool {
+    let Ok(mut z) = zip::ZipArchive::new(std::io::Cursor::new(raw)) else { return false };
+    let re = regex_lite::Regex::new(r"</f>\s*(<v\s*/>|<v></v>)?\s*</c>").unwrap();
+    let some = regex_lite::Regex::new(r"</f>\s*<v>[^<]").unwrap();
+    (0..z.len()).any(|k| {
+        let Ok(e) = z.by_index(k) else { return false };
+        if !e.name().starts_with("xl/worksheets/") { return false; }
+        let mut s = String::new();
+        e.take(200 << 20).read_to_string(&mut s).is_ok() && s.contains("</f>") && re.is_match(&s) && !some.is_match(&s)
+    })
+}
+/// An e-book's chapters in reading order, pictures included
+fn book(f: &Path) -> Result<String> {
+    let files: std::collections::HashMap<String, Vec<u8>> = unzip(f)?.into_iter().collect();
+    if files.contains_key("META-INF/encryption.xml") && files.contains_key("META-INF/rights.xml") { bail!("{} is copy-protected, so it can’t be converted.", f.display()); }
+    let re = |r: &str| regex_lite::Regex::new(r).unwrap();
+    let bad = || anyhow!("{} is not an e-book this app can read.", f.display());
+    let text = |n: &str| files.get(n).map(|d| String::from_utf8_lossy(d).into_owned());
+    let opf = re(r#"full-path\s*=\s*["']([^"']+)"#).captures(&text("META-INF/container.xml").ok_or_else(bad)?).ok_or_else(bad)?[1].to_string();
+    let main = text(&opf).ok_or_else(bad)?;
+    let join = |base: &str, rel: &str| {
+        let mut v: Vec<&str> = base.rsplit_once('/').map(|b| b.0.split('/').collect()).unwrap_or_default();
+        for p in rel.split('#').next().unwrap_or("").split('/') { match p { ".." => { v.pop(); } "." | "" => {} p => v.push(p) } }
+        v.join("/").replace("%20", " ")
+    };
+    let get = |t: &str, k: &str| re(&format!(r#"\b{k}\s*=\s*["']([^"']*)"#)).captures(t).map(|c| c[1].to_string()).unwrap_or_default();
+    let items: std::collections::HashMap<String, String> = re(r"<(?:\w+:)?item\b[^>]*>").find_iter(&main).map(|m| (get(m.as_str(), "id"), join(&opf, &get(m.as_str(), "href")))).collect();
+    let mut out = String::new();
+    for m in re(r"<(?:\w+:)?itemref\b[^>]*>").find_iter(&main) {
+        let Some((path, t)) = items.get(&get(m.as_str(), "idref")).and_then(|p| Some((p, text(p)?))) else { continue };
+        let t = re(r#"(?is)<(?:img|image)\b[^>]*>"#).replace_all(&t, |c: &regex_lite::Captures| {
+            let src = Some(get(&c[0], "src")).filter(|s| !s.is_empty()).unwrap_or_else(|| get(&c[0], "xlink:href"));
+            files.get(&join(path, &src)).map(|d| format!("<img src=\"data:image/{};base64,{}\">", if d.starts_with(&[0xff, 0xd8]) { "jpeg" } else { "png" }, base64(d))).unwrap_or_default()
+        });
+        let body = re(r"(?is)<body\b[^>]*>(.*)</body>").captures(&t).map(|c| c[1].to_string()).unwrap_or_default();
+        if !out.is_empty() { out.push_str("<div style=\"page-break-before:always\"></div>"); }
+        out.push_str(&offline(&body));
+    }
+    if out.is_empty() { return Err(bad()); }
+    Ok(out)
+}
+pub fn plain_symbols(s: &str) -> String {
+    let re = |r: &str| regex_lite::Regex::new(r).unwrap();
+    let of = |font: &str, c: u32| Some(match (font, c & 0xff) {
+        ("Symbol", 0xb7) | ("Wingdings", 0x6c | 0x9f) => '•',
+        ("Wingdings", 0xa7) => '▪',
+        ("Wingdings", 0x6e) => '■',
+        ("Wingdings", 0xd8) => '➢',
+        ("Wingdings", 0xe0) => '→',
+        ("Wingdings", 0x6f | 0x71 | 0x72 | 0xa8) | ("Wingdings 2", 0xa3 | 0x2a) => '☐',
+        ("Wingdings", 0xfe) | ("Wingdings 2", 0x52) => '☑',
+        ("Wingdings", 0xfd | 0x78) | ("Wingdings 2", 0x54 | 0x51) => '☒',
+        ("Wingdings", 0xfc) | ("Wingdings 2", 0x50) => '✓',
+        ("Wingdings", 0xfb) | ("Wingdings 2", 0x4f) => '✗',
+        _ => return None,
+    });
+    let s = re(r#"<w:sym\b[^>]*/>"#).replace_all(s, |c: &regex_lite::Captures| {
+        let get = |k: &str| re(&format!(r#"w:{k}="([^"]*)""#)).captures(&c[0]).map(|m| m[1].to_string()).unwrap_or_default();
+        u32::from_str_radix(&get("char"), 16).ok().and_then(|n| of(&get("font"), n)).map_or(c[0].to_string(), |x| format!("<w:t>{x}</w:t>"))
+    }).into_owned();
+    re(r#"(?s)<w:lvl\b.*?</w:lvl>"#).replace_all(&s, |c: &regex_lite::Captures| {
+        let font = re(r#"w:ascii="(Symbol|Wingdings|Wingdings 2)""#).captures(&c[0]).map(|m| m[1].to_string()).unwrap_or_default();
+        let text = re(r#"<w:lvlText\b[^>]*w:val="([^"]*)""#).captures(&c[0]).map(|m| m[1].to_string()).unwrap_or_default();
+        let n = text.strip_prefix("&#x").and_then(|t| u32::from_str_radix(t.trim_end_matches(';'), 16).ok()).or_else(|| text.chars().next().filter(|_| text.chars().count() == 1).map(|c| c as u32));
+        match n.and_then(|n| of(&font, n)) {
+            Some(x) => c[0].replacen(&format!("w:val=\"{text}\""), &format!("w:val=\"{x}\""), 1).replace(&format!("=\"{font}\""), "=\"Arial\""),
+            None => c[0].to_string(),
+        }
+    }).into_owned()
+}
 /// Files LibreOffice can't read, or reads badly. None means: leave it to LibreOffice.
 pub fn special(f: &Path, dir: &Path) -> Result<Option<PathBuf>> {
     let e = ext(f);
@@ -228,6 +404,7 @@ pub fn special(f: &Path, dir: &Path) -> Result<Option<PathBuf>> {
         }
         _ => return Ok(None),
     };
+    if tools::libreoffice().is_none() { return lay_out(&crate::html::docx(&offline(&html), false)?, &stem, dir).map(Some); }
     let h = dir.join("made.html");
     std::fs::write(&h, offline(&html))?;
     tools::libre(&h, dir, true).map(Some)
