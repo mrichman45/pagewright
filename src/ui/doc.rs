@@ -482,6 +482,14 @@ impl DocView {
     }
     /// Run an edit as one undoable step. If it fails halfway, the document is put back.
     pub fn op<T>(&mut self, page: Option<usize>, f: impl FnOnce(&mut Pdf) -> Result<T>) -> Result<T> {
+        self.run(page, false, f)
+    }
+    /// For changes that end by swapping in a rewritten file: those bytes are the result, so it
+    /// doesn't have to be written once more, which takes a while for long documents.
+    pub fn rewrite<T>(&mut self, page: Option<usize>, f: impl FnOnce(&mut Pdf) -> Result<T>) -> Result<T> {
+        self.run(page, true, f)
+    }
+    fn run<T>(&mut self, page: Option<usize>, whole: bool, f: impl FnOnce(&mut Pdf) -> Result<T>) -> Result<T> {
         if self.read_only {
             anyhow::bail!(ERR_RESTRICTED);
         }
@@ -489,10 +497,10 @@ impl DocView {
         self.settle();
         self.calc = None;
         let marks = self.outline.len();
-        let r = f(&mut self.pdf).and_then(|t| Ok((t, self.pdf.save()?)));
+        let r = f(&mut self.pdf).and_then(|t| Ok((t, if whole { self.pdf.raw().clone() } else { Arc::new(self.pdf.save()?) })));
         match r {
             Ok((t, v)) => {
-                self.push(Arc::new(v));
+                self.push(v);
                 self.refresh(page);
                 if page.is_none() || marks != 0 {
                     self.outline = self.pdf.outline();
@@ -593,6 +601,13 @@ impl DocView {
             anyhow::bail!("Apply or clear your redaction marks before rearranging pages.");
         }
         self.op(None, f)
+    }
+    /// The same, for `rewrite`
+    pub fn pages_rewrite(&mut self, f: impl FnOnce(&mut Pdf) -> Result<()>) -> Result<()> {
+        if !self.redactions.is_empty() {
+            anyhow::bail!("Apply or clear your redaction marks before rearranging pages.");
+        }
+        self.rewrite(None, f)
     }
     pub fn target_pages(&self) -> Vec<usize> {
         if self.picked.is_empty() { vec![self.page] } else { self.picked.iter().copied().collect() }
@@ -715,8 +730,8 @@ impl DocView {
     }
     pub fn delete_selected(&mut self) -> Result<()> {
         match self.sel.take() {
-            Some(Sel::Shape(p, o, r)) => self.op(Some(p), |d| d.delete_shape(p, o, &r)),
-            Some(Sel::Item(p, i)) => self.op(Some(p), |d| d.delete_item(p, &i)),
+            Some(Sel::Shape(p, o, r)) => self.rewrite(Some(p), |d| d.delete_shape(p, o, &r)),
+            Some(Sel::Item(p, i)) => self.rewrite(Some(p), |d| d.delete_item(p, &i)),
             Some(Sel::Annot(p, a)) if a.subtype == AN_WIDGET => {
                 self.op(Some(p), |d| d.delete_annot(p, a.index))?;
                 self.purge = true;
@@ -733,7 +748,7 @@ impl DocView {
                 return Ok(None);
             }
             if t.buf.trim().is_empty() {
-                return self.op(Some(t.page), |d| d.delete_item(t.page, &q.as_item())).map(|_| None);
+                return self.rewrite(Some(t.page), |d| d.delete_item(t.page, &q.as_item())).map(|_| None);
             }
             let push = self.push_down;
             let mut stuck = false;
@@ -766,7 +781,7 @@ impl DocView {
                 if *text == t.buf && *style == t.style {
                     return Ok(None);
                 }
-                let sub = self.op(Some(t.page), |d| d.edit_text(t.page, it, &t.buf, &t.style))?;
+                let sub = self.rewrite(Some(t.page), |d| d.edit_text(t.page, it, &t.buf, &t.style))?;
                 Ok(sub.then(|| "The original font doesn’t include some of those letters, so a similar font was used.".into()))
             }
             None if t.buf.trim().is_empty() => Ok(None),
@@ -932,11 +947,23 @@ impl DocView {
             let paint = ui.painter_at(ui.clip_rect());
             for i in first..last {
                 let r = place(i, &self.sizes);
-                paint.rect_filled(r.expand(1.).translate(vec2(0., 1.)), 1., Color32::from_black_alpha(40));
-                let [a, b, c] = self.paper.tint([255; 3]);
-                paint.rect_filled(r, 0., Color32::from_rgb(a, b, c));
+                // The page's shadow: only its edges show.
+                for e in [[r.min.x - 1., r.min.y, r.min.x, r.max.y + 2.], [r.max.x, r.min.y, r.max.x + 1., r.max.y + 2.], [r.min.x, r.max.y, r.max.x, r.max.y + 2.]] {
+                    paint.rect_filled(egui::Rect::from_min_max(pos2(e[0], e[1]), pos2(e[2], e[3])), 0., Color32::from_black_alpha(40));
+                }
+                let px = ui.ctx().pixels_per_point();
+                // Sharpest and quickest when each pixel of the picture lands on one of the screen.
+                let exact = self.tex.get(&i).filter(|t| (t.scale - (k * px) as f64).abs() < 1e-3).map(|t| t.t.size_vec2() / px).filter(|s| (*s - r.size()).length() * px < 2.);
+                let spot = match exact {
+                    Some(s) => egui::Rect::from_min_size(pos2((r.min.x * px).round() / px, (r.min.y * px).round() / px), s),
+                    None => r,
+                };
+                if exact.is_none() {
+                    let [a, b, c] = self.paper.tint([255; 3]);
+                    paint.rect_filled(r, 0., Color32::from_rgb(a, b, c));
+                }
                 if let Some(t) = self.tex.get(&i) {
-                    paint.image(t.t.id(), r, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                    paint.image(t.t.id(), spot, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
                 }
                 if let Some(g) = self.ghost.as_mut().filter(|g| !g.behind) {
                     let want = (k as f64 * ppp).min(4000. / self.sizes[i].0.max(self.sizes[i].1));
@@ -1241,7 +1268,7 @@ impl DocView {
                             }
                             Mode::PicCrop => {
                                 if let Some((p, it)) = self.pic.take().filter(|x| x.0 == pg) {
-                                    let done = self.op(Some(p), |d| d.crop_item(p, &it, &r));
+                                    let done = self.rewrite(Some(p), |d| d.crop_item(p, &it, &r));
                                     report(out, done);
                                     self.sel = self.get_items(p).iter().find(|x| x.objs == it.objs).cloned().map(|x| Sel::Item(p, x));
                                 }
@@ -1488,7 +1515,7 @@ impl DocView {
     }
     pub fn paint_selected(&mut self, color: Rgb, width: Option<f64>) -> Option<Result<()>> {
         let Some(Sel::Shape(p, o, r)) = self.sel.clone() else { return None };
-        let x = self.op(Some(p), |d| d.paint_shape(p, o, &r, color, width));
+        let x = self.rewrite(Some(p), |d| d.paint_shape(p, o, &r, color, width));
         self.sel = Some(Sel::Shape(p, o, r));
         Some(x)
     }
@@ -1559,8 +1586,8 @@ impl DocView {
         let Some(s) = self.sel.clone() else { return };
         let (p, to) = (s.page(), f(&s.rect()));
         let r = match &s {
-            Sel::Shape(_, o, r) => self.op(Some(p), |d| d.place_shape(p, *o, r, &to)),
-            Sel::Item(_, i) => self.op(Some(p), |d| d.place_item(p, i, &to)),
+            Sel::Shape(_, o, r) => self.rewrite(Some(p), |d| d.place_shape(p, *o, r, &to)),
+            Sel::Item(_, i) => self.rewrite(Some(p), |d| d.place_item(p, i, &to)),
             Sel::Annot(_, a) => self.op(Some(p), |d| d.place_annot(p, a.index, &to)),
         };
         match r {

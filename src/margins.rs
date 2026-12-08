@@ -30,6 +30,8 @@ struct Bit {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     pub top: bool,
+    /// Labeled as header or footer by the program that made it
+    pub marked: bool,
     pub key: String,
     /// How it reads on one page
     pub text: Option<String>,
@@ -193,18 +195,22 @@ impl Pdf {
                 }
             }
             let style = self.items(b.page).ok().and_then(|v| v.into_iter().find_map(|x| match x.kind { ItemKind::Text { style: s, .. } if b.area.grow(1.).contains(pt((x.rect.x0 + x.rect.x1) / 2., (x.rect.y0 + x.rect.y1) / 2.)) => Some((crate::fonts::name(s.family).to_string(), s.size, s.color, s.bold, s.italic)), _ => None }));
-            Found { top: b.top, key: b.key.clone(), text: b.text.clone(), pages: g.len(), side, code, first, style }
+            Found { top: b.top, marked: g.iter().any(|b| b.marked), key: b.key.clone(), text: b.text.clone(), pages: g.len(), side, code, first, style }
         }).collect())
     }
     /// Take them off. `want` says which, by top or bottom and key. Returns how many pages changed,
     /// and how many had to be left alone.
-    pub fn strip_margins(&mut self, want: &dyn Fn(bool, &str) -> bool, step: &mut dyn FnMut(f64)) -> Result<(usize, usize)> {
+    /// `sure`: where the file labels its headers, trust that and leave other repeated text alone.
+    pub fn strip_margins(&mut self, sure: bool, want: &dyn Fn(bool, &str) -> bool, step: &mut dyn FnMut(f64)) -> Result<(usize, usize)> {
         let data = self.save()?;
         self.swap(data)?;
         let mut doc = lopdf::Document::load_mem(&self.data)?;
         let all: Vec<usize> = (0..self.page_count()).collect();
         let mut by: BTreeMap<usize, Vec<Bit>> = BTreeMap::new();
-        for b in self.margin_scan(&doc, &all, &mut |f| step(f * 0.4)) {
+        let found = self.margin_scan(&doc, &all, &mut |f| step(f * 0.4));
+        let labeled = sure && found.iter().any(|b| b.marked && b.key != " ");
+        for b in found {
+            if labeled && !b.marked { continue; }
             if want(b.top, &b.key) { by.entry(b.page).or_default().push(b); }
         }
         by.retain(|_, v| v.iter().any(|b| b.key != " "));

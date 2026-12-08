@@ -157,6 +157,7 @@ struct Form {
 }
 
 use crate::script;
+pub type Also<'a> = &'a mut dyn FnMut(&mut lopdf::Document) -> Result<()>;
 pub struct Pdf {
     doc: H,
     data: Arc<Vec<u8>>,
@@ -636,9 +637,9 @@ impl Pdf {
     }
     /// Draw on a scratch document, then lay the result onto page(s) without touching what is there.
     fn layered(&mut self, pages: &[usize], behind: bool, f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
-        self.layered_as(None, pages, behind, f)
+        self.layered_as(None, pages, behind, &mut |_| Ok(()), f)
     }
-    fn layered_as(&mut self, kind: Option<&str>, pages: &[usize], behind: bool, mut f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
+    fn layered_as(&mut self, kind: Option<&str>, pages: &[usize], behind: bool, also: Also, mut f: impl FnMut(&Pdf, &Pdf, usize, usize, &Mat) -> Result<()>) -> Result<()> {
         let layer = Pdf::new()?;
         for (k, i) in pages.iter().enumerate() {
             let (w, h) = self.page_size(*i);
@@ -651,6 +652,7 @@ impl Pdf {
         let mut doc = lopdf::Document::load_mem(&self.save()?)?;
         let pairs: Vec<(usize, usize)> = pages.iter().copied().zip(0..).collect();
         content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind, kind)?;
+        also(&mut doc)?;
         let mut v = vec![];
         doc.save_to(&mut v)?;
         self.swap(v)
@@ -694,18 +696,19 @@ impl Pdf {
     }
     /// One line of text per page, rotated and centred on a point; see `Label`.
     /// `kind` names the layer so that it can be taken off again.
-    pub fn add_labels(&mut self, labels: &[(usize, Label)], behind: bool, kind: Option<&str>) -> Result<()> {
+    /// `also` gets to change the file's structure in the same go.
+    pub fn add_labels(&mut self, labels: &[(usize, Label)], behind: bool, kind: Option<&str>, also: Also) -> Result<()> {
         for l in labels {
             check_chars(&l.1.text)?;
         }
         let pages: Vec<usize> = labels.iter().map(|l| l.0).collect();
         if labels.iter().all(|l| l.1.art.is_some()) {
-            return self.add_art(labels, behind, kind);
+            return self.add_art(labels, behind, kind, also);
         }
-        self.layered_as(kind, &pages, behind, |_, layer, k, _, inv| layer.draw_label(k, &labels[k].1, inv))
+        self.layered_as(kind, &pages, behind, also, |_, layer, k, _, inv| layer.draw_label(k, &labels[k].1, inv))
     }
     /// The same picture on many pages is stored once.
-    fn add_art(&mut self, labels: &[(usize, Label)], behind: bool, kind: Option<&str>) -> Result<()> {
+    fn add_art(&mut self, labels: &[(usize, Label)], behind: bool, kind: Option<&str>, also: Also) -> Result<()> {
         let layer = Pdf::new()?;
         let mut made: Vec<((i64, i64, [i64; 6]), usize)> = vec![];
         let mut pairs = vec![];
@@ -731,6 +734,7 @@ impl Pdf {
         }
         let mut doc = lopdf::Document::load_mem(&self.save()?)?;
         content::graft(&mut doc, lopdf::Document::load_mem(&layer.save()?)?, &pairs, behind, kind)?;
+        also(&mut doc)?;
         let mut v = vec![];
         doc.save_to(&mut v)?;
         self.swap(v)

@@ -147,10 +147,17 @@ pub struct Host {
     /// The window is allowed to go
     over: bool,
     asked: bool,
+    drawn: Instant,
 }
 impl Host {
     pub fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>) -> Result<Host, String> {
         let gl: Arc<glow::Context> = cc.gl.clone().ok_or("OpenGL is missing.")?;
+        // OpenGL without a graphics card redraws the whole window for every movement of the mouse.
+        // Our own drawing only touches what changed.
+        let card = unsafe { glow::HasContext::get_parameter_string(&*gl, glow::RENDERER) };
+        if std::env::var_os("PAGEWRIGHT_GL").is_none() && ["llvmpipe", "softpipe", "swrast", "SwiftShader", "Basic Render", "GDI Generic"].iter().any(|n| card.contains(n)) {
+            return Err(format!("No graphics card ({card})."));
+        }
         let canvas = Canvas { gl: egui_glow::Painter::new(gl, "", None, true).map_err(|e| e.to_string())?, prims: vec![], ppp: 1., todo: vec![] };
         let (outer, inner) = (cc.egui_ctx.clone(), egui::Context::default());
         let o = outer.clone();
@@ -160,12 +167,15 @@ impl Host {
         theme::apply(&outer, dark);
         outer.options_mut(|o| { o.zoom_with_keyboard = false; o.max_passes = 1.try_into().unwrap(); });
         let drops = Drops::new(&outer, cc);
-        Ok(Host { brain: Brain::new(inner, files, drops, dark, false), canvas: Arc::new(Mutex::new(Hand(canvas))), dark, over: false, asked: false })
+        Ok(Host { brain: Brain::new(inner, files, drops, dark, false), canvas: Arc::new(Mutex::new(Hand(canvas))), dark, over: false, asked: false, drawn: Instant::now() })
     }
 }
 impl eframe::App for Host {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.over { return; }
+        // Sixty pictures a second are plenty, also on a 240 Hz screen.
+        if let Some(t) = Duration::from_micros(15_500).checked_sub(self.drawn.elapsed()) { std::thread::sleep(t); }
+        self.drawn = Instant::now();
         let raw = ctx.input(|i| i.raw.clone());
         let close = raw.viewports.get(&ViewportId::ROOT).is_some_and(|v| v.close_requested());
         self.asked |= close;

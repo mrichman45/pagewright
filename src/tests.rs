@@ -267,7 +267,7 @@ fn corpus() {
         let before = p.render(0, 1.5, true, false).unwrap();
         // adding things must never disturb what is there
         let mut a = Pdf::open(&f, None).unwrap();
-        a.add_labels(&[(0, Label { at: pt(60., 12.), text: "under".into(), style: Style::default(), deg: 0., alpha: 255, art: None })], true, None).unwrap();
+        a.add_labels(&[(0, Label { at: pt(60., 12.), text: "under".into(), style: Style::default(), deg: 0., alpha: 255, art: None })], true, None, &mut |_| Ok(())).unwrap();
         a.add_text(0, pt(5., 5.), "Aё", &Style::default()).unwrap();
         let ar = again(&a).render(0, 1.5, true, false).unwrap();
         let harm = before.enumerate_pixels().filter(|(x, y, p)| !Rect::new(0., 0., 120., 26.).contains(pt(*x as f64 / 1.5, *y as f64 / 1.5)) && p.0.iter().zip(ar.get_pixel(*x, *y).0).any(|(m, n)| m.abs_diff(n) > 24)).count();
@@ -1377,10 +1377,10 @@ fn other_programs_headers_come_off() {
         let foot = f.iter().find(|f| !f.top && f.text.is_some()).unwrap();
         assert_eq!((foot.code.as_str(), foot.first, foot.side), ("Page {n} of {t}", 2, 'c'), "{marked} {form}");
         assert_eq!(f.iter().find(|f| f.top && f.text.is_some()).unwrap().code, "Maple School");
-        assert_eq!(d.strip_margins(&|top, _| !top, &mut |_| {}).unwrap(), (5, 0));
+        assert_eq!(d.strip_margins(false, &|top, _| !top, &mut |_| {}).unwrap(), (5, 0));
         let t = d.text(2).unwrap();
         assert!(t.contains("Maple") && t.contains("Body text three") && !t.contains("Page"), "{t}");
-        assert_eq!(d.strip_margins(&|_, _| true, &mut |_| {}).unwrap(), (5, 0));
+        assert_eq!(d.strip_margins(false, &|_, _| true, &mut |_| {}).unwrap(), (5, 0));
         assert_eq!(d.text(4).unwrap().trim(), "Body text five");
         assert!(d.shapes(0).unwrap().is_empty());
         assert!(d.margins().unwrap().is_empty());
@@ -1447,4 +1447,39 @@ fn two_headers_side_by_side() {
     tools::set_layer(&mut p, "header", "x", None).unwrap();
     let t = p.text(0).unwrap();
     assert!(!t.contains("First one") && t.contains("Second one"));
+}
+#[test]
+#[ignore]
+fn how_long() {
+    let _g = lock();
+    let t = |n: &str, f: &mut dyn FnMut()| { let s = std::time::Instant::now(); f(); println!("{n}: {:?}", s.elapsed()); };
+    let d = std::fs::read("/tmp/ob/long.pdf").unwrap();
+    let mut p = Pdf::load(std::sync::Arc::new(d.clone()), None).unwrap();
+    t("Pdf::load", &mut || { Pdf::load(std::sync::Arc::new(d.clone()), None).unwrap(); });
+    t("save", &mut || { p.save().unwrap(); });
+    t("lopdf load", &mut || { lopdf::Document::load_mem(&d).unwrap(); });
+    let mut v = vec![];
+    t("lopdf load+save", &mut || { v.clear(); lopdf::Document::load_mem(&d).unwrap().save_to(&mut v).unwrap(); });
+    t("load of lopdf's", &mut || { Pdf::load(std::sync::Arc::new(v.clone()), None).unwrap(); });
+    t("prune", &mut || { lopdf::Document::load_mem(&d).unwrap().prune_objects(); });
+    let mut x = vec![];
+    t("extract 1", &mut || { x = p.extract(&[0]).unwrap(); });
+    let one = Pdf::load(std::sync::Arc::new(x.clone()), None).unwrap();
+    t("join 1", &mut || { p.join(&one, 1, None).unwrap(); });
+    t("outline", &mut || { p.outline(); });
+    t("page sizes", &mut || { for i in 0..p.page_count() { p.page_size(i); } });
+    let mut h = crate::history::Store::default();
+    t("history", &mut || { h.keep(&d); });
+    t("rotate", &mut || { p.rotate(&[0], 1).unwrap(); });
+    t("delete", &mut || { p.delete_pages(&[0]).unwrap(); });
+    t("enable_form", &mut || { p.enable_form(); });
+    let o = { let mut o = tools::defaults(tools::find("header").unwrap()); o.insert("tl".into(), "Page {n} of {t}".into()); o };
+    t("labels", &mut || { tools::labels("header", &p, &o, "x", &mut 1).unwrap(); });
+    t("set header", &mut || { tools::set_layer(&mut p, "header", "x", Some(&o)).unwrap(); });
+    t("update header", &mut || { tools::set_layer(&mut p, "header", "x", Some(&o)).unwrap(); });
+    t("margins", &mut || { p.margins().unwrap(); });
+    t("render thumb", &mut || { p.render(5, 0.2, true, true).unwrap(); });
+    t("items", &mut || { p.items(5).unwrap(); });
+    let it = p.items(5).unwrap().into_iter().find(|i| matches!(i.kind, crate::engine::ItemKind::Text { .. })).unwrap();
+    t("delete text", &mut || { p.delete_item(5, &it).unwrap(); });
 }

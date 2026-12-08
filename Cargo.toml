@@ -1,6 +1,6 @@
 [package]
 name = "pagewright"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Offline PDF editor and toolbox"
 license = "MIT"
@@ -63,6 +63,8 @@ smithay-clipboard = "0.7.3"
 x11rb = "0.13"
 
 [patch.crates-io]
+# Reads long documents many times faster; see parser/mod.rs.
+lopdf = { path = "vendor/lopdf" }
 # Unchanged, except that it no longer also builds a DLL, which is too big for Windows linkers.
 office2pdf = { path = "vendor/office2pdf" }
 # Reports files dragged in on Wayland, which the window library does not.

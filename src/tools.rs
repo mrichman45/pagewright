@@ -852,8 +852,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 "watermark" | "number" | "header" | "logo" => {
                     let l = labels(id, &d, &opts, &name, &mut bates)?;
                     let slot = free_slot(id, &layers(&d.save()?, id));
-                    d.add_labels(&l, get("layer") == "under", Some(&slot))?;
-                    remember_layer(&mut d, &slot, Some(&opts))?;
+                    d.add_labels(&l, get("layer") == "under", Some(&slot), &mut |x| note_layer(x, &slot, Some(&opts)))?;
                     done.push((format!("{name} {}", match id { "watermark" => "watermarked", "number" => "numbered", "logo" => "with picture", _ => "headed" }), "pdf", d.save()?));
                 }
                 "pdfa" => {
@@ -950,7 +949,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                         let data = d.save()?;
                         for k in ["header", "number"].iter().flat_map(|k| layers(&data, k)) { if d.remove_layer(&k.0)? { remember_layer(&mut d, &k.0, None)?; ours = true; } }
                     }
-                    let (n, left) = d.strip_margins(&|top, key| (which == "both" || top == (which == "top")) && only.as_ref().is_none_or(|o| key == " " || o.iter().any(|x| x.0 == top && x.1 == key)), &mut step)?;
+                    let (n, left) = d.strip_margins(only.is_none(), &|top, key| (which == "both" || top == (which == "top")) && only.as_ref().is_none_or(|o| key == " " || o.iter().any(|x| x.0 == top && x.1 == key)), &mut step)?;
                     if left > 0 { notes.push(format!("{left} page{} could not be changed without altering the rest of the page, so {} left as before.", if left == 1 { "" } else { "s" }, if left == 1 { "it was" } else { "they were" })); }
                     if n == 0 && !ours { if left == 0 { notes.push(format!("{name} has no header or footer that repeats from page to page.")); } } else {
                         if n > 0 { notes.push(format!("Removed from {n} page{}.", if n == 1 { "" } else { "s" })); }
@@ -1004,10 +1003,12 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
     let st = Style { family: if id == "logo" { Family::Sans } else { crate::fonts::by_name(get("font"))? }, bold: get("look").starts_with("bold"), italic: get("look").ends_with("italic"), size: get("size").parse().unwrap_or(100.), color: parse_color(get("color")) };
     // Widths come from a scratch file, so nothing is added to the PDF itself.
     let ruler = Pdf::new()?;
+    // Most headers read the same on every page.
+    let widths = std::cell::RefCell::new(std::collections::HashMap::<String, f64>::new());
     let mut out = vec![];
     let place = |pos: &str, page: usize, text: String, edge: f64| {
         let (w, h) = d.page_size(page);
-        let half = ruler.text_width(&text, &st) / 2.;
+        let half = *widths.borrow_mut().entry(text.clone()).or_insert_with(|| ruler.text_width(&text, &st)) / 2.;
         let x = match &pos[1..] { "l" => 36. + half, "r" => w - 36. - half, _ => w / 2. };
         (page, Label { at: pt(x, if pos.starts_with('t') { edge + st.size / 2. } else { h - edge - st.size / 2. }), text, style: st, deg: 0., alpha: 255, art: None })
     };
@@ -1073,16 +1074,17 @@ pub fn labels(id: &str, d: &Pdf, o: &BTreeMap<String, String>, name: &str, bates
 const LAYERS: &str = "PagewrightLayers";
 /// Keep the settings in the PDF, so that Update can start from them.
 pub fn remember_layer(d: &mut Pdf, id: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
+    d.restructure(|doc| note_layer(doc, id, o))
+}
+fn note_layer(doc: &mut lopdf::Document, id: &str, o: Option<&BTreeMap<String, String>>) -> Result<()> {
     let keep = o.map(|o| serde_json::to_string(&o.iter().filter(|x| find(kind(id)).is_some_and(|t| defaults(t).contains_key(x.0))).collect::<BTreeMap<_, _>>())).transpose()?;
-    d.restructure(|doc| {
-        let p = crate::structure::catalog_part(doc, LAYERS, lopdf::Dictionary::new())?;
-        let p = doc.get_object_mut(p)?.as_dict_mut()?;
-        match keep {
-            Some(k) => p.set(id, crate::structure::text(&k)),
-            None => { p.remove(id.as_bytes()); }
-        }
-        Ok(())
-    })
+    let p = crate::structure::catalog_part(doc, LAYERS, lopdf::Dictionary::new())?;
+    let p = doc.get_object_mut(p)?.as_dict_mut()?;
+    match keep {
+        Some(k) => p.set(id, crate::structure::text(&k)),
+        None => { p.remove(id.as_bytes()); }
+    }
+    Ok(())
 }
 /// "header" for the second header, "header-2"
 fn kind(slot: &str) -> &str {
@@ -1119,13 +1121,17 @@ pub fn set_layer(d: &mut Pdf, id: &str, name: &str, o: Option<&BTreeMap<String, 
         Some(o) => Some(labels(kind(id), d, o, name, &mut (o.get("start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.) as u64))?),
         None => None,
     };
-    if !d.remove_layer(id)? && new.is_none() {
-        bail!("There is nothing of that kind here that Pagewright added, so there is nothing to remove.");
+    let Some(l) = new else {
+        if !d.remove_layer(id)? {
+            bail!("There is nothing of that kind here that Pagewright added, so there is nothing to remove.");
+        }
+        return remember_layer(d, id, None);
+    };
+    // Only look for an old one to take off where there is one.
+    if layers(&d.save()?, kind(id)).iter().any(|x| x.0 == id) {
+        d.remove_layer(id)?;
     }
-    if let Some(l) = new {
-        d.add_labels(&l, o.is_some_and(|o| o.get("layer").is_some_and(|l| l == "under")), Some(id))?;
-    }
-    remember_layer(d, id, o)
+    d.add_labels(&l, o.is_some_and(|o| o.get("layer").is_some_and(|l| l == "under")), Some(id), &mut |x| note_layer(x, id, o))
 }
 /// Safe to use as a file name on every system
 fn file_name(s: &str) -> String {

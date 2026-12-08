@@ -641,6 +641,8 @@ impl App {
                 // Changed meanwhile: have another look.
                 if now != Some(version) { p.looking = true; return self.find_margins(id); }
                 p.found = pieces.first().and_then(|x| match &x.1 { Piece::Done(_, n) => serde_json::from_str::<Vec<crate::engine::margins::Found>>(n.first()?).ok(), _ => None }).unwrap_or_default().into_iter().map(|f| (f, true)).collect();
+                // Where the file itself says what its header is, other repeated text is probably not one.
+                if p.found.iter().any(|f| f.0.marked) { p.found.iter_mut().for_each(|f| f.1 = f.0.marked); }
             }
             Goal::Save(id, version, path) => self.saved(id, version, path),
             Goal::Put(id, version, files, at) => {
@@ -656,7 +658,7 @@ impl App {
                 }
                 let n: usize = notes.first().and_then(|n| n.parse().ok()).unwrap_or(1);
                 let at = at.min(d.sizes.len());
-                let r = d.pages_op(|p| p.replace_with(v));
+                let r = d.pages_rewrite(|p| p.replace_with(v));
                 if r.is_ok() {
                     d.picked = (at..at + n).collect();
                     d.on_thumbs = true;
@@ -678,7 +680,7 @@ impl App {
                 d.settle();
                 if d.version() != version { return self.fail(format!("{name}: you changed the PDF while this was running, so the result was dropped. Run it again.")); }
                 if !v.is_empty() {
-                    let r = d.pages_op(|p| p.replace_with(v));
+                    let r = d.pages_rewrite(|p| p.replace_with(v));
                     if self.check(r).is_none() { return; }
                 }
                 let t = notes.join(" ");
@@ -715,7 +717,7 @@ impl App {
         let n = src.page_count();
         let Some(d) = self.by_id(id) else { return };
         let at = at.min(d.sizes.len());
-        let r = d.pages_op(|p| { p.join(src, at, None)?; p.enable_form(); Ok(()) });
+        let r = d.pages_rewrite(|p| { p.join(src, at, None)?; p.enable_form(); Ok(()) });
         if r.is_ok() {
             d.picked = (at..at + n).collect();
             d.on_thumbs = true;
@@ -906,7 +908,7 @@ impl App {
             if go || off {
                 crate::busy::say(format!("{} {}", if off { "Removing" } else if p.had { "Updating" } else { "Adding" }, p.t.tool.name.to_lowercase()));
                 let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                let r = d.op(None, |x| tools::set_layer(x, &p.slot, &name, if off { None } else { Some(&opts) }));
+                let r = d.rewrite(None, |x| tools::set_layer(x, &p.slot, &name, if off { None } else { Some(&opts) }));
                 close = r.is_ok();
                 let word = p.t.tool.name;
                 if self.check(r).is_some() { self.say(if off { format!("{word} removed.") } else { format!("{word} {}. Save when you’re ready.", if p.had { "updated" } else { "added" }) }); }
