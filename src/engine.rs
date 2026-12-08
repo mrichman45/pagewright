@@ -1263,6 +1263,23 @@ impl Pdf {
         self.close_pages();
         Ok(())
     }
+    /// Mirror pages as displayed: left to right, or top to bottom.
+    pub fn flip(&mut self, pages: &[usize], sideways: bool) -> Result<()> {
+        let mut jobs = vec![];
+        for i in pages {
+            let (w, h) = self.page_size(*i);
+            let m = self.view_matrix(*i)?;
+            jobs.push((*i, m.then(&if sideways { Mat::new(-1., 0., 0., 1., w, 0.) } else { Mat::new(1., 0., 0., -1., 0., h) }).then(&m.inv())));
+        }
+        self.restructure(|doc| {
+            let ids = doc.get_pages();
+            for (i, f) in &jobs {
+                content::mirror(doc, *ids.get(&(*i as u32 + 1)).ok_or_else(|| anyhow!("Page {} is missing.", i + 1))?, f)?;
+            }
+            doc.prune_objects();
+            Ok(())
+        })
+    }
     pub fn delete_pages(&self, pages: &[usize]) -> Result<()> {
         let mut v = pages.to_vec();
         v.sort_unstable();

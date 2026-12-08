@@ -10,7 +10,7 @@ use crate::geom::*;
 use crate::structure::{self, Field};
 use crate::{cli, print, sign, speech, tools};
 use anyhow::Result;
-use doc::{Act, Armed, DocView, Fit, Ghost, Mode, Paper, Pens, Sel, Side};
+use doc::{Act, PageJob, Armed, DocView, Fit, Ghost, Mode, Paper, Pens, Sel, Side};
 use egui::{vec2, Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use egui_phosphor::regular as ic;
 use home::{short, ToolPage};
@@ -137,6 +137,8 @@ pub struct App {
     /// Pages being dragged to another PDF
     carry: Option<(u64, Vec<usize>)>,
     radio: String,
+    /// Pages copied with Ctrl+C, as a small PDF
+    copied: Option<(Pdf, usize)>,
     ctx: egui::Context,
     cfg: Config,
     dark: bool,
@@ -202,7 +204,7 @@ impl App {
         let (recovery, lost) = recover::Recovery::start(&cfg_dir().join("recovery"));
         let modal = (!lost.is_empty()).then_some(Modal::Recover(lost));
         let mut a = App {
-            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(),
+            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), copied: None,
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), image: None, signature },
             modal, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
@@ -673,20 +675,65 @@ impl App {
     fn open_sign(&mut self) {
         self.modal = Some(Modal::Sign { tab: SignTab::Draw, strokes: vec![], name: String::new(), photo: None, blue: true });
     }
+    /// "1, 3, 5-7" from page indexes
+    fn page_list(v: &[usize]) -> String {
+        let mut out: Vec<(usize, usize)> = vec![];
+        for p in v { match out.last_mut() { Some(l) if l.1 + 1 == *p => l.1 = *p, _ => out.push((*p, *p)) } }
+        out.iter().map(|(a, b)| if a == b { (a + 1).to_string() } else { format!("{}-{}", a + 1, b + 1) }).collect::<Vec<_>>().join(", ")
+    }
+    fn page_job(&mut self, j: PageJob) {
+        let Some(d) = self.doc() else { return };
+        let pages = d.target_pages();
+        let (id, n, title) = (d.id, pages.len(), d.title.clone());
+        let s = |n: usize| if n == 1 { "1 page".to_string() } else { format!("{n} pages") };
+        let take = |d: &mut DocView| -> Result<Pdf> { d.settle(); if d.read_only { anyhow::bail!(ERR_RESTRICTED); } Pdf::load(Arc::new(d.pdf.extract(&pages)?), None) };
+        match j {
+            PageJob::Print => return self.print_pages(&pages),
+            PageJob::Copy | PageJob::Cut => {
+                if j == PageJob::Cut && n >= d.sizes.len() { return self.fail("A PDF needs at least one page."); }
+                let r = take(d);
+                let Some(c) = self.check(r) else { return };
+                self.copied = Some((c, n));
+                // Ctrl+V is only reported when the system clipboard holds something.
+                self.ctx.copy_text(format!("{title}, pages {}", Self::page_list(&pages)));
+                if j == PageJob::Copy { return self.say(format!("Copied {}. Paste in this PDF or any other open one.", s(n))); }
+                let r = self.doc().map(|d| d.delete_pages(&pages));
+                if r.and_then(|r| self.check(r)).is_some() { self.say(format!("Cut {}. Paste to put {} somewhere else.", s(n), if n == 1 { "it" } else { "them" })); }
+            }
+            PageJob::Paste(at) => if let Some((c, n)) = self.copied.take() {
+                self.put_pages(id, &c, at, "Pasted");
+                self.copied = Some((c, n));
+            },
+            PageJob::Duplicate => {
+                let r = take(d);
+                if let Some(c) = self.check(r) { self.put_pages(id, &c, pages[n - 1] + 1, "Duplicated"); }
+            }
+            PageJob::Delete => {
+                let r = d.delete_pages(&pages);
+                if self.check(r).is_some() { self.say(format!("Deleted {}. Ctrl+Z brings {} back.", s(n), if n == 1 { "it" } else { "them" })); }
+            }
+            PageJob::Turn(q) => { let r = d.op(None, |p| p.rotate(&pages, q)); self.check(r); }
+            PageJob::Flip(side) => { let r = d.pages_op(|p| p.flip(&pages, side)); self.check(r); }
+        }
+    }
     fn print(&mut self) {
+        self.print_pages(&[]);
+    }
+    /// Empty means all of them.
+    fn print_pages(&mut self, only: &[usize]) {
         let Some(d) = self.doc() else { return };
         if !d.pdf.allows(4) { return self.fail("The author of this PDF doesn’t allow printing."); }
         d.settle();
         #[cfg(windows)]
         {
             let t = d.title.clone();
-            let r = print::print_dialog(&mut d.pdf, &t);
+            let r = if only.is_empty() { print::print_dialog(&mut d.pdf, &t) } else { d.pdf.extract(only).and_then(|v| print::print_dialog(&mut Pdf::load(Arc::new(v), None)?, &t)) };
             self.check(r);
         }
         #[cfg(not(windows))]
         {
             let list = print::printers();
-            if list.is_empty() { self.fail("No printers found. Add one in your system’s printer settings (this uses CUPS), then try again."); } else { self.modal = Some(Modal::Print { list, which: 0, copies: 1, pages: String::new() }); }
+            if list.is_empty() { self.fail("No printers found. Add one in your system’s printer settings (this uses CUPS), then try again."); } else { self.modal = Some(Modal::Print { list, which: 0, copies: 1, pages: Self::page_list(only) }); }
         }
     }
 
@@ -1501,6 +1548,7 @@ impl App {
                     self.modal = Some(Modal::Field { page, rect, kind, name: if kind == Field::Radio { self.radio.clone() } else { String::new() }, options: String::new(), required: false, calc: 0, of });
                 }
                 Act::Words(page, index, b) => self.modal = Some(Modal::Words { page, index, b }),
+                Act::Pages(j) => self.page_job(j),
                 Act::Say(s) => self.say(s),
                 Act::Fail(s) => self.fail(s),
                 Act::Note { page, index, at, text } => self.modal = Some(Modal::Note { page, index, at, text }),
@@ -1553,6 +1601,8 @@ impl App {
             self.panel_ui(ctx);
             let roomy = self.panel.is_none() || ctx.screen_rect().width() > 1000.;
             let mut name = self.cfg.author.clone();
+            let ready = self.copied.as_ref().map(|c| c.1).unwrap_or(0);
+            if let Some(d) = self.doc() { d.pasteable = ready; }
             let mut acts = vec![];
             let dark = self.dark;
             let a = self.active;

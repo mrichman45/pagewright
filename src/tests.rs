@@ -691,3 +691,26 @@ fn splits_by_bookmark_and_size() {
     assert_eq!(go(&[("mode", "size"), ("mb", "0.001")]).unwrap().len(), 3);
     std::fs::remove_dir_all(&t).unwrap();
 }
+
+#[test]
+fn pages_flip_and_flip_back() {
+    let _g = lock();
+    for f in ["basic.pdf", "para.pdf"] {
+        let mut p = Pdf::open(&fx(f), None).unwrap();
+        let all: Vec<usize> = (0..p.page_count()).collect();
+        p.add_shape(0, &Shape::Arrow, pt(100., 400.), pt(200., 450.), [200, 0, 0], 3., None).unwrap();
+        for side in [true, false] {
+            let before: Vec<_> = all.iter().map(|i| p.render(*i, 1., true, false).unwrap()).collect();
+            let near = |a: &image::RgbaImage, b: &image::RgbaImage| a.pixels().zip(b.pixels()).filter(|(x, y)| (0..3).any(|c| x[c].abs_diff(y[c]) > 110)).count();
+            p.flip(&all, side).unwrap();
+            for i in &all {
+                let want = if side { image::imageops::flip_horizontal(&before[*i]) } else { image::imageops::flip_vertical(&before[*i]) };
+                let got = p.render(*i, 1., true, false).unwrap();
+                // Form answers stay readable, so page 3 of the form differs a little.
+                assert!(near(&want, &got) < 450, "{f} page {i}: {}", near(&want, &got));
+            }
+            p.flip(&all, side).unwrap();
+            for i in &all { assert!(near(&before[*i], &p.render(*i, 1., true, false).unwrap()) < 40, "{f} {i} back"); }
+        }
+    }
+}

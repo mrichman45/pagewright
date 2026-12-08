@@ -5,7 +5,7 @@ Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 - **Edit:** whole paragraphs that re-wrap, single lines, pictures (turn, crop, replace), links, crop, find and replace. Headers, page numbers and watermarks with a live preview; update or remove them later.
 - **Comment:** highlight, underline, strike out, draw, notes, text boxes, callouts, replies, stamps, measure, list of all comments.
 - **Forms and sign:** fill in, create fields (with radio buttons, required fields and sums), drawn/typed/photo signatures, certificate signatures, signature check.
-- **Pages:** reorder, rotate, delete, extract. Drop PDFs, Word, Excel, OpenDocument files or pictures on the thumbnails to insert them, drag pages onto another PDF’s tab to copy them, or scan straight in. **Protect:** redact (with a private-info finder), passwords, properties, attachments.
+- **Pages:** reorder, cut, copy, paste, duplicate, rotate, flip, delete, extract, print a selection. Drop PDFs, Word, Excel, OpenDocument files or pictures on the thumbnails to insert them, drag pages onto another PDF’s tab to copy them, or scan straight in. **Protect:** redact (with a private-info finder), passwords, properties, attachments.
 - **View:** two pages, sepia, night, full-screen presenting, bookmarks, read aloud, snapshot.
 - **33 tools** for merging, splitting, compressing, OCR, converting, signing, stamping and protecting in bulk.
 

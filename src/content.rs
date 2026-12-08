@@ -564,6 +564,84 @@ pub fn graft(doc: &mut Document, mut layer: Document, pairs: &[(usize, usize)], 
     Ok(())
 }
 
+/// Mirror a page. `f` maps page space onto itself. Comments and drawings turn over with it;
+/// form fields and note icons only move, so they stay readable.
+pub fn mirror(doc: &mut Document, page: ObjectId, f: &Mat) -> Result<()> {
+    let p = Page::read(doc, page)?;
+    let open = [OPEN, &b"q ".repeat((1 - p.min_depth) as usize), format!("{} cm\n", mat(f)).as_bytes()].concat();
+    let close = [b"\n", CLOSE, &b" Q".repeat((1 - p.min_depth + p.depth).max(0) as usize), b"\n"].concat();
+    let mut list = vec![Object::Reference(doc.add_object(Stream::new(Dictionary::new(), open)))];
+    list.extend(doc.get_page_contents(page).into_iter().map(Object::Reference));
+    list.push(doc.add_object(Stream::new(Dictionary::new(), close)).into());
+    let nums = |doc: &Document, o: &Object| -> Vec<f64> { doc.dereference(o).ok().and_then(|o| o.1.as_array().ok()).map(|a| a.iter().filter_map(|n| n.as_float().ok().map(|n| n as f64)).collect()).unwrap_or_default() };
+    let real = |v: &[f64]| Object::Array(v.iter().map(|n| Object::Real(*n as f32)).collect());
+    // The same thing with its own matrix followed by the flip
+    let turned = |doc: &mut Document, o: &Object| -> Option<Object> {
+        let mut o = doc.dereference(o).ok()?.1.clone();
+        let d = match &mut o {
+            Object::Stream(s) => &mut s.dict,
+            Object::Dictionary(d) => d,
+            _ => return None,
+        };
+        let m = d.get(b"Matrix").map(|m| nums(doc, m)).unwrap_or_default();
+        let m = if m.len() == 6 { Mat::new(m[0], m[1], m[2], m[3], m[4], m[5]) } else { Mat::new(1., 0., 0., 1., 0., 0.) }.then(f);
+        d.set("Matrix", real(&[m.a, m.b, m.c, m.d, m.e, m.f]));
+        Some(doc.add_object(o).into())
+    };
+    // Pattern fills ignore the page's current matrix, so each needs the flip itself.
+    let mut res = resources(doc, page)?;
+    if let Ok(Object::Dictionary(pat)) = res.get(b"Pattern").and_then(|p| doc.dereference(p)).map(|p| p.1.clone()) {
+        let mut new = Dictionary::new();
+        for (k, v) in pat.iter() {
+            new.set(k.clone(), turned(doc, v).unwrap_or_else(|| v.clone()));
+        }
+        res.set("Pattern", new);
+    }
+    let pts = |v: &[f64]| -> Vec<f64> { v.chunks_exact(2).map(|c| f.apply(pt(c[0], c[1]))).flat_map(|p| [p.x, p.y]).collect() };
+    let mut annots = match doc.get_dictionary(page)?.get(b"Annots").cloned() {
+        Ok(o) => doc.dereference(&o)?.1.as_array().cloned().unwrap_or_default(),
+        Err(_) => vec![],
+    };
+    for o in &mut annots {
+        let Ok((_, Object::Dictionary(d))) = doc.dereference(o) else { continue };
+        let mut d = d.clone();
+        let sub = d.get(b"Subtype").and_then(|s| s.as_name()).unwrap_or_default().to_vec();
+        let r = d.get(b"Rect").map(|r| nums(doc, r)).unwrap_or_default();
+        if r.len() == 4 {
+            let r = f.rect(&Rect::new(r[0], r[1], r[2], r[3]));
+            d.set("Rect", real(&[r.x0, r.y0, r.x1, r.y1]));
+        }
+        for k in ["QuadPoints", "CL", "L", "Vertices"] {
+            if let Ok(v) = d.get(k.as_bytes()).map(|v| nums(doc, v)) {
+                d.set(k, real(&pts(&v)));
+            }
+        }
+        if let Ok(Object::Array(ink)) = d.get(b"InkList").cloned() {
+            d.set("InkList", ink.iter().map(|s| real(&pts(&nums(doc, s)))).collect::<Vec<_>>());
+        }
+        let rd = d.get(b"RD").map(|v| nums(doc, v)).unwrap_or_default();
+        if rd.len() == 4 {
+            d.set("RD", real(&if f.a < 0. { [rd[2], rd[1], rd[0], rd[3]] } else { [rd[0], rd[3], rd[2], rd[1]] }));
+        }
+        if sub != b"Widget" && sub != b"Text" {
+            let ap = d.get(b"AP").and_then(|a| doc.dereference(a)).and_then(|a| a.1.as_dict()).cloned().unwrap_or_default();
+            if let Some(n) = ap.get(b"N").ok().and_then(|n| turned(doc, n)) {
+                d.set("AP", lopdf::dictionary! { "N" => n });
+            }
+        }
+        match o {
+            Object::Reference(id) => doc.set_object(*id, d),
+            o => *o = d.into(),
+        }
+    }
+    let p = doc.get_object_mut(page)?.as_dict_mut()?;
+    p.set("Contents", list);
+    p.set("Resources", res);
+    if !annots.is_empty() {
+        p.set("Annots", annots);
+    }
+    Ok(())
+}
 const OPEN: &[u8] = b"%pwopen\n";
 const CLOSE: &[u8] = b"%pwclose\n";
 const LAYER: &[u8] = b"/Artifact <</Type /Pagination /PWLayer /";

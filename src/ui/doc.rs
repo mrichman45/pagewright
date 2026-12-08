@@ -90,7 +90,22 @@ pub enum Act {
     Field(usize, Rect, Field),
     /// Page, number when it exists already, area, what it points at, words
     Words(usize, Option<usize>, Box<TextBox>),
+    Pages(PageJob),
     Done,
+}
+/// From the thumbnails' right-click menu, for the picked pages
+#[derive(Clone, Copy, PartialEq)]
+pub enum PageJob {
+    Copy,
+    Cut,
+    /// Into this position
+    Paste(usize),
+    Duplicate,
+    Delete,
+    Turn(i32),
+    /// Left to right, or top to bottom
+    Flip(bool),
+    Print,
 }
 
 #[derive(Clone)]
@@ -218,6 +233,8 @@ pub struct DocView {
     pub page_drag: Option<usize>,
     /// The thumbnails were used last, so Delete means the picked pages
     pub on_thumbs: bool,
+    /// How many copied pages are waiting to be pasted
+    pub pasteable: usize,
     /// Number of pages from another PDF being dragged in
     pub guests: usize,
     pub ghost: Option<Ghost>,
@@ -266,7 +283,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -1469,22 +1486,40 @@ impl DocView {
                         if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                             self.on_thumbs = true;
                             self.sel = None;
+                            self.text_sel = None;
                         }
                         if resp.secondary_clicked() && !self.picked.contains(&i) {
                             self.picked = [i].into();
                         }
-                        if !self.read_only {
-                            resp.context_menu(|ui| {
-                                let n = self.picked.len();
-                                let what = if n > 1 { format!("{n} pages") } else { "page".into() };
-                                for (t, k) in [(format!("Delete {what}"), 0), (format!("Turn {what} left"), -1), (format!("Turn {what} right"), 1)] {
-                                    if ui.button(t).clicked() {
-                                        menu = Some(k);
-                                        ui.close_menu();
-                                    }
+                        resp.context_menu(|ui| {
+                            let n = self.picked.len();
+                            let s = |n: usize| if n == 1 { "page".to_string() } else { format!("{n} pages") };
+                            let mut b = |ui: &mut Ui, t: String, key: &str, j: PageJob| {
+                                if ui.add(egui::Button::new(t).shortcut_text(key)).clicked() {
+                                    menu = Some(j);
+                                    ui.close_menu();
                                 }
-                            });
-                        }
+                            };
+                            ui.set_min_width(200.);
+                            if !self.read_only {
+                                b(ui, format!("Cut {}", s(n)), "Ctrl+X", PageJob::Cut);
+                                b(ui, format!("Copy {}", s(n)), "Ctrl+C", PageJob::Copy);
+                                if self.pasteable > 0 {
+                                    b(ui, format!("Paste {} before", s(self.pasteable)), "", PageJob::Paste(*self.picked.first().unwrap_or(&i)));
+                                    b(ui, format!("Paste {} after", s(self.pasteable)), "Ctrl+V", PageJob::Paste(self.picked.last().unwrap_or(&i) + 1));
+                                }
+                                b(ui, format!("Duplicate {}", s(n)), "Ctrl+D", PageJob::Duplicate);
+                                b(ui, format!("Delete {}", s(n)), "Del", PageJob::Delete);
+                                ui.separator();
+                                b(ui, "Turn left".into(), "", PageJob::Turn(-1));
+                                b(ui, "Turn right".into(), "", PageJob::Turn(1));
+                                b(ui, "Turn upside down".into(), "", PageJob::Turn(2));
+                                b(ui, "Flip left to right".into(), "", PageJob::Flip(true));
+                                b(ui, "Flip top to bottom".into(), "", PageJob::Flip(false));
+                                ui.separator();
+                            }
+                            b(ui, format!("Print {}", s(n)), "", PageJob::Print);
+                        });
                         if resp.clicked() {
                             let m = ui.input(|x| x.modifiers);
                             if m.shift && !self.picked.is_empty() {
@@ -1511,18 +1546,20 @@ impl DocView {
             }
         });
         let free = self.keys_on && self.sel.is_none() && self.typing.is_none() && self.form_page.is_none() && ui.memory(|m| m.focused().is_none());
-        if free && (self.on_thumbs || big) && !self.picked.is_empty() && ui.input(|x| x.key_pressed(Key::Delete) || x.key_pressed(Key::Backspace)) {
-            menu = Some(0);
+        if let (true, Some(last)) = (free && !self.read_only && (self.on_thumbs || big), self.picked.last()) {
+            let paste = PageJob::Paste(last + 1);
+            let ready = self.pasteable > 0;
+            menu = menu.or(ui.input(|x| x.events.iter().find_map(|e| match e {
+                Event::Key { key: Key::Delete | Key::Backspace, pressed: true, .. } => Some(PageJob::Delete),
+                Event::Key { key: Key::D, pressed: true, modifiers, .. } if modifiers.command => Some(PageJob::Duplicate),
+                Event::Copy => Some(PageJob::Copy),
+                Event::Cut => Some(PageJob::Cut),
+                Event::Paste(_) if ready => Some(paste),
+                _ => None,
+            })));
         }
-        if let Some(k) = menu {
-            let pages: Vec<usize> = self.picked.iter().copied().collect();
-            let n = pages.len();
-            let done = if k == 0 { self.delete_pages(&pages) } else { self.op(None, |p| p.rotate(&pages, k)) };
-            match done {
-                Ok(()) if k == 0 => out.push(Act::Say(format!("Deleted {n} page{}. Ctrl+Z brings {} back.", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }))),
-                Ok(()) => {}
-                Err(e) => out.push(Act::Fail(crate::cli::explain(&e))),
-            }
+        if let Some(j) = menu {
+            out.push(Act::Pages(j));
             // The boxes above belong to the old pages.
             self.page_drag = None;
             ui.ctx().request_repaint();
