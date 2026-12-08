@@ -6,12 +6,77 @@ pub fn printers() -> Vec<String> {
     std::process::Command::new("lpstat").arg("-e").output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
+/// Something this printer lets you choose, such as paper size
 #[cfg(not(windows))]
-pub fn print(pdf: &[u8], printer: &str, copies: u32, pages: &str) -> Result<()> {
+pub struct Choice {
+    pub key: String,
+    pub label: &'static str,
+    /// as the printer calls it, and for people
+    pub values: Vec<(String, String)>,
+    pub now: String,
+}
+#[cfg(not(windows))]
+pub fn choices(printer: &str) -> Vec<Choice> {
+    let out = std::process::Command::new("lpoptions").args(["-p", printer, "-l"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    parse_choices(&out)
+}
+#[cfg(not(windows))]
+pub fn parse_choices(out: &str) -> Vec<Choice> {
+    const WANT: [(&str, &str); 9] = [("PageSize", "Paper"), ("media", "Paper"), ("Duplex", "Sides"), ("sides", "Sides"), ("ColorModel", "Color"), ("print-color-mode", "Color"), ("ColorMode", "Color"), ("InputSlot", "Tray"), ("MediaType", "Paper type")];
+    let mut v: Vec<Choice> = vec![];
+    for (k, label) in WANT {
+        let Some((_, vals)) = out.lines().find_map(|l| l.split_once(':').filter(|x| x.0.split('/').next() == Some(k))) else { continue };
+        if v.iter().any(|c| c.label == label) {
+            continue;
+        }
+        let mut now = String::new();
+        let values: Vec<(String, String)> = vals.split_whitespace().filter(|x| !x.contains("Custom.")).map(|x| {
+            let r = x.trim_start_matches('*');
+            if x.starts_with('*') { now = r.into(); }
+            let nice = match r {
+                "None" | "one-sided" if label == "Sides" => "One side",
+                "DuplexNoTumble" | "two-sided-long-edge" => "Both sides, flip on the long edge",
+                "DuplexTumble" | "two-sided-short-edge" => "Both sides, flip on the short edge",
+                "Gray" | "Grayscale" | "KGray" | "Black" | "Mono" | "monochrome" | "FastGray" if label == "Color" => "Black and white",
+                "RGB" | "CMYK" | "Color" | "color" | "CMY" if label == "Color" => "Color",
+                r => r,
+            };
+            (r.to_string(), nice.to_string())
+        }).collect();
+        if values.len() > 1 {
+            if now.is_empty() { now = values[0].0.clone(); }
+            v.push(Choice { key: k.into(), label, values, now });
+        }
+    }
+    v
+}
+/// Paper size in points, if it is a common one
+#[cfg(not(windows))]
+pub fn paper(name: &str) -> Option<(f64, f64)> {
+    let n = name.split('.').next().unwrap_or(name).to_lowercase();
+    let mm = |w: f64, h: f64| Some((w * 72. / 25.4, h * 72. / 25.4));
+    match n.trim_start_matches("na_").trim_start_matches("iso_") {
+        "letter" | "letter_8" | "ansia" => Some((612., 792.)),
+        "legal" => Some((612., 1008.)),
+        "tabloid" | "ledger" | "11x17" | "ansib" => Some((792., 1224.)),
+        "executive" => Some((522., 756.)),
+        "a3" => mm(297., 420.),
+        "a4" => mm(210., 297.),
+        "a5" => mm(148., 210.),
+        "a6" => mm(105., 148.),
+        "b5" => mm(176., 250.),
+        _ => None,
+    }
+}
+#[cfg(not(windows))]
+pub fn print(pdf: &[u8], printer: &str, copies: u32, pages: &str, fit: bool, opts: &[(String, String)]) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut c = Command::new("lp");
-    c.args(["-d", printer, "-n", &copies.to_string(), "-o", "fit-to-page"]);
+    c.args(["-d", printer, "-n", &copies.to_string(), "-o", if fit { "fit-to-page" } else { "print-scaling=none" }]);
+    for (k, v) in opts {
+        c.arg("-o").arg(format!("{k}={v}"));
+    }
     if !pages.trim().is_empty() {
         c.args(["-P", &pages.replace(' ', "")]);
     }

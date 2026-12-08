@@ -175,20 +175,48 @@ fn cms(id: &Id, digest: &[u8]) -> Result<Vec<u8>> {
     Ok(seq(&[oid("1.2.840.113549.1.7.2"), der(0xA0, &sd)]))
 }
 
-/// `look` draws the visible mark: (page, rectangle in page space, appearance stream).
-pub fn sign(pdf: &[u8], p12: &[u8], password: &str, reason: &str, place: &str, visible: bool) -> Result<(Vec<u8>, String)> {
+/// Where the visible mark goes
+#[derive(Clone, PartialEq)]
+pub enum Spot {
+    Hidden,
+    /// Bottom right of the last page
+    Corner,
+    /// This page, this area as displayed
+    Area(usize, crate::geom::Rect),
+    /// An empty signature field made for the purpose
+    Field(String),
+}
+pub fn sign(pdf: &[u8], p12: &[u8], password: &str, reason: &str, place: &str, spot: Spot) -> Result<(Vec<u8>, String)> {
     let id = open(p12, password)?;
     let prev = Document::load_mem(pdf).context("This PDF’s structure could not be read.")?;
     if prev.is_encrypted() {
         bail!("Unlock the PDF first; password-protected files can’t be signed.");
     }
     let pages = prev.get_pages();
-    let pid = *pages.values().last().ok_or_else(|| anyhow!("This PDF has no pages."))?;
+    let visible = spot != Spot::Hidden;
+    let ready = match &spot {
+        Spot::Field(n) => Some(crate::structure::fields(&prev).into_iter().find(|f| f.name == *n && f.kind == b"Sig").ok_or_else(|| anyhow!("That signature field is gone."))?.id),
+        _ => None,
+    };
+    // Some apps keep the field and its box apart: the signature then belongs to the field.
+    let owner = ready.and_then(|id| prev.get_dictionary(id).ok().filter(|d| !d.has(b"T"))?.get(b"Parent").ok()?.as_reference().ok());
+    if [ready, owner].into_iter().flatten().any(|id| prev.get_dictionary(id).is_ok_and(|d| d.has(b"V"))) {
+        bail!("That field is already signed.");
+    }
+    let on = match (&spot, ready) {
+        (Spot::Area(p, _), _) => *p,
+        (_, Some(id)) => pages.values().position(|p| prev.get_dictionary(*p).and_then(|d| d.get(b"Annots")).and_then(|a| prev.dereference(a)).and_then(|a| a.1.as_array()).is_ok_and(|a| a.contains(&Object::Reference(id)))).ok_or_else(|| anyhow!("That signature field is not on a page."))?,
+        _ => pages.len().saturating_sub(1),
+    };
+    let pid = *pages.values().nth(on).ok_or_else(|| anyhow!("This PDF has no pages."))?;
     let root = prev.trailer.get(b"Root")?.as_reference()?;
     let media = crate::engine::Pdf::load(std::sync::Arc::new(pdf.to_vec()), None)?;
-    let last = media.page_count() - 1;
-    let (w, h) = media.page_size(last);
-    let box_ = media.view_matrix(last)?.inv().rect(&crate::geom::Rect::new(w - 226., h - 86., w - 36., h - 36.));
+    let (w, h) = media.page_size(on);
+    let area = match &spot { Spot::Area(_, r) => *r, _ => crate::geom::Rect::new(w - 226., h - 86., w - 36., h - 36.) };
+    let mut box_ = media.view_matrix(on)?.inv().rect(&area);
+    if let Some(r) = ready.and_then(|id| prev.get_dictionary(id).ok()?.get(b"Rect").ok()?.as_array().ok().map(|a| a.iter().filter_map(|n| n.as_float().ok().map(|n| n as f64)).collect::<Vec<_>>())).filter(|r| r.len() == 4) {
+        box_ = crate::geom::Rect::new(r[0], r[1], r[2], r[3]);
+    }
     drop(media);
 
     let mut inc = IncrementalDocument::create_from(pdf.to_vec(), prev);
@@ -201,6 +229,8 @@ pub fn sign(pdf: &[u8], p12: &[u8], password: &str, reason: &str, place: &str, v
     let c = civil(now());
     const ROOM: usize = 16384;
     const RANGE: i64 = 9_999_999_999;
+    let old_field = ready.and_then(|id| old.get_dictionary(id).ok().cloned()).unwrap_or_default();
+    let old_owner = owner.and_then(|id| Some((id, old.get_dictionary(id).ok()?.clone())));
     let doc = &mut inc.new_document;
     let mut v = dictionary! { "Type" => "Sig", "Filter" => "Adobe.PPKLite", "SubFilter" => "adbe.pkcs7.detached", "Name" => text(&id.name),
         "M" => text(&format!("D:{:04}{:02}{:02}{:02}{:02}{:02}Z", c.0, c.1, c.2, c.3, c.4, c.5)),
@@ -221,15 +251,31 @@ pub fn sign(pdf: &[u8], p12: &[u8], password: &str, reason: &str, place: &str, v
         if !reason.trim().is_empty() {
             lines.push(reason.trim().chars().take(44).collect());
         }
+        // The words shrink to fit whatever box was drawn.
+        let z = (bw / 190.).min(bh / 50.).clamp(0.2, 3.);
         let small: String = lines.iter().map(|l| format!("0 -11 Td ({}) Tj ", esc(l))).collect();
-        let body = format!("0.05 0.49 0.45 RG 1 w 0.5 0.5 {:.1} {:.1} re S BT /F 7 Tf 0.3 g 8 {:.1} Td (Digitally signed by) Tj /F 11 Tf 0 g 0 -13 Td ({}) Tj /F 7 Tf 0.3 g {small}ET", bw - 1., bh - 1., bh - 11., esc(&id.name.chars().take(32).collect::<String>()));
+        let body = format!("0.05 0.49 0.45 RG 1 w 0.5 0.5 {:.1} {:.1} re S q {z:.3} 0 0 {z:.3} 0 0 cm BT /F 7 Tf 0.3 g 8 {:.1} Td (Digitally signed by) Tj /F 11 Tf 0 g 0 -13 Td ({}) Tj /F 7 Tf 0.3 g {small}ET Q", bw - 1., bh - 1., bh / z - 11., esc(&id.name.chars().take(32).collect::<String>()));
         let ap = doc.add_object(lopdf::Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), Object::Real(bw as f32), Object::Real(bh as f32)], "Resources" => dictionary! { "Font" => dictionary! { "F" => helv } } }, body.into_bytes()));
         f.set("Rect", [box_.x0, box_.y0, box_.x1, box_.y1].iter().map(|x| Object::Real(*x as f32)).collect::<Vec<_>>());
         f.set("AP", dictionary! { "N" => ap });
     }
-    let f = doc.add_object(f);
-    fields.push(f.into());
-    annots.push(f.into());
+    if let Some(id) = ready {
+        let mut d = old_field;
+        for (k, v) in f.iter() {
+            if !matches!(k.as_slice(), b"T" | b"Rect") && !(old_owner.is_some() && matches!(k.as_slice(), b"V" | b"FT")) {
+                d.set(k.clone(), v.clone());
+            }
+        }
+        doc.set_object(id, d);
+        if let Some((id, mut d)) = old_owner {
+            d.set("V", v);
+            doc.set_object(id, d);
+        }
+    } else {
+        let f = doc.add_object(f);
+        fields.push(f.into());
+        annots.push(f.into());
+    }
     let mut form = form_now;
     form.set("Fields", fields);
     form.set("SigFlags", 3);

@@ -36,6 +36,8 @@ pub struct Page {
     pub src: Vec<u8>,
     pub shows: Vec<Show>,
     pub images: Vec<Range<usize>>,
+    /// Painted lines and shapes
+    pub paths: Vec<Range<usize>>,
     depth: i32,
     min_depth: i32,
     pub id: ObjectId,
@@ -181,7 +183,7 @@ impl Page {
             cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
         }
         let is_image = |n: &[u8]| xobj.get(n).and_then(|o| doc.dereference(o)).and_then(|o| o.1.as_stream()).is_ok_and(|s| s.dict.get(b"Subtype").and_then(|t| t.as_name()).is_ok_and(|t| t == b"Image"));
-        let mut p = Page { src, shows: vec![], images: vec![], depth: 0, min_depth: 0, id, fonts };
+        let mut p = Page { src, shows: vec![], images: vec![], paths: vec![], depth: 0, min_depth: 0, id, fonts };
         p.scan(&is_image)?;
         Ok(p)
     }
@@ -191,6 +193,7 @@ impl Page {
         let mut args: Vec<Range<usize>> = vec![];
         let (mut st, mut stack) = (State::default(), vec![]);
         let mut flows = false;
+        let mut path: Option<usize> = None;
         let mut i = 0;
         loop {
             i = skip(&s, i);
@@ -210,6 +213,9 @@ impl Page {
             let num = |k: usize| args.get(k).and_then(|r| std::str::from_utf8(&s[r.clone()]).ok()).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.);
             let all = s[span.clone()].to_vec();
             match t {
+                b"m" | b"re" if path.is_none() => path = Some(span.start),
+                b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => self.paths.extend(path.take().map(|a| a..e)),
+                b"n" => path = None,
                 b"q" => {
                     stack.push(st.clone());
                     self.depth += 1;
@@ -366,6 +372,24 @@ impl Page {
             };
             edits.push((r, v));
         }
+        for (n, m) in &ch.paths {
+            let r = self.paths[*n].clone();
+            let body = &self.src[r.clone()];
+            // A shape that also clips what follows can't be wrapped up by itself.
+            if body.split(|c| ws(*c)).any(|w| w == b"W" || w == b"W*") {
+                bail!("That shape also cuts out what is drawn after it, so it can’t be changed safely.");
+            }
+            let v = match m {
+                Line::Move(m) => [format!("q {} cm ", mat(m)).into_bytes(), body.to_vec(), b" Q".to_vec()].concat(),
+                Line::Look(c, w) => {
+                    let c = c.map(|c| c as f64 / 255.);
+                    let rgb = format!("{:.4} {:.4} {:.4}", c[0], c[1], c[2]);
+                    [format!("q {rgb} rg {rgb} RG {} ", w.map(|w| format!("{w:.4} w")).unwrap_or_default()).into_bytes(), body.to_vec(), b" Q".to_vec()].concat()
+                }
+                Line::Delete => vec![],
+            };
+            edits.push((r, v));
+        }
         edits.sort_by_key(|e| e.0.start);
         let mut out = vec![];
         const MARK: &[u8] = b"%pagewright\n";
@@ -424,6 +448,13 @@ pub struct Draw {
     /// Ignore the original letter and word spacing
     pub plain: bool,
 }
+/// What to do with a drawn line or shape
+pub enum Line {
+    Move(Mat),
+    /// Colour, and line width if given
+    Look([u8; 3], Option<f64>),
+    Delete,
+}
 /// What to do with a picture; matrices apply before the current one.
 pub enum Pic {
     Move(Mat),
@@ -435,6 +466,7 @@ pub enum Pic {
 pub struct Changes {
     pub blank: HashSet<usize>,
     pub images: Vec<(usize, Pic)>,
+    pub paths: Vec<(usize, Line)>,
     pub draw: Vec<Draw>,
     /// Areas (as displayed) that are expected to look different
     pub touched: Vec<Rect>,

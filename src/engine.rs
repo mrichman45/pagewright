@@ -114,6 +114,10 @@ pub enum Shape {
     Arrow,
     Ink(Vec<Vec<Pt>>),
     Marker(Vec<Pt>),
+    /// Closed, straight sides
+    Poly(Vec<Pt>),
+    /// The same with a scalloped edge
+    Cloud(Vec<Pt>),
 }
 
 pub struct Outline {
@@ -463,6 +467,44 @@ impl Pdf {
         })
     }
 
+    /// Every drawn line and shape: page object and box
+    pub fn shapes(&self, i: usize) -> Result<Vec<(usize, Rect)>> {
+        let (m, p) = (self.view_matrix(i)?, self.page(i)?);
+        Ok(unsafe { (0..FPDFPage_CountObjects(p)).filter(|k| FPDFPageObj_GetType(FPDFPage_GetObject(p, *k)) == 2).map(|k| {
+            let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
+            FPDFPageObj_GetBounds(FPDFPage_GetObject(p, k), &mut l, &mut b, &mut r, &mut t);
+            (k as usize, m.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64)))
+        }).collect() })
+    }
+    fn edit_shape(&mut self, i: usize, obj: usize, touched: &[Rect], line: content::Line) -> Result<()> {
+        let all = self.shapes(i)?;
+        let n = all.iter().position(|s| s.0 == obj).ok_or_else(|| anyhow!("That shape is gone."))?;
+        self.surgery(i, touched, |_, _, page, _| {
+            if page.paths.len() != all.len() {
+                bail!("The drawing on this page is built in an unusual way, so it can’t be changed safely.");
+            }
+            Ok(content::Changes { paths: vec![(n, line)], ..Default::default() })
+        })
+    }
+    pub fn place_shape(&mut self, i: usize, obj: usize, from: &Rect, to: &Rect) -> Result<()> {
+        let m = self.view_matrix(i)?;
+        let t = m.then(&Mat::fit(from, to)).then(&m.inv());
+        // The change has to happen inside whatever scaling is in force where it is drawn.
+        let c = self.shape_space(i, obj)?;
+        self.edit_shape(i, obj, &[from.grow(3.), to.grow(3.)], content::Line::Move(c.then(&t).then(&c.inv())))
+    }
+    fn shape_space(&self, i: usize, obj: usize) -> Result<Mat> {
+        Ok(obj_matrix(unsafe { FPDFPage_GetObject(self.page(i)?, obj as c_int) }))
+    }
+    pub fn paint_shape(&mut self, i: usize, obj: usize, area: &Rect, color: Rgb, width: Option<f64>) -> Result<()> {
+        // Thickness is measured on the page, whatever scaling the drawing sits in.
+        let c = self.shape_space(i, obj)?;
+        let z = (c.a * c.d - c.b * c.c).abs().sqrt().max(1e-6);
+        self.edit_shape(i, obj, &[area.grow(width.unwrap_or(0.) + 3.)], content::Line::Look(color, width.map(|w| w / z)))
+    }
+    pub fn delete_shape(&mut self, i: usize, obj: usize, area: &Rect) -> Result<()> {
+        self.edit_shape(i, obj, &[area.grow(3.)], content::Line::Delete)
+    }
     /// Boxes of simple drawn shapes: rules, frames, checkboxes
     pub fn plain_shapes(&self, i: usize) -> Result<Vec<Rect>> {
         let (m, p) = (self.view_matrix(i)?, self.page(i)?);
@@ -703,6 +745,12 @@ impl Pdf {
             p.enable_form();
         }
         *self = p;
+        Ok(())
+    }
+    /// Take over the result of a tool that worked on a copy.
+    pub fn replace_with(&mut self, data: Vec<u8>) -> Result<()> {
+        self.swap(data)?;
+        self.enable_form();
         Ok(())
     }
     /// Change the file's structure directly.
@@ -1179,13 +1227,13 @@ impl Pdf {
         let inv = self.view_matrix(i)?.inv();
         let pts: Vec<Pt> = match shape {
             Shape::Ink(s) => s.concat(),
-            Shape::Marker(s) => s.clone(),
+            Shape::Marker(s) | Shape::Poly(s) | Shape::Cloud(s) => s.clone(),
             _ => vec![a, b],
         };
         if pts.is_empty() {
             return Ok(());
         }
-        let head = if matches!(shape, Shape::Arrow) { (width * 4.0).max(9.0) } else { 0.0 };
+        let head = if matches!(shape, Shape::Arrow | Shape::Cloud(_)) { (width * 4.0).max(9.0) } else { 0.0 };
         let bounds = Rect::from_pts(&pts).grow(width / 2.0 + 1.0 + head * 0.6);
         self.new_annot(i, AN_STAMP, &bounds, |an| unsafe {
             let path = |p: Pt| {
@@ -1258,6 +1306,35 @@ impl Pdf {
                         objs.push(o);
                     }
                 }
+                Shape::Poly(s) => {
+                    let o = path(s[0]);
+                    s[1..].iter().for_each(|p| line(o, *p));
+                    FPDFPath_Close(o);
+                    stroke(o, 255);
+                    objs.push(o);
+                }
+                Shape::Cloud(s) => {
+                    // Bumps must point outward whichever way round it was drawn.
+                    let n = s.len();
+                    let turn = (0..n).map(|k| s[k].x * s[(k + 1) % n].y - s[(k + 1) % n].x * s[k].y).sum::<f64>().signum();
+                    let o = path(s[0]);
+                    for k in 0..n {
+                        let (a, b) = (s[k], s[(k + 1) % n]);
+                        let len = (b.x - a.x).hypot(b.y - a.y).max(0.01);
+                        let bumps = (len / 13.).round().max(1.);
+                        let (ux, uy) = ((b.x - a.x) / len, (b.y - a.y) / len);
+                        let (nx, ny) = (uy * turn, -ux * turn);
+                        let w = len / bumps;
+                        for j in 0..bumps as usize {
+                            let at = |t: f64, out: f64| inv.apply(pt(a.x + ux * (j as f64 + t) * w + nx * out, a.y + uy * (j as f64 + t) * w + ny * out));
+                            let (p, q, r) = (at(0., w * 0.62), at(1., w * 0.62), at(1., 0.));
+                            FPDFPath_BezierTo(o, p.x as f32, p.y as f32, q.x as f32, q.y as f32, r.x as f32, r.y as f32);
+                        }
+                    }
+                    FPDFPath_Close(o);
+                    stroke(o, 255);
+                    objs.push(o);
+                }
                 Shape::Marker(s) => {
                     let o = path(s[0]);
                     s[1..].iter().for_each(|p| line(o, *p));
@@ -1278,14 +1355,21 @@ impl Pdf {
         self.new_annot(i, AN_STAMP, to, |a| append_all(a, vec![o]))?;
         self.reload(i)
     }
-    /// Rubber-stamp style label, e.g. APPROVED.
+    /// Rubber-stamp style label, e.g. APPROVED. Lines after the first are small print.
     pub fn add_stamp_text(&self, i: usize, at: Pt, text: &str, color: Rgb) -> Result<()> {
         check_chars(text)?;
-        let st = Style { bold: true, size: 20., color, ..Default::default() };
-        let w = self.text_width(text, &st);
-        let r = Rect::new(at.x - w / 2. - 12., at.y - 18., at.x + w / 2. + 12., at.y + 18.);
+        let st = |n: usize| Style { bold: n == 0, size: if n == 0 { 20. } else { 10. }, color, ..Default::default() };
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let w = lines.iter().enumerate().map(|(n, l)| self.text_width(l, &st(n))).fold(30., f64::max);
+        let h = 36. + 13. * lines.len().saturating_sub(1) as f64;
+        let r = Rect::new(at.x - w / 2. - 12., at.y - h / 2., at.x + w / 2. + 12., at.y + h / 2.);
         let inv = self.view_matrix(i)?.inv();
-        let t = self.new_text(text, &st, &Mat::new(st.size, 0., 0., -st.size, r.x0 + 12., at.y + 7.).then(&inv))?;
+        let mut words = vec![];
+        for (n, l) in lines.iter().enumerate() {
+            let s = st(n);
+            let x = at.x - self.text_width(l, &s) / 2.;
+            words.push(self.new_text(l, &s, &Mat::new(s.size, 0., 0., -s.size, x, r.y0 + 25. + 13. * n as f64).then(&inv))?);
+        }
         self.new_annot(i, AN_STAMP, &r, |a| unsafe {
             let c = r.grow(-2.0).corners().map(|p| inv.apply(p));
             let o = FPDFPageObj_CreateNewPath(c[0].x as f32, c[0].y as f32);
@@ -1297,7 +1381,7 @@ impl Pdf {
             FPDFPageObj_SetStrokeWidth(o, 2.5);
             FPDFPageObj_SetLineJoin(o, 1);
             FPDFPath_SetDrawMode(o, 0, 1);
-            append_all(a, vec![o, t])
+            append_all(a, [vec![o], words].concat())
         })?;
         self.reload(i)
     }

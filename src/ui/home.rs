@@ -366,7 +366,7 @@ impl ToolPage {
         if ok || close || r.should_close() { self.range = None; }
     }
     fn start(&mut self, ctx: &egui::Context) -> std::io::Result<()> {
-        let mut c = Command::new(std::env::current_exe()?);
+        let mut c = Command::new(this_app()?);
         c.arg("--job").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
@@ -395,6 +395,39 @@ impl ToolPage {
         self.run = Some(Run { rx, child: Arc::new(Mutex::new(child)), busy: true, frac: 0., what: String::new(), outputs: vec![], notes: vec![], hits: vec![], error: None });
         Ok(())
     }
+}
+
+/// Where this program is. After an update while it runs, Linux calls the old file "… (deleted)"; the new one sits in its place.
+fn this_app() -> std::io::Result<PathBuf> {
+    let p = std::env::current_exe()?;
+    Ok(match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) if !p.exists() => s.into(),
+        _ => p,
+    })
+}
+/// Run a tool in a child process and wait. Returns its files and remarks.
+pub fn run_job(job: Job) -> anyhow::Result<(Vec<PathBuf>, Vec<String>)> {
+    let mut c = Command::new(this_app()?);
+    c.arg("--job").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let mut child = c.spawn()?;
+    child.stdin.take().unwrap().write_all(&serde_json::to_vec(&job)?)?;
+    let (mut files, mut notes) = (vec![], vec![]);
+    for m in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Msg>(&l).ok()) {
+        match m {
+            Msg::Output(p) => files.push(p),
+            Msg::Note(n) => notes.push(n),
+            Msg::Error(e) => { let _ = child.wait(); anyhow::bail!(e) }
+            Msg::Done => { let _ = child.wait(); return Ok((files, notes)); }
+            _ => {}
+        }
+    }
+    let _ = child.wait();
+    anyhow::bail!("It stopped before it finished.")
 }
 
 pub fn icon(id: &str) -> &'static str {

@@ -61,6 +61,8 @@ pub enum Field {
     Multiline,
     Check,
     Choice,
+    /// A place for someone's digital signature
+    Sign,
     /// One button of a group: fields drawn with the same name belong together
     Radio,
 }
@@ -80,7 +82,7 @@ pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str
         Err(_) => vec![],
     };
     let taken: Vec<String> = fields.iter().filter_map(|f| doc.dereference(f).ok()?.1.as_dict().ok()?.get(b"T").ok().map(untext)).collect();
-    let base = if name.trim().is_empty() { match kind { Field::Check => "Checkbox", Field::Choice => "List", Field::Radio => "Choice", _ => "Text" } } else { name.trim() };
+    let base = if name.trim().is_empty() { match kind { Field::Check => "Checkbox", Field::Choice => "List", Field::Sign => "Signature", Field::Radio => "Choice", _ => "Text" } } else { name.trim() };
     let group = fields.iter().filter_map(|f| f.as_reference().ok()).find(|f| kind == Field::Radio && doc.get_dictionary(*f).is_ok_and(|d| d.get(b"T").map(untext).is_ok_and(|t| t == base) && d.get(b"Ff").and_then(|f| f.as_i64()).unwrap_or(0) & (1 << 15) != 0));
     let name = (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") }).find(|n| !taken.contains(n)).unwrap();
     // Fonts the viewer needs to draw answers
@@ -115,6 +117,12 @@ pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str
             f.set("AS", "Off");
             f.set("DA", text("/ZaDb 0 Tf 0 g"));
             f.set("AP", dictionary! { "N" => dictionary! { "Yes" => on, "Off" => off } });
+        }
+        Field::Sign => {
+            f.set("FT", "Sig");
+            f.remove(b"BS");
+            let n = ap(doc, format!("q 0.95 0.97 1 rg 0 0 {w:.2} {h:.2} re f Q {frame} BT /Helv {size:.1} Tf 0.45 0.5 0.55 rg 5 {:.2} Td (Sign here) Tj ET", (h - size * 0.7) / 2.));
+            f.set("AP", dictionary! { "N" => n });
         }
         Field::Radio => {
             let z = w.min(h) - 1.5;
@@ -327,6 +335,12 @@ pub fn is_date(doc: &Document, i: usize, index: usize) -> bool {
         let f = dict(doc, dict(doc, d, b"AA")?, b"F")?;
         Some(untext(doc.dereference(f.get(b"JS").ok()?).ok()?.1).contains("AFDate_"))
     })().unwrap_or(false)
+}
+/// Name of the empty signature field that is box number `index` on page `i`
+pub fn empty_sign(doc: &Document, i: usize, index: usize) -> Option<String> {
+    let p = doc.get_dictionary(page_id(doc, i).ok()?).ok()?;
+    let id = doc.dereference(p.get(b"Annots").ok()?).ok()?.1.as_array().ok()?.get(index)?.as_reference().ok()?;
+    fields(doc).into_iter().find(|f| f.id == id && f.kind == b"Sig" && !doc.get_dictionary(id).is_ok_and(|d| d.has(b"V") || dict(doc, d, b"Parent").is_some_and(|p| p.has(b"V")))).map(|f| f.name)
 }
 /// Any text into a text field or list.
 pub fn put_text(doc: &mut Document, id: ObjectId, s: &str, flags: i64) -> Result<()> {

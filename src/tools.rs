@@ -245,6 +245,12 @@ impl Scratch {
     pub fn new() -> Result<Scratch> {
         let d = std::env::temp_dir().join(format!("pagewright-{}-{:08x}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir(&d)?;
+        // Other people on this computer must not see what passes through.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Scratch(d))
     }
 }
@@ -723,7 +729,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     let id = std::fs::read(get("id")).with_context(|| get("id").to_string())?;
                     // Earlier signatures stay valid only if their bytes are left alone.
                     let raw = d.raw().to_vec();
-                    let (v, who) = crate::cert::sign(&raw, &id, get("id_password"), get("reason"), get("place"), get("show") == "yes")?;
+                    let (v, who) = crate::cert::sign(&raw, &id, get("id_password"), get("reason"), get("place"), if get("show") == "yes" { crate::cert::Spot::Corner } else { crate::cert::Spot::Hidden })?;
                     notes.push(format!("Signed as {who}. Any later change to the file will show the signature as broken."));
                     done.push((format!("{name} signed"), "pdf", v));
                 }
@@ -895,6 +901,10 @@ pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
         bail!("LibreOffice could not convert {}. {}", f.display(), String::from_utf8_lossy(&r.stderr).trim());
     }
     Ok(made)
+}
+/// Tools the editor can run on the open document itself
+pub fn in_place(id: &str) -> bool {
+    find(id).is_some_and(chains) && !matches!(id, "split" | "extract" | "protect" | "unlock" | "certsign" | "repair" | "poster")
 }
 /// Tools that turn a PDF into a PDF, and so can follow one another
 pub fn chains(t: &Tool) -> bool {

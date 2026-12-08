@@ -29,6 +29,42 @@ pub struct Config {
     pub spell_lang: String,
     /// Fingerprints of signers the person chose to trust
     pub trusted: Vec<String>,
+    pub stamps: Vec<MyStamp>,
+    /// Page last looked at, newest last
+    pub places: Vec<(PathBuf, usize)>,
+    pub tabs: Vec<PathBuf>,
+    /// Don't bring back last session's tabs
+    pub no_reopen: bool,
+    /// Changed shortcuts: action and keys
+    pub keys: std::collections::BTreeMap<String, String>,
+    pub cert_id: String,
+}
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct MyStamp {
+    pub text: String,
+    pub color: Rgb,
+    /// File name in the settings folder
+    pub picture: Option<String>,
+}
+/// Every action that can have a shortcut: name, words, keys at first
+const KEYS: [(&str, &str, &str); 24] = [
+    ("open", "Open", "Ctrl+O"), ("save", "Save", "Ctrl+S"), ("saveas", "Save as", "Ctrl+Shift+S"), ("print", "Print", "Ctrl+P"), ("close", "Close tab", "Ctrl+W"), ("undo", "Undo", "Ctrl+Z"), ("redo", "Redo", "Ctrl+Y"), ("find", "Find", "Ctrl+F"),
+    ("present", "Present full screen", "F5"), ("zoomin", "Zoom in", "Ctrl+Plus"), ("zoomout", "Zoom out", "Ctrl+Minus"), ("zoom1", "Actual size", "Ctrl+0"), ("split", "Side by side", "F6"), ("spell", "Check spelling", "F7"),
+    ("select", "Select tool", "Ctrl+1"), ("edit", "Edit text", "Ctrl+2"), ("addtext", "Add text", "Ctrl+3"), ("highlight", "Highlight", "Ctrl+4"), ("pen", "Draw", "Ctrl+5"), ("note", "Note", "Ctrl+6"), ("textbox", "Text box", ""), ("sign", "Sign", ""), ("redact", "Redact", ""), ("measure", "Measure", ""),
+];
+fn parse_keys(s: &str) -> Option<KeyboardShortcut> {
+    let mut m = Modifiers::NONE;
+    let mut key = None;
+    for p in s.split('+').map(str::trim) {
+        match p {
+            "Ctrl" => m = m | Modifiers::COMMAND,
+            "Shift" => m = m | Modifiers::SHIFT,
+            "Alt" => m = m | Modifiers::ALT,
+            p => key = Key::from_name(p),
+        }
+    }
+    Some(KeyboardShortcut::new(m, key?))
 }
 fn cfg_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pagewright")
@@ -58,6 +94,9 @@ pub enum Pick {
     SignImage,
     InsertPdf,
     ReplacePicture,
+    StampPicture,
+    CertId,
+    SaveSigned,
     SaveAs(u64),
     Extract(u64),
 }
@@ -74,8 +113,15 @@ enum Modal {
     Redact { id: u64, save_as: bool },
     Note { page: usize, index: Option<usize>, at: Pt, text: String },
     Sign { tab: SignTab, strokes: Vec<Vec<(f32, f32)>>, name: String, photo: Option<Armed>, blue: bool },
-    #[cfg_attr(windows, allow(dead_code))]
-    Print { list: Vec<String>, which: usize, copies: u32, pages: String },
+    #[cfg(not(windows))]
+    Print(Box<PrintBox>),
+    /// A tool run on the open document itself
+    Quick(Box<ToolPage>),
+    Lock { new: String, again: String },
+    Certify { spot: crate::cert::Spot, password: String, reason: String, place: String },
+    Stamp { text: String, color: Rgb },
+    /// Action waiting for its new keys
+    Settings(Option<&'static str>),
     About,
     Link { page: usize, rect: Rect, url: String, to: usize, web: bool },
     Crop { page: usize, rect: Rect },
@@ -106,6 +152,25 @@ enum Tab {
     Protect,
     View,
 }
+#[cfg(not(windows))]
+struct PrintBox {
+    list: Vec<String>,
+    which: usize,
+    copies: u32,
+    pages: String,
+    fit: bool,
+    choices: Vec<print::Choice>,
+    /// Number in the list of pages being printed
+    at: usize,
+    look: Option<(String, egui::TextureHandle)>,
+}
+/// A second, read-only look at a document.
+struct Split {
+    of: u64,
+    version: usize,
+    view: Box<DocView>,
+    together: bool,
+}
 struct Toast {
     text: String,
     bad: bool,
@@ -118,11 +183,15 @@ const SUMS: [(&str, &str); 6] = [("", "Typed in by hand"), ("SUM", "Sum"), ("PRD
 enum Piece {
     File(PathBuf),
     Sheets(Vec<(PathBuf, f64)>),
+    /// A finished PDF, and what the tool had to say
+    Done(Vec<u8>, Vec<String>),
 }
 #[derive(Clone)]
 enum Goal {
     /// Into this document, before this page
     Insert(u64, usize),
+    /// Swap this document's contents, if it is still at this version
+    Replace(u64, usize, &'static str),
     /// A new document per file
     Open,
 }
@@ -151,6 +220,12 @@ pub struct App {
     /// Pages being dragged to another PDF
     carry: Option<(u64, Vec<usize>)>,
     radio: String,
+    split: Option<Split>,
+    signed_bytes: Vec<u8>,
+    /// Tabs and pages as last written down
+    noted: (f64, Vec<(PathBuf, usize)>),
+    leaving: bool,
+    filter: (String, &'static str, bool),
     /// Pages copied with Ctrl+C, as a small PDF
     copied: Option<(Pdf, usize)>,
     ctx: egui::Context,
@@ -220,13 +295,18 @@ impl App {
         let (recovery, lost) = recover::Recovery::start(&cfg_dir().join("recovery"));
         let modal = (!lost.is_empty()).then_some(Modal::Recover(lost));
         let mut a = App {
-            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), copied: None,
+            work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), split: None, signed_bytes: vec![], noted: (0., vec![]), leaving: false, filter: (String::new(), "", false), copied: None,
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
-            pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), area: false, scale: 1., unit: "in".into(), image: None, signature },
+            pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), stamp_pic: None, area: false, scale: 1., unit: "in".into(), image: None, signature },
             modal, toasts: vec![], tx, rx, after_open: None, after_save: None, quitting: false, tab: Tab::Edit, voice: None, match_case: false, drops,
         };
         if let Err(e) = crate::ffi::init() {
             a.fail(e);
+        }
+        if files.is_empty() && !a.cfg.no_reopen {
+            // Locked ones would each ask for a password; leave those to Recent.
+            for f in a.cfg.tabs.clone().into_iter().filter(|f| Pdf::open(f, None).is_ok()).take(20) { a.open_path(f, None); }
+            a.toasts.clear();
         }
         files.into_iter().for_each(|f| a.open_path(f, None));
         a
@@ -265,7 +345,9 @@ impl App {
                 d.add_filter("Documents and spreadsheets", &both(tools::OFFICE_EXT)).add_filter("Pictures", &both(tools::IMG_EXT))
             }
             Pick::ToolFiles => { let e = self.tool.as_ref().map(|t| t.exts()).unwrap_or(&["pdf"]); if e.is_empty() { d } else { d.add_filter("Files", e) } }
-            Pick::Image | Pick::SignImage | Pick::ReplacePicture => d.add_filter("Pictures", tools::IMG_EXT),
+            Pick::CertId => d.add_filter("Digital ID", &["p12", "pfx"]),
+            Pick::SaveSigned => { let t = self.doc().map(|d| d.title.clone()).unwrap_or_default(); d.add_filter("PDF", &["pdf"]).set_file_name(format!("{} signed.pdf", t.trim_end_matches(".pdf"))) }
+            Pick::Image | Pick::SignImage | Pick::ReplacePicture | Pick::StampPicture => d.add_filter("Pictures", tools::IMG_EXT),
             Pick::ToolDir | Pick::ToolFolder(_) | Pick::Attach => d,
             Pick::ToolOpt(k) | Pick::StepOpt(_, k) => {
                 let ext = tools::TOOLS.iter().flat_map(|t| t.opts).find_map(|o| match o { tools::Opt::File(x, _, e) if x == k => Some(*e), _ => None }).unwrap_or(&[]);
@@ -287,7 +369,7 @@ impl App {
             let r = match what {
                 Pick::Open | Pick::ToolFiles | Pick::InsertPdf => d.pick_files(),
                 Pick::ToolDir | Pick::ToolFolder(_) => d.pick_folder().map(|p| vec![p]),
-                Pick::SaveAs(_) | Pick::Extract(_) => d.save_file().map(|p| vec![if p.extension().is_none() { p.with_extension("pdf") } else { p }]),
+                Pick::SaveAs(_) | Pick::Extract(_) | Pick::SaveSigned => d.save_file().map(|p| vec![if p.extension().is_none() { p.with_extension("pdf") } else { p }]),
                 Pick::SaveAttachment(..) => d.save_file().map(|p| vec![p]),
                 _ => d.pick_file().map(|p| vec![p]),
             };
@@ -333,6 +415,26 @@ impl App {
                     self.pens.image = Some(Armed { tex: to_tex(&self.ctx, "img", &img), img, jpeg });
                     self.mode = Mode::Image;
                     self.say("Click the page where the picture should go.");
+                }
+            }
+            Pick::CertId => { self.cfg.cert_id = files[0].to_string_lossy().into_owned(); self.cfg.save(); }
+            Pick::SaveSigned => {
+                let r = tools::write_atomic(&files[0], &std::mem::take(&mut self.signed_bytes));
+                if self.check(r).is_some() { self.open_path(files[0].clone(), None); self.say("Signed and saved."); }
+            }
+            Pick::StampPicture => {
+                if let Some((img, _)) = self.check(tools::load_image(&files[0])) {
+                    let name = format!("stamp-{:08x}.png", rand::random::<u32>());
+                    let z = 1200. / img.width().max(img.height()) as f64;
+                    let img = if z < 1. { image::imageops::resize(&img, (img.width() as f64 * z) as u32 + 1, (img.height() as f64 * z) as u32 + 1, image::imageops::FilterType::Lanczos3) } else { img };
+                    let _ = std::fs::create_dir_all(cfg_dir());
+                    let r = img.save(cfg_dir().join(&name)).map_err(anyhow::Error::from);
+                    if self.check(r).is_some() {
+                        self.cfg.stamps.push(MyStamp { text: files[0].file_stem().unwrap_or_default().to_string_lossy().into_owned(), color: [0; 3], picture: Some(name) });
+                        self.cfg.save();
+                        self.modal = None;
+                        self.use_stamp(self.cfg.stamps.len() - 1);
+                    }
                 }
             }
             Pick::ReplacePicture => {
@@ -413,6 +515,7 @@ impl App {
         let read = |name: &str, p: &Piece| -> Result<Pdf> {
             match p {
                 Piece::Sheets(v) => tools::bind(v),
+                Piece::Done(v, _) => Pdf::load(Arc::new(v.clone()), None),
                 Piece::File(f) if tools::IMG_EXT.contains(&ext(f).as_str()) => {
                     let (img, jpg) = tools::load_image(f)?;
                     let z = 0.75f64.min(1000. / img.width().max(img.height()) as f64);
@@ -427,6 +530,18 @@ impl App {
             }
         };
         match goal {
+            Goal::Replace(id, version, name) => {
+                let Some(Piece::Done(v, notes)) = pieces.into_iter().next().map(|p| p.1) else { return };
+                let Some(d) = self.by_id(id) else { return };
+                d.settle();
+                if Arc::as_ptr(d.data()) as usize != version { return self.fail(format!("{name}: you changed the PDF while this was running, so the result was dropped. Run it again.")); }
+                if !v.is_empty() {
+                    let r = d.pages_op(|p| p.replace_with(v));
+                    if self.check(r).is_none() { return; }
+                }
+                let t = notes.join(" ");
+                self.say(if t.is_empty() { format!("{name}: done. Ctrl+Z undoes it.") } else { t });
+            }
             Goal::Open => for (name, p) in pieces {
                 let r = read(&name, &p).and_then(|p| DocView::new(self.next_id, Arc::new(p.save()?), None, None));
                 if let Some(mut d) = self.check(r) {
@@ -488,6 +603,8 @@ impl App {
         let r = std::fs::read(&l.copy).map_err(anyhow::Error::from).and_then(|b| DocView::new(self.next_id, Arc::new(b), l.path.clone(), password.clone()));
         match r {
             Ok(mut d) => {
+                // It may already be back from last session's tabs.
+                if l.path.is_some() { self.docs.retain(|x| x.dirty || x.path != l.path); }
                 (d.title, d.dirty) = (l.title.clone(), true);
                 self.next_id += 1;
                 self.active = Some(d.id);
@@ -636,6 +753,89 @@ impl App {
         for i in 0..d.sizes.len() { v.extend(crate::forms::blanks(&d.pdf, i).unwrap_or_default().into_iter().map(|b| (i, b))); d.pdf.trim_pages(24); }
         if v.is_empty() { self.say("No blanks found. Add fields by hand with the buttons here."); } else { self.modal = Some(Modal::Blanks(v)); }
     }
+    fn use_stamp(&mut self, n: usize) {
+        let Some(s) = self.cfg.stamps.get(n).cloned() else { return };
+        self.pens.stamp = s.text.clone();
+        self.pens.stamp_pic = s.picture.as_ref().and_then(|p| image::open(cfg_dir().join(p)).ok()).map(|i| { let img = i.to_rgba8(); Armed { tex: to_tex(&self.ctx, "stamp", &img), img, jpeg: None } });
+        if s.picture.is_none() { self.pens.ink = s.color; }
+        self.set_mode(Mode::Stamp);
+    }
+    /// Run a tool on a copy in the background, then put the result into the open document.
+    fn run_here(&mut self, t: &ToolPage) {
+        let Some(d) = self.doc() else { return };
+        d.settle();
+        if d.read_only { return self.fail(ERR_RESTRICTED); }
+        let (id, version, data, name) = (d.id, Arc::as_ptr(d.data()) as usize, d.data().clone(), t.tool.name);
+        let (tool, opts) = (t.tool.id.to_string(), t.opts.clone());
+        self.background(name.into(), Goal::Replace(id, version, name), move |dir| {
+            let (input, out) = (dir.join("This PDF.pdf"), dir.join("out"));
+            std::fs::write(&input, &**data)?;
+            let (files, notes) = home::run_job(cli::Job { tool, files: vec![input], out: Some(out), opts })?;
+            let notes = notes.into_iter().map(|n| n.trim_start_matches("This PDF: ").to_string()).collect();
+            Ok(vec![(String::new(), Piece::Done(files.first().map(std::fs::read).transpose()?.unwrap_or_default(), notes))])
+        });
+    }
+    /// Remember the page in every open PDF, and which are open.
+    fn note_places(&mut self, now: bool) {
+        let t = self.ctx.input(|i| i.time);
+        if self.leaving || (!now && t < self.noted.0) { return; }
+        let v: Vec<(PathBuf, usize)> = self.docs.iter().filter_map(|d| Some((d.path.clone()?, d.page))).collect();
+        if v != self.noted.1 {
+            self.cfg.places.retain(|p| !v.iter().any(|x| x.0 == p.0));
+            self.cfg.places.extend(v.iter().cloned());
+            let extra = self.cfg.places.len().saturating_sub(300);
+            self.cfg.places.drain(..extra);
+            self.cfg.tabs = v.iter().map(|x| x.0.clone()).collect();
+            self.cfg.save();
+        }
+        self.noted = (t + 5., v);
+    }
+    fn toggle_split(&mut self, of: Option<u64>) {
+        if self.split.is_some() && of.is_none() { self.split = None; return; }
+        let Some(id) = of.or(self.active) else { return };
+        let Some(d) = self.by_id(id) else { return };
+        d.settle();
+        let (data, title, page) = (d.data().clone(), d.title.clone(), d.page);
+        let version = Arc::as_ptr(&data) as usize;
+        let together = self.split.as_ref().is_some_and(|s| s.together);
+        let r = DocView::new(u64::MAX - id, data, None, None);
+        if let Some(mut v) = self.check(r) {
+            (v.title, v.read_only, v.side) = (title, true, Side::None);
+            v.go(page);
+            self.split = Some(Split { of: id, version, view: Box::new(v), together });
+        }
+    }
+    fn split_ui(&mut self, ctx: &egui::Context) {
+        let Some(of) = self.split.as_ref().map(|s| s.of) else { return };
+        // Follow changes made on the left.
+        match self.docs.iter().find(|d| d.id == of).map(|d| d.data().clone()) {
+            None => { self.split = None; return; }
+            Some(data) => { let s = self.split.as_mut().unwrap(); let v = Arc::as_ptr(&data) as usize; if v != s.version && s.view.follow(data).is_ok() { s.version = v; } }
+        }
+        let names: Vec<(u64, String)> = self.docs.iter().map(|d| (d.id, d.title.clone())).collect();
+        let lead = self.doc().map(|d| d.place());
+        let (mut s, mut pick, mut close) = (self.split.take().unwrap(), None, false);
+        let dark = self.dark;
+        egui::SidePanel::right("split").resizable(true).default_width(ctx.screen_rect().width() * 0.42).min_width(220.).frame(egui::Frame::new().fill(theme::canvas(dark))).show(ctx, |ui| {
+            egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(6).show(ui, |ui| ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("splitof").selected_text(short(&s.view.title, 26)).width(170.).show_ui(ui, |ui| for (id, t) in &names { if ui.selectable_label(*id == s.of, short(t, 40)).clicked() { pick = Some(*id); } });
+                ui.checkbox(&mut s.together, "Scroll together");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
+            }));
+            if let (true, Some(p)) = (s.together, lead) { s.view.follow_place(p); }
+            let mut mode = Mode::Select;
+            let mut acts = vec![];
+            s.view.keys_on = false;
+            s.view.canvas(ui, &mut mode, &mut self.pens, &mut acts);
+        });
+        if !close { self.split = Some(s); }
+        if pick.is_some() { self.toggle_split(pick); }
+    }
+    fn certify(&mut self, spot: crate::cert::Spot) {
+        let Some(d) = self.doc() else { return };
+        if d.password.is_some() { return self.fail("Password-protected PDFs can’t be signed. Remove the password first (Protect, Password)."); }
+        self.modal = Some(Modal::Certify { spot, password: String::new(), reason: String::new(), place: String::new() });
+    }
     fn check_signs(&mut self) {
         let Some(d) = self.doc() else { return };
         let Some(p) = d.path.clone() else { return self.say("This PDF hasn’t been saved yet, so it has no signatures.") };
@@ -657,6 +857,8 @@ impl App {
                 Ok(d) => {
                     if d.signed && !d.read_only { self.say("This PDF is digitally signed. Saving changes to it will make the signature show as broken."); }
                     if d.read_only { self.say("The author restricted changes to this PDF, so it opened for reading only."); }
+                    let mut d = d;
+                    if let Some(p) = self.cfg.places.iter().find(|p| p.0 == path).map(|p| p.1).filter(|p| *p > 0) { d.go(p); }
                     self.active = Some(d.id);
                     self.next_id += 1;
                     self.docs.push(d);
@@ -730,6 +932,7 @@ impl App {
             let t = d.finish_typing();
             d.settle();
             d.sel = None;
+            d.poly = None;
             d.grid = false;
             // With text already selected, the markup buttons act on it straight away.
             let act = m.markup().filter(|_| d.text_sel.is_some_and(|s| s.2 > s.1));
@@ -806,7 +1009,7 @@ impl App {
         #[cfg(not(windows))]
         {
             let list = print::printers();
-            if list.is_empty() { self.fail("No printers found. Add one in your system’s printer settings (this uses CUPS), then try again."); } else { self.modal = Some(Modal::Print { list, which: 0, copies: 1, pages: Self::page_list(only) }); }
+            if list.is_empty() { self.fail("No printers found. Add one in your system’s printer settings (this uses CUPS), then try again."); } else { let choices = print::choices(&list[0]); self.modal = Some(Modal::Print(Box::new(PrintBox { list, which: 0, copies: 1, pages: Self::page_list(only), fit: true, choices, at: 0, look: None }))); }
         }
     }
 
@@ -827,26 +1030,46 @@ impl App {
         }
     }
     fn shortcuts(&mut self) {
-        let c = Modifiers::COMMAND;
-        let s = c | Modifiers::SHIFT;
-        let hit = |m: Modifiers, k: Key| self.ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        let (save_as, redo2) = (hit(s, Key::S), hit(s, Key::Z));
-        let (open, save, undo, redo, find, prn, close) = (hit(c, Key::O), hit(c, Key::S), self.ctx.memory(|m| m.focused().is_none_or(|f| f == doc::form_keys())) && hit(c, Key::Z), hit(c, Key::Y), hit(c, Key::F), hit(c, Key::P), hit(c, Key::W));
-        let z = if hit(c, Key::Plus) || hit(c, Key::Equals) { 1.2 } else if hit(c, Key::Minus) { 1. / 1.2 } else { 1. };
-        let (reset, f5) = (hit(c, Key::Num0), hit(Modifiers::NONE, Key::F5));
-        if open { self.pick(Pick::Open); }
-        let Some(id) = self.active else { return };
-        if f5 { let on = self.doc().is_some_and(|d| d.present); self.present(!on); }
-        if save || save_as { self.save(id, save_as); }
-        if prn { self.print(); }
-        if close { self.close(id); }
+        // Longest first, or Ctrl+S would also take Ctrl+Shift+S.
+        let mut list: Vec<(&'static str, KeyboardShortcut)> = KEYS.iter().filter_map(|(id, _, d)| Some((*id, parse_keys(self.cfg.keys.get(*id).map(String::as_str).unwrap_or(d))?))).collect();
+        list.sort_by_key(|(_, k)| std::cmp::Reverse([k.modifiers.command, k.modifiers.shift, k.modifiers.alt].iter().filter(|x| **x).count()));
+        let typing = self.ctx.memory(|m| m.focused().is_some_and(|f| f != doc::form_keys()));
+        let mut hits: Vec<&str> = vec![];
+        for (id, k) in list {
+            // Text boxes have an undo of their own.
+            if typing && matches!(id, "undo" | "redo") { continue; }
+            if self.ctx.input_mut(|i| i.consume_shortcut(&k)) { hits.push(id); }
+        }
+        let extra = |m: Modifiers, k: Key| self.ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if !typing && extra(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) { hits.push("redo"); }
+        if extra(Modifiers::COMMAND, Key::Equals) { hits.push("zoomin"); }
         let t = self.ctx.input(|i| i.time);
-        if let Some(d) = self.doc() {
-            if undo { d.step(true); }
-            if redo || redo2 { d.step(false); }
-            if find { d.search.open = true; d.search.focus = true; }
-            if z != 1. { d.set_zoom(d.zoom * z, t); }
-            if reset { d.set_zoom(1., t); }
+        for h in hits {
+            if h == "open" { self.pick(Pick::Open); }
+            let Some(id) = self.active else { continue };
+            let ro = self.doc().is_some_and(|d| d.read_only);
+            let tool = match h { "select" => Some((Mode::Select, self.tab)), "edit" => Some((Mode::Edit, Tab::Edit)), "addtext" => Some((Mode::AddText, Tab::Edit)), "highlight" => Some((Mode::Highlight, Tab::Comment)), "pen" => Some((Mode::Pen, Tab::Comment)), "note" => Some((Mode::Note, Tab::Comment)), "textbox" => Some((Mode::TextBox, Tab::Comment)), "sign" => Some((Mode::Sign, Tab::Forms)), "redact" => Some((Mode::Redact, Tab::Protect)), "measure" => Some((Mode::Measure, Tab::Comment)), _ => None };
+            if let Some((m, tab)) = tool { if !ro || matches!(m, Mode::Select | Mode::Measure) { self.tab = tab; self.set_mode(m); } continue; }
+            match h {
+                "present" => { let on = self.doc().is_some_and(|d| d.present); self.present(!on); }
+                "save" => self.save(id, false),
+                "saveas" => self.save(id, true),
+                "print" => self.print(),
+                "close" => self.close(id),
+                "split" => self.toggle_split(None),
+                "spell" => if !ro { self.open_spell(); },
+                _ => {}
+            }
+            let Some(d) = self.doc() else { continue };
+            match h {
+                "undo" => d.step(true),
+                "redo" => d.step(false),
+                "find" => { d.search.open = true; d.search.focus = true; }
+                "zoomin" => d.set_zoom(d.zoom * 1.2, t),
+                "zoomout" => d.set_zoom(d.zoom / 1.2, t),
+                "zoom1" => d.set_zoom(1., t),
+                _ => {}
+            }
         }
     }
 
@@ -908,6 +1131,13 @@ impl App {
     }
     /// Open a batch tool with the current document already in it.
     fn open_tool(&mut self, id: &str) {
+        if tools::in_place(id) {
+            let count = self.doc().map(|d| d.sizes.len());
+            let mut t = ToolPage::new(tools::find(id).unwrap());
+            t.count = count;
+            self.modal = Some(Modal::Quick(Box::new(t)));
+            return;
+        }
         let Some(d) = self.doc() else { return };
         if d.dirty || d.path.is_none() { return self.fail("Save your changes first, then run this tool."); }
         let p = d.path.clone().unwrap();
@@ -977,7 +1207,7 @@ impl App {
             let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro || *x == Mode::Select || *x == Mode::Snapshot || *x == Mode::Measure) { set = Some(*x); } };
             match self.tab {
                 Tab::Edit => {
-                    m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
+                    m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::SHAPES, "Shapes", Mode::Shapes), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
                     if big(ui, ic::TEXT_AA, "Spelling", false, !ro) { self.open_spell(); }
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
@@ -999,11 +1229,11 @@ impl App {
                 }
                 Tab::Forms => {
                     m(ui, &[(ic::CURSOR, "Fill in", Mode::Select), (ic::SIGNATURE, "Sign", Mode::Sign)]);
-                    if big(ui, ic::SEAL_CHECK, "Certificate", false, true) { self.open_tool("certsign"); }
+                    if big(ui, ic::SEAL_CHECK, "Certificate", mode == Mode::Certify, !ro) { self.set_mode(Mode::Certify); }
                     if big(ui, ic::SEAL_QUESTION, "Check", false, true) { self.check_signs(); }
                     ui.separator();
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro) { set = Some(*x); } };
-                    m(ui, &[(ic::TEXTBOX, "Text field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::RADIO_BUTTON, "Radio", Mode::Field(Field::Radio)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice))]);
+                    m(ui, &[(ic::TEXTBOX, "Text field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::RADIO_BUTTON, "Radio", Mode::Field(Field::Radio)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice)), (ic::SIGNATURE, "Sign here", Mode::Field(Field::Sign))]);
                     if big(ui, ic::MAGIC_WAND, "Find blanks", false, !ro) { self.open_blanks(); }
                 }
                 Tab::Pages => {
@@ -1017,7 +1247,7 @@ impl App {
                 Tab::Protect => {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::DETECTIVE, "Redact", Mode::Redact)]);
                     ui.separator();
-                    if big(ui, ic::LOCK, "Password", false, !ro) { self.open_tool("protect"); }
+                    if big(ui, ic::LOCK, "Password", false, !ro) { self.modal = Some(Modal::Lock { new: String::new(), again: String::new() }); }
                     if big(ui, ic::INFO, "Properties", false, true) { self.show_info(); }
                     if big(ui, ic::PAPERCLIP, "Attachments", false, true) { self.show_files(); }
                     if big(ui, ic::PERSON_ARMS_SPREAD, "Accessibility", false, !ro) { self.open_access(); }
@@ -1025,6 +1255,8 @@ impl App {
                 Tab::View => {
                     if big(ui, ic::ARROWS_OUT_LINE_HORIZONTAL, "Fit width", fit == Fit::Width, true) { self.doc().unwrap().fit = Fit::Width; }
                     if big(ui, ic::FRAME_CORNERS, "Fit page", fit == Fit::Page, true) { let d = self.doc().unwrap(); d.fit = Fit::Page; let p = d.page; d.go(p); }
+                    let on = self.split.is_some();
+                    if big(ui, ic::COLUMNS, "Side by side", on, true) { self.toggle_split(None); }
                     if big(ui, ic::BOOK_OPEN, "Two pages", two, true) { let d = self.doc().unwrap(); d.two_up = !two; let p = d.page; d.go(p); }
                     ui.separator();
                     if big(ui, ic::PALETTE, "Sepia", paper == Paper::Sepia, true) { self.doc().unwrap().set_paper(if paper == Paper::Sepia { Paper::White } else { Paper::Sepia }); }
@@ -1053,6 +1285,7 @@ impl App {
         let mut new_mode = None;
         let mut acts = vec![];
         let mut reply = None;
+        let mut my_stamp = None;
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(30.);
             let hint = |ui: &mut Ui, s: &str| { ui.label(RichText::new(s).color(theme::muted(ui))); };
@@ -1101,8 +1334,19 @@ impl App {
                 return;
             }
             if d.sel.is_some() {
-                let what = match d.sel.as_ref().unwrap() { Sel::Item(_, i) if i.kind == ItemKind::Image => "Picture selected", Sel::Item(..) => "Text selected", Sel::Annot(_, a) if a.subtype == AN_WIDGET => "Field selected", Sel::Annot(..) => "Markup selected" };
+                let what = match d.sel.as_ref().unwrap() { Sel::Shape(..) => "Shape selected", Sel::Item(_, i) if i.kind == ItemKind::Image => "Picture selected", Sel::Item(..) => "Text selected", Sel::Annot(_, a) if a.subtype == AN_WIDGET => "Field selected", Sel::Annot(..) => "Markup selected" };
                 ui.label(what);
+                if matches!(d.sel, Some(Sel::Shape(..))) {
+                    for c in [[0xC6, 0x28, 0x28], [0x1E, 0x55, 0xB3], [0x2E, 0x7D, 0x32], [0xE0, 0x7B, 0x00], [0x11, 0x11, 0x11], [0xFF, 0xFF, 0xFF]] {
+                        let (r, resp) = ui.allocate_exact_size(vec2(22., 22.), egui::Sense::click());
+                        ui.painter().circle(r.center(), 9., Color32::from_rgb(c[0], c[1], c[2]), egui::Stroke::new(1.0_f32, Color32::from_black_alpha(90)));
+                        if resp.clicked() { msg = d.paint_selected(c, None); }
+                    }
+                    ui.color_edit_button_srgb(&mut self.pens.ink);
+                    if ui.button("Use color").clicked() { msg = d.paint_selected(self.pens.ink, None); }
+                    ui.add(egui::DragValue::new(&mut self.pens.width).range(0.25..=30.0).speed(0.1).suffix(" pt"));
+                    if ui.button("Use color and thickness").clicked() { msg = d.paint_selected(self.pens.ink, Some(self.pens.width)); }
+                }
                 if let Some(Sel::Item(p, i)) = d.sel.clone().filter(|s| matches!(s, Sel::Item(_, i) if i.kind == ItemKind::Image)) {
                     if ui.button(ic::ARROW_COUNTER_CLOCKWISE).on_hover_text("Turn left").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, -1)); }
                     if ui.button(ic::ARROW_CLOCKWISE).on_hover_text("Turn right").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, 1)); }
@@ -1135,6 +1379,8 @@ impl App {
                     hint(ui, "Click text to change it. Drag text or pictures to move them.");
                 }
                 Mode::Link => hint(ui, "Drag a box over what should be clickable."),
+                Mode::Shapes => hint(ui, "Click a line or shape to select it. Drag to move, pull a corner to resize."),
+                Mode::Certify => hint(ui, "Drag a box where your digital signature should go, or click a “Sign here” field in Fill in mode."),
                 Mode::TextBox => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Click the page, or drag out a box."); }
                 Mode::Callout => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Drag from the thing you mean to where the words should go."); }
                 Mode::PicCrop => hint(ui, "Drag a box around the part of the picture to keep. The rest is removed from the file."),
@@ -1159,20 +1405,30 @@ impl App {
                     hint(ui, "Drag across text.");
                 }
                 m if m.draws() => {
-                    for (g, t, x) in [(ic::SCRIBBLE, "Pen", Mode::Pen), (ic::MARKER_CIRCLE, "Marker (Shift for straight)", Mode::Marker), (ic::RECTANGLE, "Rectangle", Mode::Box), (ic::CIRCLE, "Ellipse", Mode::Ellipse), (ic::LINE_SEGMENT, "Line", Mode::Line), (ic::ARROW_UP_RIGHT, "Arrow", Mode::Arrow)] {
+                    for (g, t, x) in [(ic::SCRIBBLE, "Pen", Mode::Pen), (ic::MARKER_CIRCLE, "Marker (Shift for straight)", Mode::Marker), (ic::RECTANGLE, "Rectangle", Mode::Box), (ic::CIRCLE, "Ellipse", Mode::Ellipse), (ic::LINE_SEGMENT, "Line", Mode::Line), (ic::ARROW_UP_RIGHT, "Arrow", Mode::Arrow), (ic::POLYGON, "Polygon: click corners, double-click to finish", Mode::Poly), (ic::CLOUD, "Cloud: click corners, double-click to finish", Mode::Cloud)] {
                         if ui.selectable_label(mode == x, RichText::new(g).size(18.)).on_hover_text(t).clicked() { new_mode = Some(x); }
                     }
                     if mode == Mode::Marker { swatches(ui, &mut self.pens.light, &LIGHT) } else { swatches(ui, &mut self.pens.ink, &INK) }
                     ui.add(egui::Slider::new(&mut self.pens.width, 0.5..=12.).show_value(false)).on_hover_text("Thickness");
-                    if matches!(mode, Mode::Box | Mode::Ellipse) {
+                    if matches!(mode, Mode::Poly | Mode::Cloud) { ui.label(RichText::new("Click the corners, double-click to finish.").color(theme::muted(ui))); }
+                    if matches!(mode, Mode::Box | Mode::Ellipse | Mode::Poly | Mode::Cloud) {
                         ui.checkbox(&mut self.pens.fill, "Fill");
                         if self.pens.fill { ui.color_edit_button_srgb(&mut self.pens.light); }
                     }
                 }
                 Mode::Note => hint(ui, "Click the page where the note should go."),
                 Mode::Stamp => {
-                    for s in ["APPROVED", "REJECTED", "DRAFT", "PAID", "RECEIVED", "COPY"] { if ui.selectable_label(self.pens.stamp == s, s).clicked() { self.pens.stamp = s.into(); } }
-                    ui.add(egui::TextEdit::singleline(&mut self.pens.stamp).desired_width(130.));
+                    if self.pens.stamp_pic.is_some() { ui.label("Picture stamp"); }
+                    for s in ["APPROVED", "REJECTED", "DRAFT", "PAID", "RECEIVED", "COPY"] { if ui.selectable_label(self.pens.stamp == s && self.pens.stamp_pic.is_none(), s).clicked() { self.pens.stamp = s.into(); self.pens.stamp_pic = None; } }
+                    let mut rm = None;
+                    for (n, s) in self.cfg.stamps.iter().enumerate() {
+                        let t = s.text.lines().next().unwrap_or("").to_string();
+                        let r = ui.selectable_label(self.pens.stamp == s.text, format!("{} {}", if s.picture.is_some() { ic::IMAGE } else { ic::STAMP }, short(&t, 18))).on_hover_text("Right-click to delete");
+                        if r.clicked() { my_stamp = Some(n); }
+                        r.context_menu(|ui| if ui.button("Delete").clicked() { rm = Some(n); ui.close_menu(); });
+                    }
+                    if let Some(n) = rm { if let Some(p) = self.cfg.stamps.remove(n).picture { let _ = std::fs::remove_file(cfg_dir().join(p)); } self.cfg.save(); }
+                    if ui.button(format!("{}  New stamp", ic::PLUS)).clicked() { reply = Some(Modal::Stamp { text: "REVIEWED\n{name} {date} {time}".into(), color: self.pens.ink }); }
                     swatches(ui, &mut self.pens.ink, &INK);
                 }
                 Mode::Redact => {
@@ -1191,6 +1447,7 @@ impl App {
         if let Some(r) = msg { self.check(r); }
         self.act(acts);
         if reply.is_some() { self.modal = reply; }
+        if let Some(n) = my_stamp { self.use_stamp(n); }
         if let Some(w) = want { self.pick(w); }
         if sign { self.open_sign(); }
         if let Some(m) = new_mode { self.set_mode(m); }
@@ -1269,8 +1526,10 @@ impl App {
         let ctx = self.ctx.clone();
         let mut keep = true;
         let mut again = false;
+        let mut more = false;
+        let mut settings = false;
         let r = egui::Modal::new("modal".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(&ctx, |ui| {
-            ui.set_width(if matches!(m, Modal::Sign { .. }) { 520. } else { 400. });
+            ui.set_width(match &m { Modal::Sign { .. } => 520., #[cfg(not(windows))] Modal::Print(_) => 590., _ => 400. });
             match &mut m {
                 Modal::Password { path, buf, wrong, lost } => {
                     ui.heading("Password needed");
@@ -1300,7 +1559,7 @@ impl App {
                     ui.label(format!("Not saved: {}", v.join(", ")));
                     ui.horizontal(|ui| {
                         if ui.add(theme::primary("Go back")).clicked() { keep = false; }
-                        if ui.button("Quit anyway").clicked() { keep = false; self.docs.clear(); self.active = None; self.recovery.sync(&[], 0.); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                        if ui.button("Quit anyway").clicked() { keep = false; self.note_places(true); self.leaving = true; self.docs.clear(); self.active = None; self.recovery.sync(&[], 0.); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     });
                 }
                 Modal::Redact { id, save_as } => {
@@ -1380,18 +1639,164 @@ impl App {
                         if ui.button("Cancel").clicked() { keep = false; if self.pens.signature.is_none() { self.mode = Mode::Select; } }
                     });
                 }
-                Modal::Print { list, which, copies, pages } => {
+                #[cfg(not(windows))]
+                Modal::Print(b) => {
                     ui.heading("Print");
-                    egui::ComboBox::from_label("Printer").selected_text(&list[*which]).show_ui(ui, |ui| for (i, p) in list.iter().enumerate() { ui.selectable_value(which, i, p); });
-                    ui.horizontal(|ui| { ui.add(egui::DragValue::new(copies).range(1..=99)); ui.label("copies"); });
-                    ui.add(egui::TextEdit::singleline(pages).hint_text("All pages, or e.g. 1-3, 7"));
+                    let n = self.doc().map(|d| d.sizes.len()).unwrap_or(0);
+                    let list = tools::parse_pages(&b.pages, n);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(320.);
+                            let was = b.which;
+                            egui::ComboBox::from_label("Printer").selected_text(short(&b.list[b.which], 28)).width(200.).show_ui(ui, |ui| for (i, p) in b.list.iter().enumerate() { ui.selectable_value(&mut b.which, i, p); });
+                            if was != b.which { b.choices = print::choices(&b.list[b.which]); }
+                            ui.horizontal(|ui| { ui.add(egui::DragValue::new(&mut b.copies).range(1..=999)); ui.label("copies"); });
+                            ui.horizontal(|ui| { ui.label("Pages"); ui.add(egui::TextEdit::singleline(&mut b.pages).hint_text("All, or e.g. 1-3, 7").desired_width(190.)); });
+                            if let Err(e) = &list { ui.label(RichText::new(e.to_string()).color(theme::GROUP[0])); }
+                            for c in b.choices.iter_mut() {
+                                let cur = c.values.iter().find(|v| v.0 == c.now).map(|v| v.1.clone()).unwrap_or_default();
+                                egui::ComboBox::from_label(c.label).selected_text(short(&cur, 32)).width(200.).show_ui(ui, |ui| for (v, t) in &c.values { ui.selectable_value(&mut c.now, v.clone(), t); });
+                            }
+                            ui.horizontal(|ui| { ui.radio_value(&mut b.fit, true, "Fit to paper"); ui.radio_value(&mut b.fit, false, "Actual size"); });
+                        });
+                        ui.vertical(|ui| {
+                            let Ok(list) = &list else { return };
+                            b.at = b.at.min(list.len().saturating_sub(1));
+                            let Some(p) = list.get(b.at).copied() else { return };
+                            let get = |l: &str| b.choices.iter().find(|c| c.label == l);
+                            let gray = get("Color").is_some_and(|c| c.values.iter().any(|v| v.0 == c.now && v.1 == "Black and white"));
+                            let key = format!("{p}{gray}");
+                            let size = self.doc().map(|d| d.sizes[p]).unwrap_or((612., 792.));
+                            if b.look.as_ref().is_none_or(|l| l.0 != key) {
+                                if let Some(Ok(mut img)) = self.doc().map(|d| d.pdf.render(p, 420. / size.0.max(size.1), true, false)) {
+                                    if gray { img.pixels_mut().for_each(|p| { let g = ((p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8) as u8; *p = image::Rgba([g, g, g, 255]); }); }
+                                    b.look = Some((key, to_tex(&ctx, "print", &img)));
+                                }
+                            }
+                            // The paper as it comes out, turned the way the page lies
+                            let sheet = get("Paper").and_then(|c| print::paper(&c.now)).unwrap_or(size);
+                            let sheet = if (size.0 > size.1) == (sheet.0 > sheet.1) { sheet } else { (sheet.1, sheet.0) };
+                            let z = (230. / sheet.0).min(300. / sheet.1);
+                            let (r, _) = ui.allocate_exact_size(vec2(240., 310.), egui::Sense::hover());
+                            let paper = egui::Rect::from_center_size(r.center(), vec2((sheet.0 * z) as f32, (sheet.1 * z) as f32));
+                            ui.painter().rect(paper, 0., Color32::WHITE, egui::Stroke::new(1.0_f32, Color32::from_gray(150)), egui::StrokeKind::Outside);
+                            let k = if b.fit { (sheet.0 / size.0).min(sheet.1 / size.1) } else { 1. } * z;
+                            if let Some((_, t)) = &b.look { ui.painter_at(paper).image(t.id(), egui::Rect::from_center_size(paper.center(), vec2((size.0 * k) as f32, (size.1 * k) as f32)), egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE); }
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(b.at > 0, egui::Button::new(ic::CARET_LEFT)).clicked() { b.at -= 1; }
+                                ui.label(format!("Page {} ({} of {})", p + 1, b.at + 1, list.len()));
+                                if ui.add_enabled(b.at + 1 < list.len(), egui::Button::new(ic::CARET_RIGHT)).clicked() { b.at += 1; }
+                            });
+                        });
+                    });
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Print")).clicked() {
+                        if ui.add_enabled(list.is_ok(), theme::primary("Print").min_size(vec2(100., 0.))).clicked() {
                             keep = false;
-                            #[cfg(not(windows))]
-                            if let Some(r) = self.doc().map(|d| { tools::parse_pages(pages, d.sizes.len())?; print::print(&d.pdf.save()?, &list[*which], *copies, pages) }) { if self.check(r).is_some() { self.say("Sent to the printer."); } }
+                            let opts: Vec<(String, String)> = b.choices.iter().map(|c| (c.key.clone(), c.now.clone())).collect();
+                            // Our page list understands more than the printer's does, so send just those pages.
+                            let r = self.doc().map(|d| -> Result<()> { let all = b.pages.trim().is_empty(); let v = if all { d.pdf.save()? } else { d.pdf.extract(list.as_ref().unwrap())? }; print::print(&v, &b.list[b.which], b.copies, "", b.fit, &opts) });
+                            if let Some(r) = r { if self.check(r).is_some() { self.say("Sent to the printer."); } }
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Quick(t) => {
+                    ui.heading(t.tool.name);
+                    let gone = tools::missing(t.tool.id);
+                    if let Some(m) = gone { ui.add(egui::Label::new(m).selectable(true).wrap()); }
+                    let mut w = None;
+                    t.options(ui, true, &mut w, |_, _, _| {});
+                    t.range_box(&ctx);
+                    ui.label(RichText::new("Changes the open PDF. Ctrl+Z undoes it, and your file changes only when you save.").color(theme::muted(ui)));
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(gone.is_none(), theme::primary("Apply")).clicked() { keep = false; self.run_here(t); }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Lock { new, again: twice } => {
+                    let has = self.doc().is_some_and(|d| d.password.is_some());
+                    ui.heading(if has { "Change the password" } else { "Add a password" });
+                    ui.label(RichText::new("Needed to open the PDF from the next save on. There is no way to recover a forgotten password.").color(theme::muted(ui)));
+                    ui.add(egui::TextEdit::singleline(new).password(true).hint_text("New password").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    ui.add(egui::TextEdit::singleline(twice).password(true).hint_text("Type it again").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let same = new == twice;
+                    if !twice.is_empty() && !same { ui.label(RichText::new("They don’t match.").color(theme::GROUP[0])); }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(same && !new.is_empty(), theme::primary("Set password")).clicked() { keep = false; let p = new.clone(); if let Some(d) = self.doc() { d.password = Some(p); d.dirty = true; } self.say("Save to lock the file with the new password."); }
+                        if has && ui.button("Remove password").clicked() { keep = false; if let Some(d) = self.doc() { d.password = None; d.dirty = true; } self.say("Save to remove the password."); }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                    if ui.button("Limit printing, copying or changes…").clicked() { keep = false; more = true; }
+                }
+                Modal::Certify { spot, password, reason, place } => {
+                    ui.heading("Sign with a digital ID");
+                    let f = self.cfg.cert_id.clone();
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{}  {}", ic::FOLDER_OPEN, if f.is_empty() { "Choose your digital ID".to_string() } else { short(&Path::new(&f).file_name().unwrap_or_default().to_string_lossy(), 34) })).clicked() { self.pick(Pick::CertId); }
+                        if f.is_empty() { ui.label(RichText::new("None yet? Home, Create digital ID").color(theme::muted(ui))); }
+                    });
+                    ui.add(egui::TextEdit::singleline(password).password(true).hint_text("Password of the digital ID").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    ui.add(egui::TextEdit::singleline(reason).hint_text("Reason (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    ui.add(egui::TextEdit::singleline(place).hint_text("Location (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!f.is_empty(), theme::primary("Sign and save as")).clicked() {
+                            let (s, p, r, l) = (spot.clone(), password.clone(), reason.clone(), place.clone());
+                            let r = self.doc().map(|d| -> Result<Vec<u8>> { let id = std::fs::read(&f)?; Ok(crate::cert::sign(&d.bytes()?, &id, &p, &r, &l, s)?.0) });
+                            if let Some(v) = r.and_then(|r| self.check(r)) { keep = false; self.signed_bytes = v; self.mode = Mode::Select; self.pick(Pick::SaveSigned); }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Stamp { text, color } => {
+                    ui.heading("New stamp");
+                    ui.label(RichText::new("The first line is large, the rest is small. {name}, {date} and {time} are filled in when you use it.").color(theme::muted(ui)));
+                    ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    ui.horizontal(|ui| { ui.label("Color"); ui.color_edit_button_srgb(color); });
+                    ui.horizontal(|ui| {
+                        ui.label("Your name");
+                        if ui.add(egui::TextEdit::singleline(&mut self.cfg.author).desired_width(200.)).changed() { *crate::engine::AUTHOR.lock().unwrap() = self.cfg.author.clone(); self.cfg.save(); }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Save stamp")).clicked() {
+                            keep = false;
+                            self.cfg.stamps.push(MyStamp { text: text.trim().into(), color: *color, picture: None });
+                            self.cfg.save();
+                            self.use_stamp(self.cfg.stamps.len() - 1);
+                        }
+                        if ui.button(format!("{}  Use a picture", ic::IMAGE)).clicked() { self.pick(Pick::StampPicture); }
+                        if ui.button("Cancel").clicked() { keep = false; }
+                    });
+                }
+                Modal::Settings(wait) => {
+                    ui.heading("Settings");
+                    let mut back = !self.cfg.no_reopen;
+                    if ui.checkbox(&mut back, "Bring back last session’s tabs").changed() { self.cfg.no_reopen = !back; self.cfg.save(); }
+                    ui.separator();
+                    ui.label(RichText::new("Shortcuts: click one, then press the new keys. Backspace clears it.").color(theme::muted(ui)));
+                    if let Some(id) = *wait {
+                        let got = ctx.input(|i| i.events.iter().find_map(|e| match e { egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)), egui::Event::Copy => Some((Key::C, Modifiers::COMMAND)), egui::Event::Cut => Some((Key::X, Modifiers::COMMAND)), egui::Event::Paste(_) => Some((Key::V, Modifiers::COMMAND)), _ => None }));
+                        if let Some((k, m)) = got {
+                            let keys = if k == Key::Backspace || k == Key::Delete { String::new() } else { format!("{}{}{}{}", if m.command { "Ctrl+" } else { "" }, if m.alt { "Alt+" } else { "" }, if m.shift { "Shift+" } else { "" }, k.name()) };
+                            // Plain letters belong to typing.
+                            let plain = k != Key::Backspace && k != Key::Delete && !m.command && !m.alt && k.name().len() == 1;
+                            if k != Key::Escape && !plain {
+                                if !keys.is_empty() { for (o, _, d) in KEYS { if o != id && self.cfg.keys.get(o).map(String::as_str).unwrap_or(d) == keys { self.cfg.keys.insert(o.into(), String::new()); } } }
+                                self.cfg.keys.insert(id.into(), keys);
+                                self.cfg.save();
+                            }
+                            if !plain { *wait = None; }
+                        }
+                    }
+                    egui::ScrollArea::vertical().max_height(330.).show(ui, |ui| egui::Grid::new("keyset").num_columns(2).spacing([24., 6.]).show(ui, |ui| for (id, label, d) in KEYS {
+                        ui.label(label);
+                        let cur = self.cfg.keys.get(id).map(String::as_str).unwrap_or(d);
+                        let t = if *wait == Some(id) { "Press keys…" } else if cur.is_empty() { "None" } else { cur };
+                        if ui.add(egui::Button::new(t).min_size(vec2(130., 0.))).clicked() { *wait = Some(id); }
+                        ui.end_row();
+                    }));
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() { keep = false; }
+                        if ui.button("Reset shortcuts").clicked() { self.cfg.keys.clear(); self.cfg.save(); }
                     });
                 }
                 Modal::Link { page, rect, url, to, web } => {
@@ -1738,9 +2143,10 @@ impl App {
                     ui.heading(format!("Pagewright {}", env!("CARGO_PKG_VERSION")));
                     ui.label("Offline PDF editor and toolbox. Built on PDFium.");
                     ui.add_space(6.);
-                    egui::Grid::new("keys").spacing([24., 6.]).show(ui, |ui| for (a, b) in [("Ctrl+O", "Open"), ("Ctrl+S, Ctrl+Shift+S", "Save, Save as"), ("Ctrl+Z, Ctrl+Y", "Undo, Redo"), ("Ctrl+F", "Find"), ("Ctrl+P", "Print"), ("Ctrl+wheel, Ctrl +/-", "Zoom"), ("Ctrl+W", "Close tab"), ("F5", "Present full screen"), ("Delete", "Remove what’s selected"), ("Esc", "Back to Select")] { ui.label(RichText::new(a).font(theme::semibold(13.))); ui.label(b); ui.end_row(); });
+ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selected, Ctrl+wheel zooms.").color(theme::muted(ui)));
                     ui.horizontal(|ui| {
                         if ui.button("Close").clicked() { keep = false; }
+                        if ui.button("Settings and shortcuts").clicked() { keep = false; settings = true; }
                         if ui.button("Licenses").clicked() {
                             let p = cfg_dir().join("THIRD-PARTY.txt");
                             let _ = std::fs::create_dir_all(cfg_dir());
@@ -1751,11 +2157,13 @@ impl App {
                 }
             }
         });
-        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_) | Modal::Spell { .. } | Modal::Access(_))) { keep = false; self.after_save = None; }
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape)) && !matches!(m, Modal::Settings(Some(_)));
+        if r.should_close() && (esc || !matches!(m, Modal::Sign { .. } | Modal::Note { .. } | Modal::Field { .. } | Modal::Info { .. } | Modal::Words { .. } | Modal::Reply { .. } | Modal::Recover(_) | Modal::Spell { .. } | Modal::Access(_) | Modal::Certify { .. } | Modal::Lock { .. } | Modal::Stamp { .. } | Modal::Settings(_))) { keep = false; self.after_save = None; }
         // A step inside may have opened the next dialog.
         if keep { self.modal = Some(m); }
         if again { self.open_spell(); }
+        if settings { self.modal = Some(Modal::Settings(None)); }
+        if more { self.open_tool("protect"); }
     }
 
     fn show_toasts(&mut self) {
@@ -1814,6 +2222,7 @@ impl App {
                 }
                 Act::Words(page, index, b) => self.modal = Some(Modal::Words { page, index, b }),
                 Act::Pages(j) => self.page_job(j),
+                Act::Certify(s) => self.certify(s),
                 Act::Say(s) => self.say(s),
                 Act::Fail(s) => self.fail(s),
                 Act::Note { page, index, at, text } => self.modal = Some(Modal::Note { page, index, at, text }),
@@ -1830,6 +2239,7 @@ impl App {
         if self.modal.is_none() { if let Some(l) = self.lost.pop() { self.rescue(l, None); } }
         let t = ctx.input(|i| i.time);
         self.recovery.sync(&self.docs, t);
+        self.note_places(false);
         if self.docs.iter().any(|d| d.dirty) { ctx.request_repaint_after(std::time::Duration::from_secs(10)); }
         let now = self.drops.poll(ctx);
         if self.modal.is_none() { self.take_drop(now); }
@@ -1840,7 +2250,8 @@ impl App {
             if self.docs.iter().any(|d| d.dirty || d.typing.is_some() || !d.redactions.is_empty()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.modal = Some(Modal::Quit);
-            } else if let Some(r) = self.tool.as_ref().and_then(|t| t.run.as_ref()).filter(|r| r.busy) { r.stop(); }
+            } else { self.note_places(true); self.leaving = true; }
+            if let Some(r) = self.tool.as_ref().and_then(|t| t.run.as_ref()).filter(|r| r.busy) { r.stop(); }
         }
         if self.modal.is_none() { self.shortcuts(); }
         if let Some(i) = self.docs.iter().position(|d| Some(d.id) == self.active) { self.last_doc = i; }
@@ -1864,7 +2275,8 @@ impl App {
             if self.doc().is_some_and(|d| d.search.open) { egui::TopBottomPanel::top("find").frame(bar(5)).show(ctx, |ui| self.find_bar(ui)); }
             egui::TopBottomPanel::bottom("status").frame(bar(3)).show(ctx, |ui| self.status(ui));
             self.panel_ui(ctx);
-            let roomy = self.panel.is_none() || ctx.screen_rect().width() > 1000.;
+            if self.panel.is_none() { self.split_ui(ctx); }
+            let roomy = (self.panel.is_none() && self.split.is_none()) || ctx.screen_rect().width() > 1000.;
             let mut name = self.cfg.author.clone();
             let ready = self.copied.as_ref().map(|c| c.1).unwrap_or(0);
             if let Some(d) = self.doc() { d.pasteable = ready; }
@@ -1886,6 +2298,12 @@ impl App {
                                 ui.label(RichText::new("Comments and markups").font(theme::semibold(14.)));
                                 ui.horizontal(|ui| { ui.label("Your name"); ui.add(egui::TextEdit::singleline(&mut name).hint_text("On new comments").desired_width(f32::INFINITY)); });
                                 ui.add_space(4.);
+                                let f = &mut self.filter;
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut f.0).hint_text("Search comments").desired_width(118.));
+                                    egui::ComboBox::from_id_salt("kinds").selected_text(if f.1.is_empty() { "All" } else { f.1 }).width(70.).show_ui(ui, |ui| for k in ["", "Note", "Text box", "Highlight", "Underline", "Strikeout", "Drawing or stamp"] { ui.selectable_value(&mut f.1, k, if k.is_empty() { "All" } else { k }); });
+                                });
+                                ui.checkbox(&mut f.2, "Hide resolved");
                                 let mut go = None;
                                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                                     if d.comments.is_empty() { ui.label(RichText::new("None yet.").color(theme::muted(ui))); }
@@ -1897,7 +2315,19 @@ impl App {
                                         for (k, c) in all.iter().enumerate() { if c.0 == all[n].0 && c.1.reply_to == Some(all[n].1.index) { add(all, k, depth + 1, out); } }
                                     }
                                     for (n, c) in d.comments.iter().enumerate() { if c.1.reply_to.is_none_or(|r| !d.comments.iter().any(|x| x.0 == c.0 && x.1.index == r)) { add(&d.comments, n, 0, &mut order); } }
-                                    for (n, depth) in order {
+                                    // A thread shows if anything in it matches.
+                                    let low = f.0.to_lowercase();
+                                    let hit = |n: usize| { let a = &d.comments[n].1; low.is_empty() || a.contents.to_lowercase().contains(&low) || a.author.to_lowercase().contains(&low) };
+                                    let mut show = vec![false; order.len()];
+                                    let mut k = 0;
+                                    while k < order.len() {
+                                        let end = (k + 1..order.len()).find(|j| order[*j].1 == 0).unwrap_or(order.len());
+                                        let top = &d.comments[order[k].0].1;
+                                        let ok = (f.1.is_empty() || crate::extra::kind(top) == f.1) && !(f.2 && top.resolved) && (k..end).any(|j| hit(order[j].0));
+                                        (k..end).for_each(|j| show[j] = ok);
+                                        k = end;
+                                    }
+                                    for (n, depth) in order.into_iter().zip(show).filter(|x| x.1).map(|x| x.0) {
                                         let (p, a) = &d.comments[n];
                                         let kind = match a.subtype { _ if depth > 0 => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or stamp", _ => "Markup" };
                                         let first = if depth > 0 { kind.to_string() } else { format!("Page {}  ·  {kind}", p + 1) };

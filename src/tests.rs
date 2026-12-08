@@ -394,13 +394,14 @@ fn permissions_are_enforced() {
 }
 #[test]
 fn certificate_signature() {
+    use crate::cert::Spot;
     let _g = lock();
     let id = crate::cert::create("Ada Lövelace", "ada@example.com", "secret1").unwrap();
     let src = std::fs::read(fx("basic.pdf")).unwrap();
-    assert!(crate::cert::sign(&src, &id, "wrong", "", "", true).is_err());
-    let (one, name) = crate::cert::sign(&src, &id, "secret1", "I approve", "Paris", true).unwrap();
+    assert!(crate::cert::sign(&src, &id, "wrong", "", "", Spot::Corner).is_err());
+    let (one, name) = crate::cert::sign(&src, &id, "secret1", "I approve", "Paris", Spot::Corner).unwrap();
     assert!(one.starts_with(&src) && name.contains("Ada"));
-    let (two, _) = crate::cert::sign(&one, &id, "secret1", "", "", false).unwrap();
+    let (two, _) = crate::cert::sign(&one, &id, "secret1", "", "", Spot::Hidden).unwrap();
     assert_eq!(Pdf::load(Arc::new(two.clone()), None).unwrap().page_count(), 3);
     std::fs::write(std::env::temp_dir().join("pw-signed.pdf"), two).unwrap();
     std::fs::write(std::env::temp_dir().join("pw-id.p12"), id).unwrap();
@@ -633,10 +634,10 @@ fn signatures_are_checked() {
     let id = create("Ada Tester", "", "secret1").unwrap();
     let raw = std::fs::read(fx("basic.pdf")).unwrap();
     assert!(verify(&raw).unwrap().is_empty());
-    let (once, _) = sign(&raw, &id, "secret1", "", "", true).unwrap();
+    let (once, _) = sign(&raw, &id, "secret1", "", "", Spot::Corner).unwrap();
     let v = verify(&once).unwrap();
     assert!(v.len() == 1 && v[0].verdict == Verdict::Good && !v[0].later && v[0].signer == "Ada Tester" && v[0].self_made, "{v:?}");
-    let (twice, _) = sign(&once, &id, "secret1", "", "", false).unwrap();
+    let (twice, _) = sign(&once, &id, "secret1", "", "", Spot::Hidden).unwrap();
     let v = verify(&twice).unwrap();
     assert!(v.len() == 2 && v.iter().all(|s| s.verdict == Verdict::Good) && v[0].later && !v[1].later, "{v:?}");
     let mut bad = once.clone();
@@ -1011,4 +1012,78 @@ fn paragraphs_align_space_and_make_room() {
     let (one, two) = (at("1. The"), at("2. Short"));
     let second = c.iter().filter(|x| !x.c.is_whitespace() && x.r.y0 > one.y0 + 8. && x.r.y0 < one.y0 + 18.).map(|x| x.r.x0).fold(1e9, f64::min);
     assert!((one.x0 - two.x0).abs() < 1.5 && second > one.x0 + 6., "{one:?} {two:?} {second}");
+}
+#[test]
+fn drawn_shapes_change_alone() {
+    let _g = lock();
+    // Two lines under a scaled, flipped page matrix, one filled box, one clip box that must not count
+    let mut d = lopdf::Document::with_version("1.5");
+    let pages = d.new_object_id();
+    let c = d.add_object(lopdf::Stream::new(lopdf::dictionary! {}, b"q 0 0 500 500 re W n Q q 0.5 0 0 -0.5 0 600 cm 4 w 100 100 m 300 100 l S 1 0 0 rg 100 200 100 60 re f 0 0 1 RG 400 200 m 500 300 l 400 300 l s Q".to_vec()));
+    let pg = d.add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => c, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 600.into()] });
+    d.objects.insert(pages, lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![pg.into()], "Count" => 1 }));
+    let cat = d.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages });
+    d.trailer.set("Root", cat);
+    let mut v = vec![];
+    d.save_to(&mut v).unwrap();
+    let mut p = Pdf::load(Arc::new(v), None).unwrap();
+    let s = p.shapes(0).unwrap();
+    assert_eq!(s.len(), 3);
+    let (o, r) = s[1];
+    assert!((r.x0 - 50.).abs() < 1.5 && (r.y0 - 100.).abs() < 1.5, "{r:?}");
+    let to = Rect::new(r.x0 + 100., r.y0 + 200., r.x1 + 150., r.y1 + 230.);
+    p.place_shape(0, o, &r, &to).unwrap();
+    assert_eq!(ink(&p, 0, r), 0);
+    assert!(ink(&p, 0, to) > 3000);
+    let now = p.shapes(0).unwrap();
+    assert!((now[1].1.x0 - to.x0).abs() < 1.5 && (now[1].1.y1 - to.y1).abs() < 1.5, "{:?}", now[1].1);
+    assert_eq!(now[0].1.x0, s[0].1.x0);
+    p.paint_shape(0, now[0].0, &now[0].1, [0, 160, 0], Some(10.)).unwrap();
+    let l = p.shapes(0).unwrap()[0].1;
+    let img = p.render(0, 1., true, false).unwrap();
+    assert_eq!(img.get_pixel(100, 50).0[..3], [0, 160, 0]);
+    assert_eq!(img.get_pixel(100, 53).0[..3], [0, 160, 0]); // 10 points thick on the page
+    assert_eq!(img.get_pixel(100, 57).0[..3], [255, 255, 255]);
+    p.delete_shape(0, 0, &l).unwrap();
+    assert_eq!(p.shapes(0).unwrap().len(), 2);
+}
+#[test]
+fn polygons_and_clouds() {
+    let _g = lock();
+    let p = basic();
+    let n = p.annots(0).unwrap().len();
+    for (k, f) in [Shape::Poly as fn(Vec<Pt>) -> Shape, Shape::Cloud].into_iter().enumerate() {
+        let y = 300. + k as f64 * 180.;
+        let v = vec![pt(100., y), pt(220., y), pt(220., y + 100.), pt(100., y + 100.)];
+        p.add_shape(0, &f(v), pt(0., 0.), pt(0., 0.), [200, 0, 0], 2., None).unwrap();
+        // Bumps stick out of a cloud and not out of a polygon.
+        let out = ink(&p, 0, Rect::new(120., y - 8., 200., y - 3.));
+        assert_eq!(out > 20, k == 1, "{k} {out}");
+    }
+    assert_eq!(p.annots(0).unwrap().len(), n + 2);
+}
+#[cfg(not(windows))]
+#[test]
+fn printer_choices() {
+    let v = crate::print::parse_choices("PageSize/Media Size: *Letter A4 Custom.WIDTHxHEIGHT\nDuplex/2-Sided: None *DuplexNoTumble\nColorModel/Color: *Gray RGB\nFoo/Bar: a b\n");
+    assert_eq!(v.iter().map(|c| (c.label, c.now.as_str(), c.values.len())).collect::<Vec<_>>(), [("Paper", "Letter", 2), ("Sides", "DuplexNoTumble", 2), ("Color", "Gray", 2)]);
+}
+#[test]
+fn signs_into_a_field_or_a_box() {
+    use crate::{cert::{create, sign, Spot}, structure::*};
+    let _g = lock();
+    let id = create("Ada Lovelace", "a@b.c", "secret1").unwrap();
+    let mut p = basic();
+    p.enable_form();
+    let r = Rect::new(100., 400., 320., 460.);
+    p.restructure(|d| add_field(d, 0, &r, Field::Sign, "", &[], Rules::default())).unwrap();
+    let v = p.save().unwrap();
+    let name = doc(&p).get_dictionary(*doc(&p).get_pages().get(&1).unwrap()).ok().and_then(|_| (0..30).find_map(|k| empty_sign(&doc(&p), 0, k))).unwrap();
+    let (one, _) = sign(&v, &id, "secret1", "", "", Spot::Field(name.clone())).unwrap();
+    assert!(one.starts_with(&v));
+    assert!(sign(&one, &id, "secret1", "", "", Spot::Field(name)).is_err(), "signed twice");
+    let b = Rect::new(60., 500., 200., 540.);
+    let (two, _) = sign(&one, &id, "secret1", "", "", Spot::Area(1, b)).unwrap();
+    let q = Pdf::load(Arc::new(two), None).unwrap();
+    assert!(q.annots(1).unwrap().len() >= 1);
 }

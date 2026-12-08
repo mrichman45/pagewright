@@ -41,11 +41,17 @@ pub enum Mode {
     Callout,
     /// Crop the picture held in `DocView::pic`
     PicCrop,
+    /// Drag a box for a certificate signature
+    Certify,
+    Poly,
+    Cloud,
+    /// Change lines and shapes already in the page
+    Shapes,
 }
 impl Mode {
     /// Drags out a box (or a line, for Measure) that is not itself drawn on the page.
     pub fn marks(self) -> bool {
-        matches!(self, Mode::Redact | Mode::Link | Mode::Crop | Mode::Measure | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::Callout | Mode::PicCrop)
+        matches!(self, Mode::Redact | Mode::Link | Mode::Crop | Mode::Measure | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::Callout | Mode::PicCrop | Mode::Certify)
     }
     pub fn markup(self) -> Option<i32> {
         match self {
@@ -56,7 +62,7 @@ impl Mode {
         }
     }
     pub fn draws(self) -> bool {
-        matches!(self, Mode::Pen | Mode::Marker | Mode::Box | Mode::Ellipse | Mode::Line | Mode::Arrow)
+        matches!(self, Mode::Pen | Mode::Marker | Mode::Box | Mode::Ellipse | Mode::Line | Mode::Arrow | Mode::Poly | Mode::Cloud)
     }
 }
 
@@ -74,6 +80,8 @@ pub struct Pens {
     pub paragraphs: bool,
     pub text: Style,
     pub stamp: String,
+    /// A picture stamp, when one is chosen
+    pub stamp_pic: Option<Armed>,
     /// Measure areas instead of distances
     pub area: bool,
     /// What one inch on paper stands for
@@ -96,6 +104,7 @@ pub enum Act {
     /// Page, number when it exists already, area, what it points at, words
     Words(usize, Option<usize>, Box<TextBox>),
     Pages(PageJob),
+    Certify(crate::cert::Spot),
     Done,
 }
 /// From the thumbnails' right-click menu, for the picked pages
@@ -115,19 +124,22 @@ pub enum PageJob {
 
 #[derive(Clone)]
 pub enum Sel {
+    /// page, page object, box
+    Shape(usize, usize, Rect),
     Item(usize, Item),
     Annot(usize, Annot),
 }
 impl Sel {
     fn rect(&self) -> Rect {
         match self {
+            Sel::Shape(_, _, r) => *r,
             Sel::Item(_, i) => i.rect,
             Sel::Annot(_, a) => a.rect,
         }
     }
     fn page(&self) -> usize {
         match self {
-            Sel::Item(p, _) | Sel::Annot(p, _) => *p,
+            Sel::Item(p, _) | Sel::Annot(p, _) | Sel::Shape(p, ..) => *p,
         }
     }
 }
@@ -249,9 +261,11 @@ pub struct DocView {
     /// Longer paragraphs move what is below them
     pub push_down: bool,
     /// Corners of an area being measured, and whether it is finished
-    poly: Option<(usize, Vec<Pt>, bool)>,
+    pub poly: Option<(usize, Vec<Pt>, bool)>,
     /// Set when a date field was clicked
     pub ask_date: bool,
+    top: (usize, f64),
+    led: (usize, f64),
     /// How many copied pages are waiting to be pasted
     pub pasteable: usize,
     /// Number of pages from another PDF being dragged in
@@ -302,7 +316,7 @@ impl DocView {
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
-            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
+            picked: BTreeSet::new(), page_drag: None, on_thumbs: false, hard: 0, push_down: true, poly: None, ask_date: false, top: (0, 0.), led: (0, 0.), pasteable: 0, guests: 0, ghost: None, pic: None, calc: None, file_over: None, thumb_area: None, thumb_boxes: vec![], side: Side::Pages, outline, grid: false, keys_on: true, form_page: None, two_up: false, paper: Paper::White, present: false, signed, measure: None, paras: HashMap::new(), comments: vec![], comments_at: 0,
         };
         d.measure();
         Ok(d)
@@ -622,6 +636,7 @@ impl DocView {
     }
     pub fn delete_selected(&mut self) -> Result<()> {
         match self.sel.take() {
+            Some(Sel::Shape(p, o, r)) => self.op(Some(p), |d| d.delete_shape(p, o, &r)),
             Some(Sel::Item(p, i)) => self.op(Some(p), |d| d.delete_item(p, &i)),
             Some(Sel::Annot(p, a)) if a.subtype == AN_WIDGET => {
                 self.op(Some(p), |d| d.delete_annot(p, a.index))?;
@@ -820,6 +835,8 @@ impl DocView {
             let last = tops.partition_point(|t| *t < view.max.y).max(first + 1);
             let mid = view.min.y + avail.y * 0.4;
             self.page = tops.partition_point(|t| *t <= mid).saturating_sub(1) / cols * cols;
+            let over = tops.partition_point(|t| *t <= view.min.y + GAP).saturating_sub(1);
+            self.top = (over, ((view.min.y + GAP - tops[over]) / (self.sizes[over].1 as f32 * k)).clamp(0., 1.) as f64);
             let ppp = ui.ctx().pixels_per_point() as f64;
             let settled = time - self.zoomed_at > 0.15;
             if !settled {
@@ -929,6 +946,7 @@ impl DocView {
     }
     fn can_size(&self) -> bool {
         match &self.sel {
+            Some(Sel::Shape(..)) => true,
             Some(Sel::Item(_, i)) => i.kind == ItemKind::Image,
             Some(Sel::Annot(_, a)) => matches!(a.subtype, AN_STAMP | AN_WIDGET | AN_FREETEXT),
             None => false,
@@ -949,7 +967,7 @@ impl DocView {
                 s.windows(2).for_each(|w| { paint.line_segment([w[0], w[1]], st); });
                 if *closed || s.len() > 2 { paint.line_segment([s[s.len() - 1], s[0]], if *closed { st } else { Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.5)) }); }
                 s.iter().for_each(|p| { paint.circle_filled(*p, 3.5, theme::ACCENT); });
-                if s.len() > 2 {
+                if s.len() > 2 && mode == Mode::Measure {
                     let z = pens.scale / 72.;
                     let n = v.len();
                     let area = (0..n).map(|k| v[k].x * v[(k + 1) % n].y - v[(k + 1) % n].x * v[k].y).sum::<f64>().abs() / 2. * z * z;
@@ -1026,7 +1044,7 @@ impl DocView {
             return;
         }
         // Resize handles and moving the current selection come first.
-        if started && matches!(m, Mode::Select | Mode::Edit | Mode::Field(_)) {
+        if started && matches!(m, Mode::Select | Mode::Edit | Mode::Shapes | Mode::Field(_)) {
             if let Some(s) = self.sel.clone().filter(|s| s.page() == i && !self.read_only) {
                 let r = s.rect();
                 let e = screen(f, &r, k).expand(2.);
@@ -1057,7 +1075,7 @@ impl DocView {
                     // Keep proportions unless Shift is held.
                     let r = self.sel.as_ref().map(|s| s.rect()).unwrap_or_default();
                     *b = at;
-                    let free = matches!(&self.sel, Some(Sel::Annot(_, a)) if a.subtype == AN_FREETEXT);
+                    let free = matches!(&self.sel, Some(Sel::Annot(_, a)) if a.subtype == AN_FREETEXT) || matches!(&self.sel, Some(Sel::Shape(..)));
                     if !free && !ui.input(|x| x.modifiers.shift) && r.w() > 0. && r.h() > 0. {
                         let z = ((at.x - a.x).abs() / r.w()).max((at.y - a.y).abs() / r.h()).max(0.02);
                         *b = pt(a.x + (at.x - a.x).signum() * r.w() * z, a.y + (at.y - a.y).signum() * r.h() * z);
@@ -1134,6 +1152,7 @@ impl DocView {
                             Mode::Link => out.push(Act::Link(pg, r)),
                             Mode::Crop => out.push(Act::Crop(pg, r)),
                             Mode::Field(f) => out.push(Act::Field(pg, r, f)),
+                            Mode::Certify => out.push(Act::Certify(crate::cert::Spot::Area(pg, r))),
                             Mode::TextBox => out.push(new_box(pg, r, None, pens)),
                             Mode::Callout => {
                                 let w = 170f64.min(self.sizes[pg].0);
@@ -1185,13 +1204,18 @@ impl DocView {
         if started && self.drag.is_none() {
             let from = conv(press, i);
             self.sel = None;
-            if m == Mode::Measure && pens.area {
+            if (m == Mode::Measure && pens.area) || matches!(m, Mode::Poly | Mode::Cloud) {
                 return;
             }
             if m.draws() || m.marks() {
                 self.measure = None;
                 self.poly = None;
                 self.drag = Some(Drag::Shape(i, vec![from, at]));
+            } else if m == Mode::Shapes {
+                if let Some((o, r)) = self.shape_at(i, from) {
+                    self.sel = Some(Sel::Shape(i, o, r));
+                    self.drag = Some(Drag::Move(from, at));
+                }
             } else if m == Mode::Edit {
                 if let Some(it) = pick(&self.editable(i, pens.paragraphs), from) {
                     self.sel = Some(Sel::Item(i, it));
@@ -1235,6 +1259,13 @@ impl DocView {
                     }
                     None => CursorIcon::Default,
                 },
+                Mode::Shapes => match self.shape_at(i, at) {
+                    Some((_, r)) => {
+                        paint.rect_stroke(screen(f, &r, k).expand(2.), 0., Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
+                        CursorIcon::Grab
+                    }
+                    None => CursorIcon::Default,
+                },
                 Mode::AddText => CursorIcon::Text,
                 x if x.markup().is_some() => CursorIcon::Text,
                 _ => CursorIcon::Crosshair,
@@ -1269,7 +1300,10 @@ impl DocView {
                         self.form_page = Some(i);
                         (0..3).for_each(|w| self.pdf.form_mouse(i, at, w));
                         let date = self.get_annots(i).iter().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).map(|a| a.index);
-                        self.ask_date = date.is_some_and(|k| lopdf::Document::load_mem(&self.cur).is_ok_and(|d| crate::structure::is_date(&d, i, k)));
+                        if let (Some(k), Ok(d)) = (date, lopdf::Document::load_mem(&self.cur)) {
+                            self.ask_date = crate::structure::is_date(&d, i, k);
+                            if let Some(n) = crate::structure::empty_sign(&d, i, k) { out.push(Act::Certify(crate::cert::Spot::Field(n))); }
+                        }
                         self.after_form(i);
                     } else {
                         self.settle();
@@ -1308,9 +1342,27 @@ impl DocView {
                     self.sel = self.get_annots(i).iter().rev().find(|a| a.subtype == AN_WIDGET && a.rect.contains(at)).cloned().map(|a| Sel::Annot(i, a));
                 }
                 Mode::TextBox => out.push(new_box(i, Rect::new(at.x, at.y - 12., at.x + 170., at.y + 12.), None, pens)),
+                Mode::Shapes => self.sel = self.shape_at(i, at).map(|(o, r)| Sel::Shape(i, o, r)),
+                Mode::Poly | Mode::Cloud => {
+                    // A second click on the last corner, or one back on the first, finishes it, however fast.
+                    let done = matches!(&self.poly, Some((p, v, false)) if *p == i && [v.last(), v.first()].into_iter().flatten().any(|q| (q.x - at.x).hypot(q.y - at.y) * (k as f64) < 6.));
+                    match &mut self.poly {
+                        Some((p, v, false)) if *p == i && done && v.len() > 2 => {
+                            let v = std::mem::take(v);
+                            self.poly = None;
+                            let s = if m == Mode::Poly { Shape::Poly(v) } else { Shape::Cloud(v) };
+                            let fill = pens.fill.then_some(pens.light);
+                            let r = self.op(Some(i), |d| d.add_shape(i, &s, at, at, pens.ink, pens.width, fill));
+                            report(out, r);
+                        }
+                        Some((p, v, false)) if *p == i => if !done { v.push(at) },
+                        _ => self.poly = Some((i, vec![at], false)),
+                    }
+                }
                 Mode::Measure if pens.area => {
                     self.measure = None;
-                    let done = resp.double_clicked();
+                    // A second click on the last corner, or one back on the first, finishes it, however fast.
+                    let done = matches!(&self.poly, Some((p, v, false)) if *p == i && [v.last(), v.first()].into_iter().flatten().any(|q| (q.x - at.x).hypot(q.y - at.y) * (k as f64) < 6.));
                     match &mut self.poly {
                         Some((p, v, closed @ false)) if *p == i => {
                             if done && v.len() > 2 { *closed = true } else if !done { v.push(at) }
@@ -1320,7 +1372,10 @@ impl DocView {
                 }
                 Mode::Note => out.push(Act::Note { page: i, index: None, at, text: String::new() }),
                 Mode::Stamp => {
-                    let r = self.op(Some(i), |d| d.add_stamp_text(i, at, &pens.stamp, pens.ink));
+                    let r = match &pens.stamp_pic {
+                        Some(a) => { let r = armed_rect(a, at, Mode::Sign, self.sizes[i]); self.op(Some(i), |d| d.add_stamp_image(i, &a.img, &r)) }
+                        None => { let t = stamp_words(&pens.stamp); self.op(Some(i), |d| d.add_stamp_text(i, at, &t, pens.ink)) }
+                    };
                     report(out, r);
                 }
                 Mode::Sign | Mode::Image => {
@@ -1343,12 +1398,40 @@ impl DocView {
             }
         }
     }
+    /// The smallest line or shape near a point; page-sized backgrounds don't count.
+    fn shape_at(&mut self, i: usize, at: Pt) -> Option<(usize, Rect)> {
+        let (w, h) = self.sizes[i];
+        self.pdf.shapes(i).unwrap_or_default().into_iter().filter(|s| s.1.grow(3.).contains(at) && s.1.w() * s.1.h() < w * h * 0.9).min_by(|a, b| (a.1.w().max(1.) * a.1.h().max(1.)).total_cmp(&(b.1.w().max(1.) * b.1.h().max(1.))))
+    }
+    pub fn paint_selected(&mut self, color: Rgb, width: Option<f64>) -> Option<Result<()>> {
+        let Some(Sel::Shape(p, o, r)) = self.sel.clone() else { return None };
+        let x = self.op(Some(p), |d| d.paint_shape(p, o, &r, color, width));
+        self.sel = Some(Sel::Shape(p, o, r));
+        Some(x)
+    }
     /// Change the selected picture and keep it selected.
     pub fn change_picture(&mut self, f: impl FnOnce(&mut Pdf, usize, &Item) -> Result<()>) -> Option<Result<()>> {
         let Some(Sel::Item(p, it)) = self.sel.clone() else { return None };
         let r = self.op(Some(p), |d| f(d, p, &it));
         self.sel = self.get_items(p).iter().find(|x| x.objs == it.objs && x.kind == ItemKind::Image).cloned().map(|x| Sel::Item(p, x));
         Some(r)
+    }
+    /// Show newer contents, staying at the same place.
+    pub fn follow(&mut self, data: Arc<Vec<u8>>) -> Result<()> {
+        let at = self.offset;
+        self.load(data)?;
+        self.jump = Some(at);
+        Ok(())
+    }
+    /// Page at the top and how far down it, as a share of its height
+    pub fn place(&self) -> (usize, f64) {
+        self.top
+    }
+    pub fn follow_place(&mut self, p: (usize, f64)) {
+        if self.led != p && p.0 < self.sizes.len() {
+            self.led = p;
+            self.goto = Some((p.0, p.1 * self.sizes[p.0].1));
+        }
     }
     pub fn repaint_all(&mut self) {
         self.stale.extend(self.tex.keys());
@@ -1387,12 +1470,14 @@ impl DocView {
         let Some(s) = self.sel.clone() else { return };
         let (p, to) = (s.page(), f(&s.rect()));
         let r = match &s {
+            Sel::Shape(_, o, r) => self.op(Some(p), |d| d.place_shape(p, *o, r, &to)),
             Sel::Item(_, i) => self.op(Some(p), |d| d.place_item(p, i, &to)),
             Sel::Annot(_, a) => self.op(Some(p), |d| d.place_annot(p, a.index, &to)),
         };
         match r {
             Ok(()) => {
                 self.sel = match s {
+                    Sel::Shape(_, o, _) => self.pdf.shapes(p).unwrap_or_default().into_iter().find(|x| x.0 == o).map(|x| Sel::Shape(p, x.0, x.1)),
                     Sel::Item(_, i) => self.get_items(p).iter().find(|x| x.objs == i.objs).cloned().map(|x| Sel::Item(p, x)),
                     Sel::Annot(_, a) => self.get_annots(p).iter().find(|x| x.index == a.index).cloned().map(|x| Sel::Annot(p, x)),
                 }
@@ -1523,6 +1608,7 @@ impl DocView {
                 Event::Key { key: Key::Escape, pressed: true, .. } => {
                     self.sel = None;
                     self.text_sel = None;
+                    self.poly = None;
                     self.search.open = false;
                     out.push(Act::Done);
                 }
@@ -1718,6 +1804,11 @@ impl DocView {
     }
 }
 
+/// Fill in {name}, {date} and {time}.
+pub fn stamp_words(s: &str) -> String {
+    let t = crate::cert::local();
+    s.replace("{name}", &author()).replace("{date}", &format!("{:04}-{:02}-{:02}", t.0, t.1, t.2)).replace("{time}", &format!("{:02}:{:02}", t.3, t.4))
+}
 pub fn form_keys() -> egui::Id {
     egui::Id::new("form keys")
 }
@@ -1767,7 +1858,7 @@ fn preview(paint: &egui::Painter, f: egui::Rect, k: f32, v: &[Pt], m: Mode, pens
         Mode::Arrow => { paint.arrow(a, b - a, st); }
         Mode::Callout => { paint.arrow(b, a - b, Stroke::new(1.5_f32, col(pens.ink))); }
         Mode::Measure => measure(paint, f, k, &v[0], &v[v.len() - 1], pens),
-        Mode::Link | Mode::Crop | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::PicCrop => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(14, 124, 116, 40), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Inside); }
+        Mode::Link | Mode::Crop | Mode::Snapshot | Mode::Field(_) | Mode::TextBox | Mode::PicCrop | Mode::Certify => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(14, 124, 116, 40), Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Inside); }
         Mode::Redact => { paint.rect(r, 0., Color32::from_rgba_unmultiplied(200, 30, 30, 60), Stroke::new(1.5_f32, Color32::from_rgb(200, 30, 30)), StrokeKind::Inside); }
         _ => {}
     }
