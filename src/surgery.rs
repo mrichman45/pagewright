@@ -306,6 +306,96 @@ fn shrink(doc: &Document, s: &Stream, cap: f64, q: u8) -> Option<(Vec<u8>, u32, 
     ((j.len() as f64) < s.content.len() as f64 * limit).then(|| (j, img.width(), img.height()))
 }
 
+/// Files made by Compress before 0.5.1 have an index with holes in it. Returns a whole one for those.
+pub fn mend(data: &[u8]) -> Option<Vec<u8>> {
+    let tail = String::from_utf8_lossy(&data[data.len().saturating_sub(64)..]).into_owned();
+    let at: usize = tail.rsplit("startxref").next()?.split_whitespace().next()?.parse().ok()?;
+    let head = data.get(at..(at + 2000).min(data.len()))?;
+    let mark = b"/W[1 4 2]/Index[1 ";
+    // Only packed files lost anything.
+    let has = |m: &[u8]| head.windows(m.len()).any(|w| w == m);
+    if !has(mark) || has(b"/Encrypt") || !data.windows(12).any(|w| w == b"/Type/ObjStm") {
+        return None;
+    }
+    full_index(data.to_vec())
+}
+/// lopdf leaves the first and last entries out of a packed file's index, and strict readers then give up.
+/// Write that index again, complete.
+fn full_index(mut v: Vec<u8>) -> Option<Vec<u8>> {
+    let tail = String::from_utf8_lossy(&v[v.len().checked_sub(64)?..]).into_owned();
+    let at: usize = tail.rsplit("startxref").next()?.split_whitespace().next()?.parse().ok()?;
+    let part = v.get(at..)?;
+    let id: u32 = std::str::from_utf8(&part[..part.iter().position(|c| *c == b' ')?]).ok()?.parse().ok()?;
+    let doc = Document::load_mem(&v).ok()?;
+    // Blocks of packed objects it forgot, found by looking for them
+    let find = |n: u32| {
+        let mark = format!("\n{n} 0 obj\n<</Type/ObjStm").into_bytes();
+        v.windows(mark.len()).position(|w| w == mark).map(|p| p as u32 + 1)
+    };
+    let mut rows = vec![];
+    let mut here = HashSet::new();
+    let mut boxes = HashSet::new();
+    for n in 0..=id {
+        use lopdf::xref::XrefEntry::*;
+        let (kind, a, b) = match doc.reference_table.get(n) {
+            _ if n == id => (1u8, at as u32, 0u16),
+            Some(Normal { offset, generation }) => (1, *offset, *generation),
+            Some(Compressed { container, index }) => (2, *container, *index),
+            _ if n == 0 => (0, 0, 65535),
+            _ => find(n).map(|a| (1, a, 0)).unwrap_or((0, 0, 0)),
+        };
+        match kind { 1 => { here.insert(n); } 2 => { boxes.insert(a); } _ => {} }
+        rows.push(kind);
+        rows.extend(a.to_be_bytes());
+        rows.extend(b.to_be_bytes());
+    }
+    if !boxes.is_subset(&here) {
+        return None;
+    }
+    let mut d = Dictionary::new();
+    for k in [&b"Root"[..], b"Info", b"ID"] {
+        if let Ok(o) = doc.trailer.get(k) {
+            d.set(k.to_vec(), o.clone());
+        }
+    }
+    let z = flate(&rows).ok()?;
+    let hex = |o: &Object| format!("<{}>", o.as_str().unwrap_or_default().iter().map(|b| format!("{b:02X}")).collect::<String>());
+    let refer = |k: &[u8]| d.get(k).ok()?.as_reference().ok().map(|r| format!("/{} {} {} R", String::from_utf8_lossy(k), r.0, r.1));
+    let ids = d.get(b"ID").ok().and_then(|i| i.as_array().ok()).map(|a| format!("/ID[{}]", a.iter().map(hex).collect::<String>())).unwrap_or_default();
+    v.truncate(at);
+    v.extend(format!("{id} 0 obj\n<</Type/XRef/Size {}/W[1 4 2]/Index[0 {}]{}{}{ids}/Filter/FlateDecode/Length {}>>\nstream\n", id + 1, id + 1, refer(b"Root")?, refer(b"Info").unwrap_or_default(), z.len()).bytes());
+    v.extend(z);
+    v.extend(format!("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n").bytes());
+    Some(v)
+}
+
+/// Every page must say the same, and a good sample must look the same.
+fn same_content(a: &Pdf, b: &Pdf) -> Result<()> {
+    let n = a.page_count();
+    let bad = |i: usize| anyhow!("Page {} did not survive compressing, so nothing was saved. Your original is unchanged.", i + 1);
+    if b.page_count() != n {
+        return Err(bad(n.min(b.page_count())));
+    }
+    for i in 0..n {
+        if a.text(i)? != b.text(i)? || a.annots(i)?.len() != b.annots(i)?.len() {
+            return Err(bad(i));
+        }
+        if i % n.div_ceil(40) == 0 {
+            let s = a.page_size(i);
+            let z = 220. / s.0.max(s.1);
+            let (x, y) = (a.render(i, z, true, false)?, b.render(i, z, true, false)?);
+            let off: u64 = x.pixels().zip(y.pixels()).map(|(p, q)| (0..3).map(|k| p[k].abs_diff(q[k]) as u64).sum::<u64>()).sum();
+            // Smaller pictures blur a little; missing ones are far off.
+            let (dark, gone) = (x.pixels().filter(|p| p[1] < 128).count(), x.pixels().zip(y.pixels()).filter(|(p, q)| p[1] < 110 && q[1] > 225).count());
+            if x.dimensions() != y.dimensions() || off / (x.pixels().len() as u64 * 3).max(1) > 8 || gone * 5 > dark + 20 {
+                return Err(bad(i));
+            }
+        }
+        a.trim_pages(4);
+        b.trim_pages(4);
+    }
+    Ok(())
+}
 /// Returns None when the file is already as small as it will get.
 pub fn compress(data: &[u8], p: Preset, longest_page_pt: f64, progress: &mut dyn FnMut(f64)) -> Result<Option<Vec<u8>>> {
     let mut doc = load(data)?;
@@ -347,11 +437,25 @@ pub fn compress(data: &[u8], p: Preset, longest_page_pt: f64, progress: &mut dyn
     doc.renumber_objects();
     doc.compress();
     let mut v = vec![];
-    doc.save_with_options(&mut v, SaveOptions::builder().use_object_streams(true).use_xref_streams(true).compression_level(9).build())?;
+    for k in [&b"Type"[..], b"W", b"Index", b"Filter", b"DecodeParms", b"Length", b"XRefStm", b"Prev"] {
+        doc.trailer.remove(k);
+    }
+    // The plain layout opens everywhere. The packed one is only worth it when the plain one saves nothing.
+    doc.reference_table = lopdf::xref::Xref::new(0, lopdf::xref::XrefType::CrossReferenceTable);
+    doc.clone().save_to(&mut v)?;
+    if v.len() as f64 > data.len() as f64 * 0.95 {
+        let mut w = vec![];
+        doc.save_with_options(&mut w, SaveOptions::builder().use_object_streams(true).use_xref_streams(true).compression_level(9).build())?;
+        if let Some(w) = full_index(w) {
+            v = w;
+        }
+    }
     // Make sure nothing was lost before preferring the smaller file.
-    let before = Pdf::load(Arc::new(data.to_vec()), None)?.page_count();
-    let ok = Pdf::load(Arc::new(v.clone()), None).map(|d| d.page_count() == before).unwrap_or(false);
-    Ok((ok && v.len() < data.len()).then_some(v))
+    if v.len() >= data.len() {
+        return Ok(None);
+    }
+    same_content(&Pdf::load(Arc::new(data.to_vec()), None)?, &Pdf::load(Arc::new(v.clone()), None)?)?;
+    Ok(Some(v))
 }
 
 /// Permanently remove everything under `areas`. Each affected page becomes a picture of

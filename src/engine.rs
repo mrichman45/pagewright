@@ -243,6 +243,7 @@ impl Pdf {
         Ok(Self::wrap(unsafe { FPDF_CreateNewDocument() }, Arc::new(vec![])))
     }
     pub fn load(data: Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf> {
+        let data = crate::surgery::mend(&data).map(Arc::new).unwrap_or(data);
         init().map_err(|e| anyhow!(e))?;
         let pw = CString::new(password.unwrap_or(""))?;
         let doc = unsafe { FPDF_LoadMemDocument64(data.as_ptr() as _, data.len(), pw.as_ptr()) };

@@ -1228,3 +1228,30 @@ fn media_goes_in_and_comes_out() {
     assert_eq!(got, [("clip.mp4".to_string(), vec![0; 5000]), ("part.stl".to_string(), vec![1; 5000])]);
     std::fs::write(std::env::temp_dir().join("pw-media.pdf"), p.save().unwrap()).unwrap();
 }
+#[test]
+fn compressed_files_have_a_whole_index() {
+    let _g = lock();
+    let v = basic().save().unwrap();
+    let c = crate::surgery::compress(&v, crate::surgery::Preset { dpi: 150., quality: 75 }, 792., &mut |_| {}).unwrap().unwrap();
+    let t = String::from_utf8_lossy(&c);
+    assert!(t.contains("/Index[0 ") || t.contains("\nxref\n0 "), "index must start at object 0");
+    assert_eq!(Pdf::load(Arc::new(c), None).unwrap().text(0).unwrap(), basic().text(0).unwrap());
+}
+#[test]
+fn old_compressed_files_are_mended() {
+    let _g = lock();
+    // Enough objects for several packed blocks, saved the way Compress used to
+    let d = Pdf::new().unwrap();
+    for i in 0..120 {
+        d.insert_blank(i, 400., 400.).unwrap();
+        d.write_line(i, pt(40., 60.), &format!("Page number {i}"), &Style::default()).unwrap();
+    }
+    d.close_pages();
+    let mut doc = lopdf::Document::load_mem(&d.save().unwrap()).unwrap();
+    doc.renumber_objects();
+    let mut v = vec![];
+    doc.save_with_options(&mut v, lopdf::SaveOptions::builder().use_object_streams(true).use_xref_streams(true).build()).unwrap();
+    let p = Pdf::load(Arc::new(v), None).unwrap();
+    assert_eq!(p.page_count(), 120);
+    assert!((0..120).all(|i| p.text(i).unwrap().contains(&format!("Page number {i}"))));
+}
