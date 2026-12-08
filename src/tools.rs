@@ -1202,7 +1202,7 @@ fn press(d: &Pdf, title: &str) -> Result<Vec<u8>> {
     c.args(["-q", "-dPDFX", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sColorConversionStrategy=CMYK", "-sProcessColorModel=DeviceCMYK", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.3", "-dAutoRotatePages=/None", "-dDownsampleColorImages=false", "-dDownsampleGrayImages=false", "-dDownsampleMonoImages=false"]);
     let r = quiet(c.arg(format!("-sOutputFile={}", t.0.join("out.pdf").display())).arg(t.0.join("def.ps")).arg(t.0.join("in.pdf"))).output()?;
     let v = std::fs::read(t.0.join("out.pdf")).unwrap_or_default();
-    if !r.status.success() || !v.windows(8).any(|w| w == b"GTS_PDFX") {
+    if !r.status.success() || !marked(&v, b"GTS_PDFX") {
         bail!("Ghostscript could not turn this file into PDF/X. {}", String::from_utf8_lossy(&r.stderr).lines().next().unwrap_or(""));
     }
     Ok(v)
@@ -1232,6 +1232,13 @@ fn inks(d: &Pdf, pages: &[usize], step: &mut dyn FnMut(f64)) -> Result<Vec<(usiz
     }
     Ok(out)
 }
+/// Does this PDF say it is PDF/A or PDF/X? Newer Ghostscripts store that compressed, so plain
+/// searching isn't enough.
+fn marked(v: &[u8], kind: &[u8]) -> bool {
+    let Ok(d) = lopdf::Document::load_mem(v) else { return false };
+    let list = d.catalog().ok().and_then(|c| c.get(b"OutputIntents").ok()).and_then(|o| d.dereference(o).ok()).and_then(|o| o.1.as_array().ok().cloned()).unwrap_or_default();
+    list.iter().any(|o| d.dereference(o).ok().and_then(|o| o.1.as_dict().ok().cloned()).is_some_and(|o| o.get(b"S").and_then(|s| s.as_name()).is_ok_and(|s| s == kind)))
+}
 fn archive(pdf: &[u8], title: &str) -> Result<Vec<u8>> {
     let t = Scratch::new()?;
     let path = |n: &str| t.0.join(n);
@@ -1248,8 +1255,8 @@ fn archive(pdf: &[u8], title: &str) -> Result<Vec<u8>> {
     let r = quiet(c.arg(format!("--permit-file-read={icc}")).arg(format!("-sOutputFile={}", path("out.pdf").display())).arg(path("def.ps")).arg(path("in.pdf"))).output()?;
     let say = String::from_utf8_lossy(&r.stdout).into_owned() + &String::from_utf8_lossy(&r.stderr);
     let v = std::fs::read(path("out.pdf")).unwrap_or_default();
-    if !r.status.success() || v.is_empty() || !v.windows(15).any(|w| w == b"GTS_PDFA1/Type/" || w.starts_with(b"/GTS_PDFA1")) {
-        bail!("Ghostscript could not turn this file into PDF/A. {}", say.lines().next().unwrap_or(""));
+    if !r.status.success() || v.is_empty() || !marked(&v, b"GTS_PDFA1") {
+        bail!("Ghostscript could not turn this file into PDF/A. {}", say.lines().next().map(str::to_string).unwrap_or_else(|| format!("It gave no reason (exit {}, {} bytes).", r.status.code().unwrap_or(-1), v.len())));
     }
     Ok(v)
 }
