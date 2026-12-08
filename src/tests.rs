@@ -919,3 +919,54 @@ fn comments_resolve_and_export() {
     p.resolve(0, k, false).unwrap();
     assert!(!p.annots(0).unwrap()[0].resolved);
 }
+
+#[test]
+fn finds_blanks_and_fills_from_tables() {
+    use crate::structure::*;
+    let _g = lock();
+    let mut p = Pdf::new().unwrap();
+    p.insert_blank(0, 612., 792.).unwrap();
+    p.add_text(0, pt(60., 90.), "Full name: ______________________", &Style::default()).unwrap();
+    p.add_text(0, pt(60., 140.), "City:", &Style::default()).unwrap();
+    p.restructure(|d| { let id = d.get_pages()[&1]; crate::content::over(d, id, b"q 0 G 1 w 95 640 m 300 640 l S 60 600 10 10 re S 60 500 200 60 re S Q ".to_vec()) }).unwrap();
+    p.add_text(0, pt(76., 182.), "I agree", &Style { size: 10., ..Default::default() }).unwrap();
+    let b = crate::forms::blanks(&p, 0).unwrap();
+    let got: Vec<(Field, &str)> = b.iter().map(|b| (b.kind, b.name.as_str())).collect();
+    assert_eq!(got, [(Field::Text, "Full name"), (Field::Text, "City"), (Field::Check, "I agree"), (Field::Multiline, "")]);
+    let m = p.view_matrix(0).unwrap().inv();
+    p.restructure(|d| b.iter().try_for_each(|b| add_field(d, 0, &m.rect(&b.area), b.kind, &b.name, &[], Rules { date: b.name == "City", ..Default::default() }))).unwrap();
+    assert!(is_date(&doc(&p), 0, 1) && !is_date(&doc(&p), 0, 0));
+    let t = std::env::temp_dir();
+    std::fs::write(t.join("pwform.pdf"), p.save().unwrap()).unwrap();
+    std::fs::write(t.join("pwform.csv"), "Full name;City;I agree;Extra\n\"Ada \"\"A\"\" (L)\";Köln;yes;1\nBob;Rome;no;2\n").unwrap();
+    let (v, n) = tool("formfill", &[t.join("pwform.pdf")], &[("data", t.join("pwform.csv").to_str().unwrap())]);
+    assert!(v.len() == 2 && n[0].contains("Extra"), "{v:?} {n:?}");
+    let mut q = Pdf::open(&v[0], None).unwrap();
+    q.enable_form();
+    assert!(fields(&doc(&q)).iter().any(|f| f.value == "Ada \"A\" (L)"));
+    assert!(ink(&q, 0, b[2].area.grow(-2.)) > 20);
+    q.flatten().unwrap();
+    assert!(again(&q).text(0).unwrap().contains("Ada \"A\" (L)"));
+    let c = std::fs::read_to_string(&tool("formdata", &v, &[]).0[0]).unwrap();
+    assert!(c.contains("Full name,City,I agree") && c.contains("Köln,Yes") && c.contains("Bob,Rome,"), "{c}");
+}
+#[test]
+fn tags_for_screen_readers() {
+    let _g = lock();
+    for f in ["basic.pdf", "para.pdf", "table.pdf"] {
+        let mut p = Pdf::open(&fx(f), None).unwrap();
+        if f == "basic.pdf" { p.add_image(0, &image::RgbaImage::from_pixel(20, 20, image::Rgba([200, 0, 0, 255])), None, &Rect::new(400., 400., 450., 450.)).unwrap(); }
+        let before: Vec<_> = (0..p.page_count()).map(|i| p.render(i, 1., true, false).unwrap()).collect();
+        let text = p.text(0).unwrap();
+        let alts = BTreeMap::from([((0, 0), "A red box".to_string())]);
+        for _ in 0..2 {
+            assert_eq!(crate::access::tag(&mut p, "My title", "en-US", &alts).unwrap(), 0, "{f}");
+            for (i, b) in before.iter().enumerate() { assert!(b.pixels().zip(p.render(i, 1., true, false).unwrap().pixels()).all(|(a, c)| a[0].abs_diff(c[0]) < 40), "{f} {i}"); }
+            assert_eq!(p.text(0).unwrap(), text);
+        }
+        let l = crate::access::look(&p).unwrap();
+        assert!(l.tagged && l.title == "My title" && l.lang == "en-US" && l.unnamed_fields == 0);
+        if f == "basic.pdf" { assert_eq!(l.pictures, [(0, 0, "A red box".to_string())]); }
+        std::fs::write(format!("/tmp/pwtag_{f}"), p.save().unwrap()).unwrap();
+    }
+}

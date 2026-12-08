@@ -313,7 +313,7 @@ pub fn xlsx(pdf: &Pdf, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
 }
 
 /// Each page becomes a full-slide picture, which always looks right but is not editable text.
-pub fn pptx(pdf: &Pdf, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
+pub fn pptx(pdf: &Pdf, editable: bool, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
     let n = pdf.page_count();
     let (w, h) = pdf.page_size(0);
     let (sx, sy) = ((w * 12700.) as i64, (h * 12700.) as i64);
@@ -333,10 +333,23 @@ pub fn pptx(pdf: &Pdf, progress: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
         let (pw, ph) = pdf.page_size(i);
         let z = (w / pw).min(h / ph) * 12700.;
         let (cx, cy) = ((pw * z) as i64, (ph * z) as i64);
-        let j = crate::surgery::jpeg(&image::DynamicImage::ImageRgb8(pdf.render_rgb(i, 170.)?), 88)?;
+        let paras = if editable { pdf.paras(i)? } else { vec![] };
+        let words: Vec<usize> = paras.iter().flat_map(|p| p.as_item().objs).collect();
+        let j = crate::surgery::jpeg(&image::DynamicImage::ImageRgb8(pdf.render_without(i, &words, 170.)?), 88)?;
+        let mut boxes = String::new();
+        for (n, p) in paras.iter().enumerate() {
+            let one = p.line_count() == 1;
+            // A little extra room, because fonts differ between computers.
+            let (bw, bh) = (p.rect.w() * 1.04 + 6., p.rect.h() + 4.);
+            let runs: String = p.runs().iter().map(|(t, s)| format!(r#"<a:r><a:rPr lang="en-US" sz="{}"{}{}><a:solidFill><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:solidFill><a:latin typeface="{}"/></a:rPr><a:t>{}</a:t></a:r>"#,
+                ((s.size * z / 12700. * 100.).round() as i64).clamp(100, 40000), if s.bold { r#" b="1""# } else { "" }, if s.italic { r#" i="1""# } else { "" }, s.color[0], s.color[1], s.color[2],
+                esc(match s.family { Family::Serif => "Times New Roman", Family::Mono => "Courier New", Family::Sans => "Arial", f => crate::fonts::name(f) }), esc(t))).collect();
+            let _ = write!(boxes, r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="Text {}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="{}" lIns="0" tIns="0" rIns="0" bIns="0"/><a:lstStyle/><a:p>{runs}</a:p></p:txBody></p:sp>"#,
+                n + 3, n + 1, (sx - cx) / 2 + (p.rect.x0 * z) as i64, (sy - cy) / 2 + (p.rect.y0 * z) as i64, (bw * z) as i64, (bh * z) as i64, if one { "none" } else { "square" });
+        }
         pdf.trim_pages(8);
         parts.push((format!("ppt/media/image{k}.jpeg"), j));
-        parts.push((format!("ppt/slides/slide{k}.xml"), format!(r#"{HEAD}<p:sld {ns}><p:cSld><p:spTree>{tree}<p:pic><p:nvPicPr><p:cNvPr id="2" name="Page {k}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree></p:cSld></p:sld>"#, (sx - cx) / 2, (sy - cy) / 2).into_bytes()));
+        parts.push((format!("ppt/slides/slide{k}.xml"), format!(r#"{HEAD}<p:sld {ns}><p:cSld><p:spTree>{tree}<p:pic><p:nvPicPr><p:cNvPr id="2" name="Page {k}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>{boxes}</p:spTree></p:cSld></p:sld>"#, (sx - cx) / 2, (sy - cy) / 2).into_bytes()));
         parts.push((format!("ppt/slides/_rels/slide{k}.xml.rels"), rels(&[("rId1".into(), "slideLayout", "../slideLayouts/slideLayout1.xml".into()), ("rId2".into(), "image", format!("../media/image{k}.jpeg"))])));
         over.push((format!("/ppt/slides/slide{k}.xml"), "presentationml.slide"));
         rl.push((format!("rId{}", k + 2), "slide", format!("slides/slide{k}.xml")));

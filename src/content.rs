@@ -666,6 +666,74 @@ pub fn resources(doc: &Document, page: ObjectId) -> Result<Dictionary> {
     }
     Ok(Dictionary::new())
 }
+/// Replace a page's tags: each text run or picture gets (number, kind); the rest is decoration.
+pub fn tag(doc: &mut Document, page: ObjectId, texts: usize, pics: usize, shows: &std::collections::BTreeMap<usize, (usize, &str)>, images: &std::collections::BTreeMap<usize, (usize, &str)>) -> Result<()> {
+    let p = Page::read(doc, page)?;
+    check(p.shows.len() == texts && p.images.len() == pics)?;
+    let s = &p.src;
+    let mut edits: Vec<(Range<usize>, Vec<u8>)> = vec![];
+    // --- old tags out, except layers and our own headers
+    let (mut i, mut prev, mut open) = (0, [0..0, 0..0], vec![]);
+    let inline: Vec<&Range<usize>> = p.images.iter().filter(|r| s[(*r).clone()].starts_with(b"BI")).collect();
+    let mut kept = vec![];
+    loop {
+        i = skip(s, i);
+        if i >= s.len() {
+            break;
+        }
+        if let Some(r) = inline.iter().find(|r| r.start == i) {
+            i = r.end;
+            continue;
+        }
+        let e = object_end(s, i).ok_or_else(|| anyhow!("damaged"))?;
+        match &s[i..e] {
+            t @ (b"BDC" | b"BMC") => {
+                let first = if t == b"BDC" { &prev[0] } else { &prev[1] };
+                let name = &s[first.clone()];
+                let keep = name == b"/OC" || name == b"/Artifact";
+                if !keep {
+                    edits.push((first.start..e, vec![]));
+                } else if name == b"/Artifact" {
+                    kept.push((first.start, usize::MAX));
+                }
+                open.push((keep, name == b"/Artifact"));
+            }
+            b"EMC" => match open.pop() {
+                Some((false, _)) => edits.push((i..e, vec![])),
+                Some((true, true)) => if let Some(k) = kept.iter_mut().rev().find(|k| k.1 == usize::MAX) { k.1 = e },
+                _ => {}
+            },
+            _ => {}
+        }
+        prev = [prev[1].clone(), i..e];
+        i = e;
+    }
+    check(open.is_empty())?;
+    let inside = |r: &Range<usize>| kept.iter().any(|k| k.0 <= r.start && r.end <= k.1);
+    let spans = p.shows.iter().map(|x| &x.span).enumerate().map(|(n, r)| (r, shows.get(&n))).chain(p.images.iter().enumerate().map(|(n, r)| (r, images.get(&n))));
+    for (r, t) in spans.filter(|x| !inside(x.0)) {
+        let start = match t {
+            Some((n, kind)) => format!(" /{kind} <</MCID {n}>> BDC "),
+            None => " /Artifact BMC ".to_string(),
+        };
+        edits.push((r.start..r.start, start.into_bytes()));
+        edits.push((r.end..r.end, b" EMC ".to_vec()));
+    }
+    edits.sort_by_key(|e| (e.0.start, e.0.end));
+    let (mut out, mut k) = (vec![], 0);
+    for (r, v) in edits {
+        check(r.start >= k)?;
+        out.extend(&s[k..r.start]);
+        out.push(b' ');
+        out.extend(v);
+        out.push(b' ');
+        k = r.end;
+    }
+    out.extend(&s[k..]);
+    let id = doc.add_object(Stream::new(Dictionary::new(), out));
+    doc.get_object_mut(page)?.as_dict_mut()?.set("Contents", id);
+    Ok(())
+}
 /// Draw on top of a page, in plain page space.
 pub fn over(doc: &mut Document, page: ObjectId, body: Vec<u8>) -> Result<()> {
     let p = Page::read(doc, page)?;

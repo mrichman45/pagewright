@@ -461,6 +461,30 @@ impl Pdf {
         })
     }
 
+    /// Boxes of simple drawn shapes: rules, frames, checkboxes
+    pub fn plain_shapes(&self, i: usize) -> Result<Vec<Rect>> {
+        let (m, p) = (self.view_matrix(i)?, self.page(i)?);
+        Ok(unsafe { (0..FPDFPage_CountObjects(p)).map(|k| FPDFPage_GetObject(p, k)).filter(|o| FPDFPageObj_GetType(*o) == 2 && FPDFPath_CountSegments(*o) <= 6).map(|o| {
+            let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
+            FPDFPageObj_GetBounds(o, &mut l, &mut b, &mut r, &mut t);
+            m.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64))
+        }).collect() })
+    }
+    /// Which page objects are text and which are pictures, in drawing order
+    pub fn object_kinds(&self, i: usize) -> Result<(Vec<usize>, Vec<usize>)> {
+        let p = self.page(i)?;
+        let of = |t| unsafe { (0..FPDFPage_CountObjects(p)).filter(|k| FPDFPageObj_GetType(FPDFPage_GetObject(p, *k)) == t).map(|k| k as usize).collect() };
+        Ok((of(1), of(3)))
+    }
+    /// The page with these objects left out
+    pub fn render_without(&self, i: usize, objs: &[usize], dpi: f64) -> Result<RgbImage> {
+        let p = self.page(i)?;
+        let set = |on| objs.iter().for_each(|k| unsafe { FPDFPageObj_SetIsActive(FPDFPage_GetObject(p, *k as c_int), on); });
+        set(0);
+        let r = self.render_rgb(i, dpi);
+        set(1);
+        r
+    }
     fn font(&self, st: &Style, embed: bool) -> Result<H> {
         let key = (st.family, st.bold, st.italic, embed);
         if let Some(f) = self.fonts.borrow().get(&key) {

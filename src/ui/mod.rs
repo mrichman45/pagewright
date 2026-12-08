@@ -76,7 +76,7 @@ enum Modal {
     About,
     Link { page: usize, rect: Rect, url: String, to: usize, web: bool },
     Crop { page: usize, rect: Rect },
-    Field { page: usize, rect: Rect, kind: Field, name: String, options: String, required: bool, calc: usize, of: Vec<(String, bool)> },
+    Field { page: usize, rect: Rect, kind: Field, name: String, options: String, required: bool, date: bool, calc: usize, of: Vec<(String, bool)> },
     Words { page: usize, index: Option<usize>, b: Box<structure::TextBox> },
     Reply { page: usize, index: usize, to: String, text: String },
     Signs(Vec<crate::cert::Checked>, &'static str),
@@ -1335,7 +1335,7 @@ impl App {
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
-                Modal::Field { page, rect, kind, name, options, required, calc, of } => {
+                Modal::Field { page, rect, kind, name, options, required, date, calc, of } => {
                     ui.heading(if *kind == Field::Radio { "New choice" } else { "New field" });
                     let radio = *kind == Field::Radio;
                     let r = ui.add(egui::TextEdit::singleline(name).hint_text(if radio { "Group name, e.g. Payment" } else { "Name (optional)" }).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
@@ -1352,6 +1352,7 @@ impl App {
                             egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| for (n, on) in of.iter_mut() { ui.checkbox(on, short(n, 44)); });
                         }
                     }
+                    if *kind == Field::Text && *calc == 0 { ui.checkbox(date, "Date (shows a calendar)"); }
                     if *calc == 0 { ui.checkbox(required, "Required").on_hover_text("Other PDF apps mark it, and Pagewright reminds you when saving"); }
                     let list: Vec<String> = options.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
                     let sum: Vec<String> = of.iter().filter(|o| o.1).map(|o| o.0.clone()).collect();
@@ -1361,7 +1362,7 @@ impl App {
                             keep = false;
                             if radio { self.radio = name.trim().into(); }
                             let (p, r, k, n) = (*page, *rect, *kind, name.clone());
-                            let rules = structure::Rules { required: *required && *calc == 0, calc: (*calc > 0).then(|| (SUMS[*calc].0, &sum[..])) };
+                            let rules = structure::Rules { required: *required && *calc == 0, calc: (*calc > 0).then(|| (SUMS[*calc].0, &sum[..])), date: *date };
                             if let Some(r) = self.doc().map(|d| d.op(Some(p), |x| { let m = x.view_matrix(p)?.inv(); x.restructure(|y| structure::add_field(y, p, &m.rect(&r), k, &n, &list, rules))?; x.enable_form(); x.form_recalc()?; Ok(()) })) { self.check(r); }
                         }
                         if ui.button("Cancel").clicked() { keep = false; }
@@ -1560,7 +1561,7 @@ impl App {
                 Act::Crop(page, rect) => self.modal = Some(Modal::Crop { page, rect }),
                 Act::Field(page, rect, kind) => {
                     let of = if kind == Field::Text { self.doc().and_then(|d| d.read_struct(structure::fields).ok()).unwrap_or_default().into_iter().filter(|f| f.kind == b"Tx").map(|f| (f.name, false)).collect() } else { vec![] };
-                    self.modal = Some(Modal::Field { page, rect, kind, name: if kind == Field::Radio { self.radio.clone() } else { String::new() }, options: String::new(), required: false, calc: 0, of });
+                    self.modal = Some(Modal::Field { page, rect, kind, name: if kind == Field::Radio { self.radio.clone() } else { String::new() }, options: String::new(), required: false, date: false, calc: 0, of });
                 }
                 Act::Words(page, index, b) => self.modal = Some(Modal::Words { page, index, b }),
                 Act::Pages(j) => self.page_job(j),

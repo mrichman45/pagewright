@@ -33,6 +33,10 @@ rsa = "0.9"
 sha2 = { version = "0.10", features = ["oid"] }
 p12-keystore = "0.1"
 sha1 = { version = "0.10", features = ["oid"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rustls-native-certs = "0.8"
+spellbook = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-clipboard = "0.7.3"

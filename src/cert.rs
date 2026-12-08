@@ -281,6 +281,67 @@ pub struct Checked {
     /// Something was added to the file after this signature
     pub later: bool,
     pub self_made: bool,
+    /// The certificate leads to an authority this computer trusts
+    pub vouched: bool,
+    /// Signed outside the certificate's valid dates
+    pub expired: bool,
+    /// Fingerprint of the signer's certificate
+    pub print: String,
+}
+/// (does it fit, or None if this kind of key is unknown)
+fn fits(spki: &[u8], how: &[u8], dig: &[u8], parts: &[&[u8]]) -> Option<bool> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+    use rsa::pkcs8::DecodePublicKey;
+    let k = kids(how)?;
+    let o = k[0].to_vec();
+    // Algorithms that name their own checksum win over the separate one.
+    let own = [("1.2.840.113549.1.1.5", "1.3.14.3.2.26"), ("1.2.840.113549.1.1.11", SHA256), ("1.2.840.113549.1.1.12", "2.16.840.1.101.3.4.2.2"), ("1.2.840.113549.1.1.13", "2.16.840.1.101.3.4.2.3"), ("1.2.840.10045.4.3.2", SHA256), ("1.2.840.10045.4.3.3", "2.16.840.1.101.3.4.2.2"), ("1.2.840.10045.4.3.4", "2.16.840.1.101.3.4.2.3")]
+        .iter().find(|x| o == oid(x.0)).map(|x| oid(x.1)).unwrap_or(dig.to_vec());
+    let (sig, msg) = parts.split_first()?;
+    let (digest, scheme) = hash(&own, msg)?;
+    if o == oid("1.2.840.113549.1.1.10") {
+        let salt = k.get(1).and_then(|p| kids(p)).and_then(|p| p.into_iter().find(|x| x[0] == 0xA2).and_then(|x| kids(x)?.first().map(|n| n[head(n).map(|h| h.1).unwrap_or(2)..].iter().fold(0usize, |a, b| a << 8 | *b as usize)))).unwrap_or(20);
+        let key = rsa::RsaPublicKey::from_public_key_der(spki).ok()?;
+        return Some(match digest.len() { 20 => key.verify(rsa::Pss::new_with_salt::<sha1::Sha1>(salt), &digest, sig), 32 => key.verify(rsa::Pss::new_with_salt::<Sha256>(salt), &digest, sig), 48 => key.verify(rsa::Pss::new_with_salt::<sha2::Sha384>(salt), &digest, sig), _ => key.verify(rsa::Pss::new_with_salt::<sha2::Sha512>(salt), &digest, sig) }.is_ok());
+    }
+    if let Ok(key) = rsa::RsaPublicKey::from_public_key_der(spki) {
+        return Some(key.verify(scheme, &digest, sig).is_ok());
+    }
+    if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(spki) {
+        return Some(p256::ecdsa::DerSignature::try_from(*sig).is_ok_and(|s| key.verify_prehash(&digest, &s).is_ok()));
+    }
+    if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(spki) {
+        return Some(p384::ecdsa::DerSignature::try_from(*sig).is_ok_and(|s| key.verify_prehash(&digest, &s).is_ok()));
+    }
+    None
+}
+/// Did `up` really issue `cert`, and is it allowed to?
+fn issued(cert: &[u8], up: &[u8]) -> Option<bool> {
+    let (c, u) = (kids(cert)?, kids(up)?);
+    let part = |t: &[u8], n: usize| { let k = kids(t)?; let o = (k.first()?[0] == 0xA0) as usize; k.get(o + n).map(|x| x.to_vec()) };
+    if part(c[0], 2)? != part(u[0], 4)? {
+        return Some(false);
+    }
+    let exts = kids(u[0])?.into_iter().find(|x| x[0] == 0xA3).and_then(|x| kids(x)?.first().and_then(|s| kids(s))).unwrap_or_default();
+    let ca = exts.iter().any(|e| kids(e).is_some_and(|e| e[0] == oid("2.5.29.19") && e.last().is_some_and(|v| v.windows(3).any(|w| w == [1, 1, 255]))));
+    let sig = c.get(2)?;
+    let sig = &sig[head(sig)?.1 + 1..];
+    Some(ca && fits(&part(u[0], 5)?, c.get(1)?, &[], &[sig, c[0]]) == Some(true))
+}
+fn vouched(cert: &[u8], others: &[&[u8]]) -> bool {
+    static ROOTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| rustls_native_certs::load_native_certs().certs.into_iter().map(|c| c.to_vec()).collect());
+    let mut cur = cert.to_vec();
+    for _ in 0..8 {
+        if roots.contains(&cur) || roots.iter().any(|r| issued(&cur, r) == Some(true)) {
+            return true;
+        }
+        match others.iter().find(|o| **o != cur && issued(&cur, o) == Some(true)) {
+            Some(o) => cur = o.to_vec(),
+            None => return false,
+        }
+    }
+    false
 }
 fn common_name(dn: &[u8]) -> Option<String> {
     let text = |want: Vec<u8>| {
@@ -313,6 +374,9 @@ struct Cms {
     self_made: bool,
     time: Option<String>,
     verdict: Verdict,
+    vouched: bool,
+    print: String,
+    dates: (String, String),
 }
 fn check_cms(der_: &[u8], parts: &[&[u8]]) -> Option<Cms> {
     let sd = kids(kids(kids(der_)?.get(1)?)?.first()?)?;
@@ -325,39 +389,42 @@ fn check_cms(der_: &[u8], parts: &[&[u8]]) -> Option<Cms> {
         let o = (t.first()?[0] == 0xA0) as usize;
         Some((t.get(o)?.to_vec(), t.get(o + 2)?.to_vec(), t.get(o + 4)?.to_vec(), t.get(o + 5)?.to_vec()))
     };
-    let all: Vec<_> = certs.iter().filter_map(|c| open(c)).collect();
-    let c = all.iter().find(|c| sid.get(1).is_some_and(|s| *s == c.0) && sid[0] == c.1).or(if signer[1][0] == 0x30 { None } else { all.first() })?;
+    let all: Vec<_> = certs.iter().filter_map(|c| Some((open(c)?, *c))).collect();
+    let (c, whole) = all.iter().find(|(c, _)| sid.get(1).is_some_and(|s| *s == c.0) && sid[0] == c.1).or(if signer[1][0] == 0x30 { None } else { all.first() })?;
     let dig = kids(signer.get(2)?)?.first()?.to_vec();
     let attrs = signer.get(3).filter(|a| a[0] == 0xA0);
     let k = 3 + attrs.is_some() as usize;
-    let how = kids(signer.get(k)?)?.first()?.to_vec();
+    let how = signer.get(k)?.to_vec();
     let sig = signer.get(k + 1)?;
     let sig = &sig[head(sig)?.1..head(sig)?.2];
     let attr = |o: &str| attrs.and_then(|a| kids(a)?.into_iter().find_map(|x| { let k = kids(x)?; (k[0] == oid(o)).then(|| kids(k.get(1)?)?.first().map(|v| v.to_vec()))? }));
-    let time = attr("1.2.840.113549.1.9.5").and_then(|t| {
-        let s = String::from_utf8(t[head(&t)?.1..].to_vec()).ok()?;
+    let stamp = |t: &[u8]| {
+        let s = String::from_utf8(t[head(t)?.1..].to_vec()).ok()?;
         Some(if t[0] == 0x17 { format!("{}{s}", if s.get(..2)? < "50" { "20" } else { "19" }) } else { s })
-    });
+    };
+    let time = attr("1.2.840.113549.1.9.5").and_then(|t| stamp(&t));
+    let dates = (|| { let t = kids(kids(whole)?.first()?)?; let o = (t[0][0] == 0xA0) as usize; let d = kids(t.get(o + 3)?)?; Some((stamp(d.first()?)?, stamp(d.get(1)?)?)) })().unwrap_or_default();
     let verdict = (|| {
-        let Some((doc, scheme)) = hash(&dig, parts) else { return Verdict::Unknown("it uses a checksum this app does not know".into()) };
-        let (digest, scheme) = match attrs {
+        let Some((doc, _)) = hash(&dig, parts) else { return Verdict::Unknown("it uses a checksum this app does not know".into()) };
+        let r = match attrs {
             Some(a) => {
                 if attr("1.2.840.113549.1.9.4").and_then(|d| Some(d[head(&d)?.1..].to_vec())) != Some(doc) {
                     return Verdict::Broken;
                 }
                 let mut a = a.to_vec();
                 a[0] = 0x31;
-                hash(&dig, &[&a]).unwrap()
+                fits(&c.3, &how, &dig, &[sig, &a])
             }
-            None => (doc, scheme),
+            None => fits(&c.3, &how, &dig, &[&[sig], parts].concat()),
         };
-        let rsa = how == oid("1.2.840.113549.1.1.1") || [5, 11, 12, 13].iter().any(|n| how == oid(&format!("1.2.840.113549.1.1.{n}")));
-        match <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&c.3) {
-            Ok(key) if rsa => if key.verify(scheme, &digest, sig).is_ok() { Verdict::Good } else { Verdict::Broken },
-            _ => Verdict::Unknown("it uses a type of key this app can’t check".into()),
+        match r {
+            Some(true) => Verdict::Good,
+            Some(false) => Verdict::Broken,
+            None => Verdict::Unknown("it uses a type of key this app can’t check".into()),
         }
     })();
-    Some(Cms { subject: common_name(&c.2).unwrap_or_default(), issuer: common_name(&c.1).unwrap_or_default(), self_made: c.1 == c.2, time, verdict })
+    let print = Sha256::digest(whole).iter().map(|b| format!("{b:02x}")).collect();
+    Some(Cms { subject: common_name(&c.2).unwrap_or_default(), issuer: common_name(&c.1).unwrap_or_default(), self_made: c.1 == c.2, time, verdict, vouched: vouched(whole, &certs), print, dates })
 }
 /// "D:20260307142530+01'00'" to "2026-03-07 14:25"
 pub fn nice_date(s: &str) -> String {
@@ -378,7 +445,7 @@ pub fn verify(file: &[u8]) -> Result<Vec<Checked>> {
         let r: Vec<usize> = r.iter().filter_map(|n| usize::try_from(n.as_i64().ok()?).ok()).collect();
         let s = |k: &[u8]| d.get(k).map(crate::structure::untext).unwrap_or_default();
         let kind = d.get(b"SubFilter").and_then(|k| k.as_name()).unwrap_or_default();
-        let mut c = Checked { signer: s(b"Name"), issuer: String::new(), when: nice_date(&s(b"M")), verdict: Verdict::Broken, later: false, self_made: false };
+        let mut c = Checked { signer: s(b"Name"), issuer: String::new(), when: nice_date(&s(b"M")), verdict: Verdict::Broken, later: false, self_made: false, vouched: false, expired: false, print: String::new() };
         // The only gap allowed is the signature itself.
         let whole = |r: &[usize]| -> Option<(usize, usize, usize)> {
             let [0, a, b, n] = r[..] else { return None };
@@ -398,7 +465,10 @@ pub fn verify(file: &[u8]) -> Result<Vec<Checked>> {
                     if c.when.is_empty() {
                         c.when = m.time.map(|t| nice_date(&t)).unwrap_or_default();
                     }
-                    (c.issuer, c.self_made, c.verdict) = (m.issuer, m.self_made, m.verdict);
+                    let day = |s: &str| s.trim_start_matches("D:").chars().filter(|c| c.is_ascii_digit()).take(8).collect::<String>();
+                    let on = day(&c.when);
+                    c.expired = on.len() == 8 && !m.dates.1.is_empty() && (on < day(&m.dates.0) || on > day(&m.dates.1));
+                    (c.issuer, c.self_made, c.verdict, c.vouched, c.print) = (m.issuer, m.self_made, m.verdict, m.vouched, m.print);
                 }
             } else if kind == b"ETSI.RFC3161" {
                 c.signer = "Time stamp".into();
@@ -421,10 +491,15 @@ impl Checked {
             Verdict::Unknown(why) => format!("{who}: could not be checked, because {why}"),
         };
         let mut d = if self.when.is_empty() { String::new() } else { format!("Dated {} (by the signer’s own clock). ", self.when) };
-        if self.self_made {
+        if self.expired {
+            d += "The certificate was not valid on that date. ";
+        }
+        if self.vouched {
+            d += &format!("The certificate comes from {}, which leads to an authority this computer trusts.", if self.issuer.is_empty() { "an issuer" } else { &self.issuer });
+        } else if self.self_made {
             d += "The certificate is self-made, so anyone could have used that name.";
         } else if !self.issuer.is_empty() {
-            d += &format!("Certificate says it is issued by {}. Pagewright does not confirm that.", self.issuer);
+            d += &format!("The certificate says it comes from {}, but this computer has no way to confirm that.", self.issuer);
         }
         (head, d)
     }

@@ -69,6 +69,8 @@ pub struct Rules<'a> {
     pub required: bool,
     /// SUM, PRD, AVG, MIN or MAX of other fields
     pub calc: Option<(&'a str, &'a [String])>,
+    /// Acrobat offers a calendar for these
+    pub date: bool,
 }
 /// `r` is in page space. For a radio button, `options` holds its choice.
 pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str, options: &[String], rules: Rules) -> Result<()> {
@@ -179,6 +181,10 @@ pub fn add_field(doc: &mut Document, i: usize, r: &Rect, kind: Field, name: &str
         flag(&mut f, 1);
         f.set("Q", 2);
         f.set("AA", dictionary! { "C" => dictionary! { "S" => "JavaScript", "JS" => text(&format!("AFSimple_Calculate(\"{how}\", new Array({}));", q.join(", "))) } });
+    }
+    if rules.date {
+        let js = |f: &str| dictionary! { "S" => "JavaScript", "JS" => text(&format!("{f}(\"yyyy-mm-dd\");")) };
+        f.set("AA", dictionary! { "F" => js("AFDate_FormatEx"), "K" => js("AFDate_KeystrokeEx") });
     }
     let id = add_annot(doc, i, f)?;
     fields.push(id.into());
@@ -312,6 +318,32 @@ fn number(s: &str) -> f64 {
     let n = t.parse().unwrap_or(0.);
     if neg { -n } else { n }
 }
+/// Is this box, number `index` on page `i`, meant for a date?
+pub fn is_date(doc: &Document, i: usize, index: usize) -> bool {
+    (|| {
+        let p = doc.get_dictionary(page_id(doc, i).ok()?).ok()?;
+        let a = doc.dereference(p.get(b"Annots").ok()?).ok()?.1.as_array().ok()?;
+        let d = doc.dereference(a.get(index)?).ok()?.1.as_dict().ok()?;
+        let f = dict(doc, dict(doc, d, b"AA")?, b"F")?;
+        Some(untext(doc.dereference(f.get(b"JS").ok()?).ok()?.1).contains("AFDate_"))
+    })().unwrap_or(false)
+}
+/// Any text into a text field or list.
+pub fn put_text(doc: &mut Document, id: ObjectId, s: &str, flags: i64) -> Result<()> {
+    let form = doc.catalog().ok().and_then(|c| dict(doc, c, b"AcroForm")).cloned().unwrap_or_default();
+    match winansi(s) {
+        Ok(_) if flags & (1 << 12) == 0 && !s.contains('\n') => answer(doc, id, s, &form),
+        _ => {
+            // Long or unusual text: let the PDF app lay it out.
+            let d = doc.get_object_mut(id)?.as_dict_mut()?;
+            d.set("V", text(s));
+            d.remove(b"AP");
+            let f = catalog_part(doc, "AcroForm", Dictionary::new())?;
+            doc.get_object_mut(f)?.as_dict_mut()?.set("NeedAppearances", true);
+            Ok(())
+        }
+    }
+}
 /// Write a short plain answer into a text field and draw it.
 fn answer(doc: &mut Document, id: ObjectId, s: &str, form: &Dictionary) -> Result<()> {
     let f = doc.get_dictionary(id)?.clone();
@@ -347,7 +379,7 @@ fn answer(doc: &mut Document, id: ObjectId, s: &str, form: &Dictionary) -> Resul
         };
         let back = paint(b"BG", ["g", "rg", "k"]).map(|c| format!("q {c} 0 0 {w_:.2} {h:.2} re f Q ")).unwrap_or_default();
         let edge = paint(b"BC", ["G", "RG", "K"]).map(|c| format!("q {c} 1 w 0.5 0.5 {:.2} {:.2} re S Q ", w_ - 1., h - 1.)).unwrap_or_default();
-        let body = format!("{back}{edge}/Tx BMC q 1 1 {:.2} {:.2} re W n BT {} {x:.2} {:.2} Td ({s}) Tj ET Q EMC", w_ - 2., h - 2., words.join(" "), (h - size * 0.72) / 2.);
+        let body = format!("{back}{edge}/Tx BMC q 1 1 {:.2} {:.2} re W n BT {} {x:.2} {:.2} Td ({}) Tj ET Q EMC", w_ - 2., h - 2., words.join(" "), (h - size * 0.72) / 2., winansi(s)?);
         let n = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), Object::Real(w_ as f32), Object::Real(h as f32)], "Resources" => dr.clone() }, body.into_bytes()));
         doc.get_object_mut(b)?.as_dict_mut()?.set("AP", dictionary! { "N" => n });
     }

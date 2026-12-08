@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod access;
 mod cert;
 mod cli;
 mod content;
@@ -7,6 +8,7 @@ mod export;
 mod extra;
 mod ffi;
 mod fonts;
+mod forms;
 mod geom;
 mod merge;
 mod print;

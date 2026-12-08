@@ -100,7 +100,7 @@ pub const TOOLS: &[Tool] = &[
         Opt::Choice("format", "Format", &[("jpg", "JPG"), ("png", "PNG")]), Opt::Num("dpi", "Resolution (dpi)", 150., 36., 600.), PAGES] },
     Tool { id: "pdf2word", name: "PDF to Word", about: "Editable text, pictures", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2excel", name: "PDF to Excel", about: "Tables into cells", group: 3, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "pdf2ppt", name: "PDF to PowerPoint", about: "One picture per slide", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdf2ppt", name: "PDF to PowerPoint", about: "Slides you can edit", group: 3, takes: Takes::EachPdf, opts: &[Opt::Choice("text", "Text", &[("edit", "Editable"), ("picture", "Part of the picture (exact look)")])] },
     Tool { id: "pdf2text", name: "PDF to text", about: "Plain text, nothing else", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2html", name: "PDF to HTML", about: "A simple web page", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2csv", name: "PDF to CSV", about: "Tables as plain data", group: 3, takes: Takes::EachPdf, opts: &[] },
@@ -139,6 +139,8 @@ pub const TOOLS: &[Tool] = &[
         Opt::Num("left", "Left (points)", 36., 0., 2000.), Opt::Num("top", "Top (points)", 36., 0., 2000.),
         Opt::Num("right", "Right (points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (points)", 36., 0., 2000.), PAGES] },
     Tool { id: "comments", name: "Comment summary", about: "List them in a PDF or CSV", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("format", "Save as", &[("pdf", "PDF to read or print"), ("csv", "CSV for a spreadsheet")])] },
+    Tool { id: "formdata", name: "Form answers", about: "Many forms to one table", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "formfill", name: "Fill from a table", about: "One PDF per row", group: 2, takes: Takes::EachPdf, opts: &[Opt::File("data", "CSV table", &["csv", "tsv", "txt"])] },
     Tool { id: "flatten", name: "Flatten PDF", about: "Lock in form answers", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdfa", name: "PDF/A", about: "For long-term archiving", group: 1, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdfx", name: "PDF/X", about: "For a print shop", group: 1, takes: Takes::EachPdf, opts: &[] },
@@ -429,6 +431,16 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         Takes::EachPdf | Takes::Nothing => {}
     }
 
+    if id == "formdata" {
+        let mut v = vec![];
+        for f in inputs {
+            v.push((f.file_name().unwrap_or_default().to_string_lossy().into_owned(), lopdf::Document::load_mem(&Pdf::open_rw(f, pw).with_context(|| f.display().to_string())?.save()?)?));
+        }
+        let p = fresh(&dir_for(&inputs[0]), "Form answers", "csv");
+        write_atomic(&p, &crate::forms::table(&v)?)?;
+        emit(Event::Output(p));
+        return Ok(());
+    }
     for (k, f) in inputs.iter().enumerate() {
         let name = stem(f);
         let dir = dir_for(f);
@@ -611,7 +623,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "pdf2word" => { let v = export::docx(&d, &mut step)?; done.push((name.clone(), "docx", v)); }
                 "pdf2excel" => { let v = export::xlsx(&d, &mut step)?; done.push((name.clone(), "xlsx", v)); }
-                "pdf2ppt" => { d.enable_form(); let v = export::pptx(&d, &mut step)?; done.push((name.clone(), "pptx", v)); }
+                "pdf2ppt" => { d.enable_form(); let v = export::pptx(&d, get("text") != "picture", &mut step)?; done.push((name.clone(), "pptx", v)); }
                 "pdf2text" => {
                     let mut s = String::new();
                     for i in 0..n { s += &d.text(i)?; s += "\n\n"; }
@@ -637,6 +649,25 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 }
                 "unlock" => {
                     if !d.is_encrypted() { notes.push(format!("{name} is not locked.")); } else { done.push((format!("{name} unlocked"), "pdf", d.save()?)); }
+                }
+                "formfill" => {
+                    if get("data").is_empty() { bail!("Choose a CSV table. The first row must hold the field names; Form answers makes one to start from."); }
+                    let raw = std::fs::read(get("data")).with_context(|| get("data").to_string())?;
+                    let rows = crate::forms::read_csv(&String::from_utf8(raw).unwrap_or_else(|e| e.into_bytes().iter().map(|b| *b as char).collect()));
+                    let Some((head, rows)) = rows.split_first().filter(|r| !r.1.is_empty()) else { bail!("That table has no rows to fill in.") };
+                    let base = d.save()?;
+                    let mut odd = std::collections::BTreeSet::new();
+                    for (n, row) in rows.iter().enumerate() {
+                        step(n as f64 / rows.len() as f64);
+                        let mut doc = lopdf::Document::load_mem(&base)?;
+                        let v: BTreeMap<String, String> = head.iter().map(|h| h.trim().to_string()).zip(row.iter().cloned()).filter(|x| x.0 != "File").collect();
+                        odd.extend(crate::forms::fill(&mut doc, &v)?);
+                        let mut out = vec![];
+                        doc.save_to(&mut out)?;
+                        let tag = row.iter().map(|c| file_name(c)).find(|c| !c.is_empty()).unwrap_or_default();
+                        done.push((format!("{name} {:0w$} {tag}", n + 1, w = rows.len().to_string().len()).trim().to_string(), "pdf", out));
+                    }
+                    if !odd.is_empty() { notes.push(format!("These columns match no field: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
                 }
                 "poster" => {
                     d.flatten()?;
@@ -867,7 +898,7 @@ pub fn office(f: &Path, dir: &Path) -> Result<PathBuf> {
 }
 /// Tools that turn a PDF into a PDF, and so can follow one another
 pub fn chains(t: &Tool) -> bool {
-    t.takes == Takes::EachPdf && !t.id.starts_with("pdf2") && !matches!(t.id, "action" | "checksign" | "comments" | "inks" | "formdata")
+    t.takes == Takes::EachPdf && !t.id.starts_with("pdf2") && !matches!(t.id, "action" | "checksign" | "comments" | "inks" | "formdata" | "formfill")
 }
 fn press(d: &Pdf, title: &str) -> Result<Vec<u8>> {
     let t = Scratch::new()?;

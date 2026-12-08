@@ -428,6 +428,8 @@ pub fn icon(id: &str) -> &'static str {
         "pdf2html" => ic::FILE_HTML,
         "pdf2csv" => ic::FILE_CSV,
         "scan" => ic::SCAN,
+        "formdata" => ic::TABLE,
+        "formfill" => ic::TEXTBOX,
         "poster" => ic::SQUARES_FOUR,
         "portfolio" => ic::BRIEFCASE,
         "findin" => ic::MAGNIFYING_GLASS,

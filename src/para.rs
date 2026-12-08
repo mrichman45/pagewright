@@ -27,6 +27,7 @@ pub struct Para {
     /// index in `chars` where each line starts
     starts: Vec<usize>,
     justified: bool,
+    looks: HashMap<usize, Style>,
 }
 pub struct Rewrite {
     pub para: Para,
@@ -45,6 +46,18 @@ impl Para {
         it.objs = self.lines.iter().flat_map(|l| l.objs.clone()).collect();
         it.kind = ItemKind::Text { text: self.text.clone(), style: self.style, font: String::new() };
         it
+    }
+    /// Stretches of text that share a look
+    pub fn runs(&self) -> Vec<(String, Style)> {
+        let mut v: Vec<(String, Style)> = vec![];
+        for (c, o) in &self.chars {
+            let s = self.looks[o];
+            match v.last_mut() {
+                Some(l) if l.1 == s => l.0.push(*c),
+                _ => v.push((c.to_string(), s)),
+            }
+        }
+        v
     }
     pub fn contains(&self, obj: usize) -> bool {
         self.lines.iter().any(|l| l.objs.contains(&obj))
@@ -191,7 +204,7 @@ impl Pdf {
                 let rect = lines.iter().skip(1).fold(lines[0].rect, |a, l| a.union(&l.rect));
                 let full = &lines[..lines.len() - 1];
                 let justified = lines.len() > 2 && full.iter().all(|l| (l.rect.x1 - rect.x1).abs() < 1.5);
-                Para { rect, text: chars.iter().map(|c| c.0).collect(), style: looks[main], chars, lines, starts, justified }
+                Para { rect, text: chars.iter().map(|c| c.0).collect(), style: looks[main], looks: chars.iter().map(|c: &(char, usize)| (c.1, looks[&c.1])).collect(), chars, lines, starts, justified }
             })
             .collect())
     }
