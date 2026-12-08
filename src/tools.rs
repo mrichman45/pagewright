@@ -59,6 +59,13 @@ const LOOK: Opt = Opt::Choice("look", "Font style", &[("regular", "Regular"), ("
 const LOOK_BOLD: Opt = Opt::Choice("look", "Font style", &[("bold", "Bold"), ("regular", "Regular"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
 pub const PAGES: Opt = Opt::Text("pages", "Page range", "", "All pages, or e.g. 1-3, 7, 10-");
 const SHEET: Opt = Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("a4", "A4"), ("legal", "Legal"), ("a3", "A3"), ("a5", "A5")]);
+/// Paper sizes: key, name, width and height in points
+pub const PAPER: &[(&str, &str, f64, f64)] = &[
+    ("letter", "Letter (8.5 × 11 in)", 612., 792.), ("legal", "Legal (8.5 × 14 in)", 612., 1008.), ("tabloid", "Tabloid (11 × 17 in)", 792., 1224.), ("half", "Half letter (5.5 × 8.5 in)", 396., 612.),
+    ("executive", "Executive (7.25 × 10.5 in)", 522., 756.), ("folio", "Folio (8.5 × 13 in)", 612., 936.),
+    ("a2", "A2 (420 × 594 mm)", 1190.55, 1683.78), ("a3", "A3 (297 × 420 mm)", 841.89, 1190.55), ("a4", "A4 (210 × 297 mm)", 595.28, 841.89), ("a5", "A5 (148 × 210 mm)", 419.53, 595.28), ("a6", "A6 (105 × 148 mm)", 297.64, 419.53),
+    ("b4", "B4 (250 × 353 mm)", 708.66, 1000.63), ("b5", "B5 (176 × 250 mm)", 498.9, 708.66), ("photo4", "Photo (4 × 6 in)", 288., 432.), ("photo5", "Photo (5 × 7 in)", 360., 504.), ("photo8", "Photo (8 × 10 in)", 576., 720.),
+];
 pub const TOOLS: &[Tool] = &[
     Tool { id: "merge", name: "Merge PDF", about: "Join files in any order", group: 0, takes: Takes::Pdfs, opts: &[] },
     Tool { id: "split", name: "Split PDF", about: "One file into several", group: 0, takes: Takes::EachPdf, opts: &[
@@ -72,7 +79,11 @@ pub const TOOLS: &[Tool] = &[
         Opt::Choice("angle", "Turn", &[("90", "90° right"), ("180", "180°"), ("270", "90° left")]), PAGES] },
     Tool { id: "nup", name: "Pages per sheet", about: "Or a fold-over booklet", group: 0, takes: Takes::EachPdf, opts: &[
         Opt::Choice("layout", "Layout", &[("2", "2 per sheet"), ("4", "4 per sheet"), ("6", "6 per sheet"), ("9", "9 per sheet"), ("booklet", "Booklet (print both sides, fold)")]), SHEET] },
-    Tool { id: "resize", name: "Resize pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[SHEET] },
+    Tool { id: "resize", name: "Resize pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("legal", "Legal"), ("tabloid", "Tabloid"), ("half", "Half letter"), ("executive", "Executive"), ("folio", "Folio"), ("a2", "A2"), ("a3", "A3"), ("a4", "A4"), ("a5", "A5"), ("a6", "A6"), ("b4", "B4"), ("b5", "B5"), ("photo4", "Photo 4 × 6"), ("photo5", "Photo 5 × 7"), ("photo8", "Photo 8 × 10"), ("custom", "Custom")]),
+        Opt::Num("wide", "Custom width (inches)", 8.5, 0.3, 200.), Opt::Num("high", "Custom height (inches)", 11., 0.3, 200.),
+        Opt::Choice("way", "Orientation", &[("same", "As each page is"), ("tall", "Portrait"), ("wide", "Landscape")]),
+        Opt::Choice("fit", "Contents", &[("scale", "Scale to fit the page"), ("keep", "Keep their size")]), PAGES] },
     Tool { id: "poster", name: "Poster", about: "One page, many sheets", group: 0, takes: Takes::EachPdf, opts: &[
         Opt::Num("across", "Sheets across", 2., 1., 10.), SHEET, Opt::Num("overlap", "Overlap (points)", 18., 0., 100.)] },
     Tool { id: "portfolio", name: "Portfolio", about: "Any files in one PDF", group: 0, takes: Takes::Any, opts: &[] },
@@ -131,7 +142,7 @@ pub const TOOLS: &[Tool] = &[
         Opt::Choice("pos", "Position", &[("bc", "Bottom center"), ("br", "Bottom right"), ("bl", "Bottom left"), ("tc", "Top center"), ("tr", "Top right"), ("tl", "Top left")]),
         Opt::Choice("format", "Format", &[("{n}", "1"), ("{n} / {t}", "1 / 10"), ("Page {n} of {t}", "Page 1 of 10")]),
         FONT, LOOK, Opt::Num("size", "Font size", 11., 4., 144.), Opt::Color("color", "Font color", "#141414"), PAGES, Opt::Num("start", "First number", 1., 0., 99999.)] },
-    Tool { id: "header", name: "Header and footer", about: "Also Bates numbering", group: 4, takes: Takes::EachPdf, opts: &[
+    Tool { id: "header", name: "Headers and Footers", about: "Also Bates numbering", group: 4, takes: Takes::EachPdf, opts: &[
         PAGES, FONT, LOOK, Opt::Num("size", "Font size", 10., 4., 144.), Opt::Color("color", "Font color", "#141414"),
         Opt::Text("tl", "Top left", "", ""), Opt::Text("tc", "Top center", "", ""), Opt::Text("tr", "Top right", "", ""),
         Opt::Text("bl", "Bottom left", "", ""), Opt::Text("bc", "Bottom center", "", ""), Opt::Text("br", "Bottom right", "", ""),
@@ -168,7 +179,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { id: "pdf2json", name: "PDF to JSON", about: "Text and details as data", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "zip", name: "Files to ZIP", about: "Pack them together", group: 3, takes: Takes::Any, opts: &[] },
     Tool { id: "sanitize", name: "Remove hidden data", about: "Scripts, files, layers", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("comments", "Comments", &[("keep", "Keep"), ("remove", "Remove too")])] },
-    Tool { id: "unheader", name: "Remove header and footer", about: "Made by any program", group: 4, takes: Takes::EachPdf, opts: &[
+    Tool { id: "unheader", name: "Remove headers and footers", about: "Made by any program", group: 4, takes: Takes::EachPdf, opts: &[
         Opt::Choice("which", "Remove", &[("both", "Headers and footers"), ("top", "Headers"), ("bottom", "Footers")])] },
     Tool { id: "uncomment", name: "Remove comments", about: "All of them at once", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "ocrwords", name: "", about: "", group: 9, takes: Takes::EachPdf, opts: &[Opt::Text("lang", "", "eng", "")] },
@@ -869,7 +880,13 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                     notes.push(format!("Signed as {who}. Any later change to the file will show the signature as broken."));
                     done.push((format!("{name} signed"), "pdf", v));
                 }
-                "resize" => { d.flatten()?; done.push((format!("{name} resized"), "pdf", d.resized(sheet.0, sheet.1)?)); }
+                "resize" => {
+                    let (w, h) = match PAPER.iter().find(|p| p.0 == get("sheet")) { Some(p) => (p.2, p.3), None => (num("wide")? * 72., num("high")? * 72.) };
+                    let way = match get("way") { "tall" => Some(false), "wide" => Some(true), _ if get("sheet") == "custom" => Some(w > h), _ => None };
+                    let list: Vec<usize> = parse_subset(get("pages"), d.page_count())?.0.into_iter().map(|p| p.1).collect();
+                    d.resize_pages(&list, w, h, way, if get("fit") == "keep" { crate::content::Fit::Keep } else { crate::content::Fit::Scale })?;
+                    done.push((format!("{name} resized"), "pdf", d.save()?));
+                }
                 "nup" => {
                     d.flatten()?;
                     let wide = (sheet.1, sheet.0);
@@ -949,7 +966,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                         let data = d.save()?;
                         for k in ["header", "number"].iter().flat_map(|k| layers(&data, k)) { if d.remove_layer(&k.0)? { remember_layer(&mut d, &k.0, None)?; ours = true; } }
                     }
-                    let (n, left) = d.strip_margins(only.is_none(), &|top, key| (which == "both" || top == (which == "top")) && only.as_ref().is_none_or(|o| key == " " || o.iter().any(|x| x.0 == top && x.1 == key)), &mut step)?;
+                    let (n, left) = d.strip_margins(only.is_none(), None, true, &|top, key| (which == "both" || top == (which == "top")) && only.as_ref().is_none_or(|o| key == " " || o.iter().any(|x| x.0 == top && x.1 == key)), &mut step)?;
                     if left > 0 { notes.push(format!("{left} page{} could not be changed without altering the rest of the page, so {} left as before.", if left == 1 { "" } else { "s" }, if left == 1 { "it was" } else { "they were" })); }
                     if n == 0 && !ours { if left == 0 { notes.push(format!("{name} has no header or footer that repeats from page to page.")); } } else {
                         if n > 0 { notes.push(format!("Removed from {n} page{}.", if n == 1 { "" } else { "s" })); }

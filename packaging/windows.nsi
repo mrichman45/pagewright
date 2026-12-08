@@ -26,7 +26,7 @@ Section
   nsExec::Exec '"$INSTDIR\pagewright.exe" --menu on'
   WriteRegStr HKCU "${UN}" "DisplayName" "Pagewright"
   WriteRegStr HKCU "${UN}" "DisplayIcon" "$INSTDIR\pagewright.exe"
-  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.7.2"
+  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.8.0"
   WriteRegStr HKCU "${UN}" "UninstallString" '"$INSTDIR\uninstall.exe"'
 SectionEnd
 Section "Uninstall"

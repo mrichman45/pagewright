@@ -121,6 +121,7 @@ enum SignTab {
 }
 enum Modal {
     Password { path: PathBuf, buf: String, wrong: bool, lost: Option<recover::Lost> },
+    Resize(Box<Sizer>),
     Close(u64),
     Quit,
     Redact { id: u64, save_as: bool },
@@ -241,8 +242,12 @@ struct Panel {
     looking: bool,
     /// Already on screen; the preview comes after that
     seen: u8,
-    /// Headers and footers from other programs, and whether each is ticked
-    found: Vec<(crate::engine::margins::Found, bool)>,
+    /// Headers and footers from other programs
+    found: Vec<crate::engine::margins::Found>,
+    /// The one of those being changed
+    old: Option<crate::engine::margins::Found>,
+    /// Version of the document `found` is about
+    looked: usize,
     doc: u64,
     t: ToolPage,
     /// The document has one already
@@ -250,6 +255,109 @@ struct Panel {
     /// Document version and settings last shown
     key: (usize, String),
     problem: Option<String>,
+}
+
+/// The Resize pages window
+struct Sizer {
+    custom: bool,
+    /// Number in `tools::PAPER`
+    paper: usize,
+    /// Custom size in points
+    wide: f64,
+    high: f64,
+    way: u8,
+    keep: bool,
+    /// All, this one, or the list
+    which: u8,
+    list: String,
+    half: usize,
+    unit: usize,
+    here: usize,
+    /// Page in the preview
+    at: usize,
+    pic: Option<(usize, egui::TextureHandle)>,
+}
+impl Sizer {
+    /// Width, height, and landscape or not (None: as each page is)
+    fn target(&self) -> (f64, f64, Option<bool>) {
+        if self.custom { return (self.wide, self.high, Some(self.wide > self.high)); }
+        let p = tools::PAPER[self.paper];
+        (p.2, p.3, match self.way { 1 => Some(false), 2 => Some(true), _ => None })
+    }
+    fn size(&self, was: (f64, f64)) -> (f64, f64) {
+        let (w, h, way) = self.target();
+        if way.unwrap_or(was.0 > was.1) { (w.max(h), w.min(h)) } else { (w.min(h), w.max(h)) }
+    }
+    fn pages(&self, n: usize) -> Result<Vec<usize>> {
+        let l = match self.which { 1 => (self.here + 1).to_string(), 2 if self.list.trim().is_empty() => anyhow::bail!("Type the pages to resize, such as 2-8."), 2 => self.list.clone(), _ => String::new() };
+        let v: Vec<usize> = tools::parse_subset(&l, n)?.0.into_iter().map(|p| p.1).filter(|p| match self.half { 1 => p % 2 == 0, 2 => p % 2 == 1, _ => true }).collect();
+        if v.is_empty() { anyhow::bail!("There are no such pages in that range."); }
+        Ok(v)
+    }
+}
+/// One header or footer in the panel's list
+#[derive(Clone, Default)]
+struct Entry {
+    name: String,
+    slot: String,
+    /// Page range as typed
+    range: String,
+    from: usize,
+    old: Option<crate::engine::margins::Found>,
+}
+impl Entry {
+    fn new(slot: String) -> Entry {
+        Entry { slot, ..Default::default() }
+    }
+}
+/// What a header, number or watermark says
+fn tag(o: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    ["tl", "tc", "tr", "bl", "bc", "br", "text", "format"].iter().filter_map(|k| o.get(*k)).find(|v| !v.trim().is_empty()).map(|v| short(v, 24))
+}
+impl Panel {
+    /// Pagewright's own and those of other programs, in the order of their pages
+    fn entries(&self) -> Vec<Entry> {
+        let first = |r: &str| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<usize>().map_or(0, |n| n.saturating_sub(1));
+        let mut v: Vec<Entry> = self.mine.iter().enumerate().map(|(n, (slot, o))| {
+            let range = o.get("pages").cloned().unwrap_or_default();
+            Entry { name: tag(o).unwrap_or(format!("Number {}", n + 1)), slot: slot.clone(), from: first(&range), range, old: None }
+        }).collect();
+        v.extend(self.found.iter().map(|f| Entry { name: short(&f.code, 24), slot: String::new(), range: f.range.clone(), from: f.from, old: Some(f.clone()) }));
+        v.sort_by_key(|e| e.from);
+        v
+    }
+    /// Show this one's settings; without a name, an empty one that keeps the style.
+    fn turn_to(&mut self, e: Entry) {
+        let id = self.t.tool.id;
+        let boxes = ["tl", "tc", "tr", "bl", "bc", "br", "pages"];
+        self.had = false;
+        match e.old {
+            Some(f) => {
+                for k in boxes { self.t.opts.insert(k.into(), String::new()); }
+                let mut set = |k: &str, v: String| self.t.opts.insert(k.into(), v);
+                set(&format!("{}{}", if f.top { 't' } else { 'b' }, f.side), f.code.clone());
+                set("pages", f.range.clone());
+                set("first", f.first.to_string());
+                if let Some((font, size, c, bold, italic)) = f.style.clone() {
+                    set("font", font);
+                    set("size", format!("{}", (size * 2.).round() / 2.));
+                    set("color", format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]));
+                    set("look", match (bold, italic) { (true, true) => "bolditalic", (true, _) => "bold", (_, true) => "italic", _ => "regular" }.into());
+                }
+                self.slot = tools::free_slot(id, &self.mine);
+                self.old = Some(f);
+            }
+            None => {
+                self.old = None;
+                match self.mine.iter().find(|m| m.0 == e.slot) {
+                    Some(m) => { self.t.opts.extend(m.1.clone()); self.had = true; }
+                    None => { for k in boxes { if self.t.opts.contains_key(k) { self.t.opts.insert(k.into(), String::new()); } } if id == "header" { self.t.opts.insert("first".into(), "1".into()); } }
+                }
+                self.slot = e.slot;
+            }
+        }
+        self.key.0 = 0;
+    }
 }
 
 pub struct App {
@@ -640,9 +748,8 @@ impl App {
                 p.looking = false;
                 // Changed meanwhile: have another look.
                 if now != Some(version) { p.looking = true; return self.find_margins(id); }
-                p.found = pieces.first().and_then(|x| match &x.1 { Piece::Done(_, n) => serde_json::from_str::<Vec<crate::engine::margins::Found>>(n.first()?).ok(), _ => None }).unwrap_or_default().into_iter().map(|f| (f, true)).collect();
-                // Where the file itself says what its header is, other repeated text is probably not one.
-                if p.found.iter().any(|f| f.0.marked) { p.found.iter_mut().for_each(|f| f.1 = f.0.marked); }
+                p.found = pieces.first().and_then(|x| match &x.1 { Piece::Done(_, n) => serde_json::from_str::<Vec<crate::engine::margins::Found>>(n.first()?).ok(), _ => None }).unwrap_or_default();
+                p.looked = version;
             }
             Goal::Save(id, version, path) => self.saved(id, version, path),
             Goal::Put(id, version, files, at) => {
@@ -778,7 +885,7 @@ impl App {
         if self.tab == Tab::Pages { self.tab = Tab::Edit; }
         self.close_panel();
         self.mode = Mode::Select;
-        self.panel = Some(Panel { had: !mine.is_empty(), mine, slot, looking: false, seen: 0, found: vec![], doc, t, key: (0, String::new()), problem: None });
+        self.panel = Some(Panel { had: !mine.is_empty(), mine, slot, looking: false, seen: 0, found: vec![], old: None, looked: 0, doc, t, key: (0, String::new()), problem: None });
     }
     fn close_panel(&mut self) {
         if let Some(p) = self.panel.take() { if let Some(d) = self.by_id(p.doc) { d.set_ghost(None); } }
@@ -788,8 +895,10 @@ impl App {
         let Some(mut p) = self.panel.take() else { return };
         let id = p.t.tool.id;
         let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
-        let (mut want, mut strip, mut take) = (None, false, false);
-        let mut go_to = None;
+        let mut want = None;
+        // Switch to this one, or take it off
+        let (mut go_to, mut kill): (Option<Entry>, Option<Entry>) = (None, None);
+        let entries = p.entries();
         egui::SidePanel::right("layer").resizable(false).exact_width(390.).show(ctx, |ui| {
             ui.add_space(8.);
             ui.horizontal(|ui| {
@@ -797,79 +906,39 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
             });
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                if !p.mine.is_empty() {
+                if !entries.is_empty() {
                     ui.label(RichText::new("In this PDF").font(theme::semibold(14.)));
                     ui.horizontal_wrapped(|ui| {
-                        for (n, (slot, o)) in p.mine.iter().enumerate() {
-                            let words = ["tl", "tc", "tr", "bl", "bc", "br", "text", "format"].iter().filter_map(|k| o.get(*k)).find(|v| !v.trim().is_empty()).map(|v| short(v, 24));
-                            if ui.selectable_label(p.slot == *slot, words.unwrap_or(format!("Number {}", n + 1))).clicked() && p.slot != *slot { go_to = Some((slot.clone(), o.clone())); }
+                        for e in &entries {
+                            let on = match &e.old { Some(f) => p.old.as_ref().is_some_and(|o| (o.top, &o.key) == (f.top, &f.key)), None => p.old.is_none() && p.slot == e.slot };
+                            let r = ui.selectable_label(on, &e.name).on_hover_text(if e.range.is_empty() { "All pages. Right-click to remove".into() } else { format!("Pages {}. Right-click to remove", e.range) });
+                            if r.clicked() && !on { go_to = Some(e.clone()); }
+                            r.context_menu(|ui| if ui.button(format!("{}  Remove {}", ic::TRASH, e.name)).clicked() { kill = Some(e.clone()); ui.close_menu(); });
                         }
-                        let new = !p.mine.iter().any(|m| m.0 == p.slot);
-                        if ui.selectable_label(new, format!("{}  Add another", ic::PLUS)).clicked() && !new { go_to = Some((tools::free_slot(id, &p.mine), tools::defaults(p.t.tool))); }
+                        let new = p.old.is_none() && !p.had;
+                        if ui.selectable_label(new, format!("{}  Add another", ic::PLUS)).clicked() && !new { go_to = Some(Entry::new(tools::free_slot(id, &p.mine))); }
                     });
                     ui.add_space(8.);
                 }
-                if p.looking { ui.horizontal(|ui| { ui.add(egui::Spinner::new().size(14.)); ui.label(RichText::new("Looking for one made by another program…").size(12.5).color(theme::muted(ui))); }); }
-                if !p.found.is_empty() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("Already in this PDF").font(theme::semibold(14.)));
-                        for top in [true, false] {
-                            if !p.found.iter().any(|f| f.0.top == top) { continue; }
-                            ui.label(RichText::new(if top { "Header" } else { "Footer" }).size(12.5).color(theme::muted(ui)));
-                            for (f, on) in p.found.iter_mut().filter(|f| f.0.top == top) {
-                                let t = f.text.as_ref().map(|t| short(t, 44)).unwrap_or("Picture or line".into());
-                                ui.checkbox(on, t).on_hover_text(format!("On {} page{}", f.pages, if f.pages == 1 { "" } else { "s" }));
-                            }
-                        }
-                        let any = p.found.iter().any(|f| f.1);
-                        let words = p.found.iter().any(|f| f.1 && f.0.text.is_some());
-                        ui.horizontal(|ui| {
-                            take = ui.add_enabled(words, egui::Button::new(format!("{}  Change", ic::PENCIL_SIMPLE))).on_hover_text("Takes the text off the pages and puts it in the boxes below, for you to edit and add back. Pictures stay.").clicked();
-                            strip = ui.add_enabled(any, egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
-                        });
-                    });
-                    ui.add_space(8.);
-                }
+                if p.looking { ui.horizontal(|ui| { ui.add(egui::Spinner::new().size(14.)); ui.label(RichText::new("Looking for ones made by other programs…").size(12.5).color(theme::muted(ui))); }); }
                 ui.horizontal_wrapped(|ui| { if let Err(e) = p.t.profile_row(ui) { fail = Some(e); } });
                 ui.add_space(4.);
                 if id == "header" { ui.label(RichText::new("Codes: {n} page, {t} last page, {date}, {file}, {bates}. Acrobat’s <<1>> and <<mm/dd/yyyy>> work too.").size(12.5).color(theme::muted(ui))); }
                 p.t.options(ui, true, &mut want, |_, _, _| {});
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
-                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had { "Update" } else { "Add to this PDF" })).clicked();
-                    off = ui.add_enabled(p.had, egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
-                    close |= ui.button("Cancel").clicked();
+                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had || p.old.is_some() { "Update" } else { "Add to this PDF" })).clicked();
+                    off = ui.add_enabled(p.had || p.old.is_some(), egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
+                    close |= ui.button("Close").clicked();
                 });
                 ui.add_space(6.);
                 if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); }
-                ui.label(RichText::new(if p.had { "Update changes the one picked above. Add another puts in a new one next to it." } else { "The page shows how it will look. Undo takes it off again." }).size(12.5).color(theme::muted(ui)));
+                ui.label(RichText::new(if p.had || p.old.is_some() { "Update changes the one picked above. Add another puts in a new one next to it." } else { "The page shows how it will look. This stays open so you can add more." }).size(12.5).color(theme::muted(ui)));
             });
         });
         p.t.range_box(ctx);
-        if let Some((slot, o)) = go_to {
-            p.t.opts.extend(o);
-            (p.slot, p.key.0) = (slot, 0);
-        }
+        if let Some(e) = go_to { p.turn_to(e); }
         let mut look = false;
-        let pick: Vec<(bool, String)> = p.found.iter().filter(|f| f.1 && (!take || f.0.text.is_some())).map(|f| (f.0.top, f.0.key.clone())).collect();
-        if take {
-            if p.had { (p.slot, p.had, p.key.0) = (tools::free_slot(id, &p.mine), false, 0); }
-            for k in ["tl", "tc", "tr", "bl", "bc", "br"] { p.t.opts.insert(k.into(), String::new()); }
-            let words: Vec<_> = p.found.iter().filter(|f| f.1 && f.0.text.is_some()).map(|f| f.0.clone()).collect();
-            for f in &words {
-                let b = p.t.opts.entry(format!("{}{}", if f.top { 't' } else { 'b' }, f.side)).or_default();
-                if !b.is_empty() { b.push_str("  "); }
-                b.push_str(&f.code);
-                if f.code.contains("{n}") { p.t.opts.insert("first".into(), f.first.to_string()); }
-            }
-            if let Some((font, size, color, bold, italic)) = words.iter().find_map(|f| f.style.clone()) {
-                p.t.opts.insert("font".into(), font);
-                p.t.opts.insert("size".into(), format!("{}", (size * 2.).round() / 2.));
-                p.t.opts.insert("color".into(), format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]));
-                p.t.opts.insert("look".into(), match (bold, italic) { (true, true) => "bolditalic", (true, _) => "bold", (_, true) => "italic", _ => "regular" }.into());
-            }
-        }
         let opts = p.t.opts.clone();
         if let Some(d) = self.by_id(p.doc) {
             let v = d.version();
@@ -887,8 +956,11 @@ impl App {
                     g.base = None;
                     p.mine = tools::layers(d.data(), id);
                     p.had = p.mine.iter().any(|m| m.0 == p.slot);
-                    look = id == "header" && !d.read_only;
-                    if p.had {
+                    look = id == "header" && !d.read_only && p.looked != v;
+                    if let Some(o) = &p.old {
+                        let pages: Vec<usize> = (o.from..o.to + 1).collect();
+                        g.base = Pdf::load(d.data().clone(), None).ok().and_then(|mut b| { b.strip_margins(false, Some(&pages), false, &|t, k| (t, k) == (o.top, o.key.as_str()), &mut |_| {}).ok()?; b.enable_form(); Some(b) });
+                    } else if p.had {
                         g.base = Pdf::load(d.data().clone(), None).ok().and_then(|mut b| { b.remove_layer(&p.slot).ok()?; b.enable_form(); Some(b) });
                     }
                 }
@@ -905,13 +977,43 @@ impl App {
                 p.key = key;
                 ctx.request_repaint();
             }
-            if go || off {
-                crate::busy::say(format!("{} {}", if off { "Removing" } else if p.had { "Updating" } else { "Adding" }, p.t.tool.name.to_lowercase()));
-                let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                let r = d.rewrite(None, |x| tools::set_layer(x, &p.slot, &name, if off { None } else { Some(&opts) }));
-                close = r.is_ok();
+            let here = Entry { slot: p.slot.clone(), old: p.old.clone(), ..Entry::new(String::new()) };
+            let job = if let Some(k) = kill { Some((k, true)) } else if go || off { Some((here.clone(), off)) } else { None };
+            if let Some((e, off)) = job {
                 let word = p.t.tool.name;
-                if self.check(r).is_some() { self.say(if off { format!("{word} removed.") } else { format!("{word} {}. Save when you’re ready.", if p.had { "updated" } else { "added" }) }); }
+                let new = e.old.is_none() && !p.mine.iter().any(|m| m.0 == e.slot);
+                crate::busy::say(format!("{} {}", if off { "Removing" } else if new { "Adding" } else { "Updating" }, word.to_lowercase()));
+                let name = Path::new(&d.title).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let mut left = 0;
+                let r = d.rewrite(None, |x| {
+                    if let Some(o) = &e.old {
+                        let pages: Vec<usize> = (o.from..o.to + 1).collect();
+                        let (n, bad) = x.strip_margins(false, Some(&pages), true, &|t, k| (t, k) == (o.top, o.key.as_str()), &mut crate::busy::at)?;
+                        if n == 0 { anyhow::bail!("This one is part of the page in a way that can’t be changed safely."); }
+                        left = bad;
+                        if off { return Ok(()); }
+                    }
+                    tools::set_layer(x, &e.slot, &name, if off { None } else { Some(&opts) })
+                });
+                let v = d.version();
+                if self.check(r).is_some() {
+                    // The others are still as they were, so there is no need to search again.
+                    if let Some(o) = &e.old { p.found.retain(|f| (f.top, &f.key) != (o.top, &o.key)); }
+                    if !p.looking { p.looked = v; }
+                    let what = if e.name.is_empty() { tag(&opts).unwrap_or(word.into()) } else { e.name.clone() };
+                    self.say(format!("{what}: {}.{}", if off { "removed" } else if new { "added" } else { "updated" }, if left > 0 { format!(" {left} page{} could not be changed and kept the old one.", if left == 1 { "" } else { "s" }) } else { String::new() }));
+                    let mine = self.by_id(p.doc).map(|d| tools::layers(d.data(), id)).unwrap_or_default();
+                    p.mine = mine;
+                    let same = (&e.slot, e.old.as_ref().map(|o| &o.key)) == (&here.slot, here.old.as_ref().map(|o| &o.key));
+                    if off && same || (new && id == "header") {
+                        // Ready for the next one, in the same style.
+                        p.turn_to(Entry::new(tools::free_slot(id, &p.mine)));
+                    } else if same {
+                        p.old = None;
+                        p.had = true;
+                    }
+                    p.key.0 = 0;
+                }
             }
         }
         if look && !p.looking { p.looking = true; self.find_margins(p.doc); }
@@ -919,12 +1021,6 @@ impl App {
         self.panel = Some(p);
         if let Some(w) = want { self.pick(w); }
         if close { self.close_panel(); }
-        if take || strip {
-            let mut t = ToolPage::new(tools::find("unheader").unwrap());
-            t.opts.insert("only".into(), serde_json::to_string(&pick).unwrap_or_default());
-            self.run_here(&t);
-            if take { self.say("Edit the boxes on the right, then press Add to this PDF."); }
-        }
     }
     /// In the background: big documents take a moment.
     fn find_margins(&mut self, id: u64) {
@@ -936,6 +1032,15 @@ impl App {
             let (_, notes) = home::run_job(cli::Job { tool: "findheader".into(), files: vec![f], out: None, opts: Default::default() }, tick)?;
             Ok(vec![(String::new(), Piece::Done(vec![], notes))])
         });
+    }
+    fn open_resize(&mut self) {
+        let Some(d) = self.doc() else { return };
+        d.settle();
+        // Pages picked in the thumbnails are probably the ones meant.
+        let picked: Vec<usize> = d.picked.iter().copied().collect();
+        let (here, n) = (picked.first().copied().unwrap_or(d.page), d.sizes.len());
+        let some = picked.len() > 1 && picked.len() < n;
+        self.modal = Some(Modal::Resize(Box::new(Sizer { custom: false, paper: 0, wide: 612., high: 792., way: 0, keep: false, which: if some { 2 } else { 0 }, list: if some { Self::page_list(&picked) } else { String::new() }, half: 0, unit: 0, here, at: here, pic: None })));
     }
     fn open_spell(&mut self) {
         crate::spell::ready();
@@ -1135,6 +1240,7 @@ impl App {
         self.work.iter().any(|w| matches!(&w.goal, Goal::Save(i, ..) if id.is_none_or(|x| x == *i)))
     }
     fn write(&mut self, id: u64, path: PathBuf) {
+        crate::busy::say("Saving");
         if self.saving(Some(id)) { self.save_next = Some((id, path)); return; }
         let Some(d) = self.by_id(id) else { return };
         let pack = d.pack();
@@ -1147,6 +1253,7 @@ impl App {
         });
     }
     fn saved(&mut self, id: u64, version: usize, path: PathBuf) {
+        crate::busy::say("Saving");
         let mut newer = false;
         if let Some(d) = self.by_id(id) {
             d.title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1164,6 +1271,7 @@ impl App {
         if !self.saving(None) && std::mem::take(&mut self.quitting) { self.ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
     }
     fn save(&mut self, id: u64, save_as: bool) {
+        crate::busy::say("Saving");
         let Some(d) = self.by_id(id) else { return };
         let typed = d.finish_typing();
         if self.check(typed).is_none() { return; }
@@ -1531,7 +1639,7 @@ impl App {
                     if big(ui, ic::FILM_STRIP, "Media", false, !ro) { self.pick(Pick::Media); }
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
-                    for (g, n, t) in [(ic::NOTE, "Header, footer", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo, background", "logo")] {
+                    for (g, n, t) in [(ic::NOTE, "Headers and Footers", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo, background", "logo")] {
                         let on = self.panel.as_ref().is_some_and(|p| p.t.tool.id == t);
                         if big(ui, g, n, on, !ro) { if on { self.close_panel(); } else { self.open_panel(t); } }
                     }
@@ -1562,7 +1670,7 @@ impl App {
                     if big(ui, ic::TAG, "Page labels", false, !ro) { self.open_labels(); }
                     if big(ui, ic::SCAN, "From scanner", false, !ro) { self.modal = Some(Modal::Scan(Box::new(ToolPage::new(tools::find("scan").unwrap())))); }
                     ui.separator();
-                    for (g, n, t) in [(ic::SCISSORS, "Split", "split"), (ic::GRID_FOUR, "Per sheet", "nup"), (ic::FRAME_CORNERS, "Resize", "resize"), (ic::ARROWS_IN, "Compress", "compress")] { if big(ui, g, n, false, !ro) { self.open_tool(t); } }
+                    for (g, n, t) in [(ic::SCISSORS, "Split", "split"), (ic::GRID_FOUR, "Per sheet", "nup"), (ic::FRAME_CORNERS, "Resize pages", "resize"), (ic::ARROWS_IN, "Compress", "compress")] { if big(ui, g, n, false, !ro) { if t == "resize" { self.open_resize(); } else { self.open_tool(t); } } }
                 }
                 Tab::Protect => {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::DETECTIVE, "Redact", Mode::Redact)]);
@@ -1865,6 +1973,105 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui.add(theme::primary("Open")).clicked() || enter { keep = false; match lost.take() { Some(l) => self.rescue(l, Some(buf.clone())), None => self.open_path(path.clone(), Some(buf.clone())) } }
                         if ui.button("Cancel").clicked() { keep = false; self.after_open = None; }
+                    });
+                }
+                Modal::Resize(z) => {
+                    ui.set_width(720.);
+                    ui.heading("Resize pages");
+                    let n = self.doc().map_or(1, |d| d.sizes.len());
+                    let u = ["in", "mm", "pt"][z.unit];
+                    let per = [72., 72. / 25.4, 1.][z.unit];
+                    let inch = z.unit == 0;
+                    let say = |s: (f64, f64)| if inch { format!("{:.2} × {:.2} in", s.0 / per, s.1 / per) } else { format!("{:.0} × {:.0} {u}", s.0 / per, s.1 / per) };
+                    let was = self.doc().and_then(|d| d.sizes.get(z.at).copied()).unwrap_or((612., 792.));
+                    let now = z.size(was);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Now: {}", say(was)));
+                        ui.add_space(20.);
+                        ui.label(RichText::new(format!("New: {}", say(now))).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("unit").selected_text(["Inches", "Millimeters", "Points"][z.unit]).width(110.).show_ui(ui, |ui| for (k, t) in ["Inches", "Millimeters", "Points"].iter().enumerate() { ui.selectable_value(&mut z.unit, k, *t); });
+                            ui.label("Units");
+                        });
+                    });
+                    ui.separator();
+                    let mut list = Err(anyhow::anyhow!(""));
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(390.);
+                            ui.label(RichText::new("Size").font(theme::semibold(14.)));
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut z.custom, false, "Fixed size");
+                                egui::ComboBox::from_id_salt("paper").selected_text(tools::PAPER[z.paper].1).width(230.).height(400.).show_ui(ui, |ui| for (k, p) in tools::PAPER.iter().enumerate() { if ui.selectable_value(&mut z.paper, k, p.1).clicked() { z.custom = false; } });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut z.custom, true, "Custom");
+                                let step = [0.05, 1., 1.][z.unit];
+                                for (t, v) in [("W", &mut z.wide), ("H", &mut z.high)] {
+                                    ui.label(t);
+                                    let mut x = *v / per;
+                                    if ui.add(egui::DragValue::new(&mut x).speed(step).range(20. / per..=14400. / per).max_decimals(2).suffix(format!(" {u}"))).changed() { *v = x * per; z.custom = true; }
+                                }
+                            });
+                            ui.add_enabled_ui(!z.custom, |ui| ui.horizontal(|ui| {
+                                ui.label("Orientation");
+                                for (k, t) in [(0, "As each page is"), (1, "Portrait"), (2, "Landscape")] { ui.radio_value(&mut z.way, k, t); }
+                            }));
+                            ui.horizontal(|ui| {
+                                ui.label("Contents");
+                                ui.radio_value(&mut z.keep, false, "Scale to fit");
+                                ui.radio_value(&mut z.keep, true, "Keep their size").on_hover_text("On smaller paper, the edges are cut off");
+                            });
+                            ui.add_space(8.);
+                            ui.label(RichText::new("Pages").font(theme::semibold(14.)));
+                            ui.radio_value(&mut z.which, 0, "All pages");
+                            ui.radio_value(&mut z.which, 1, format!("Current page (page {})", z.here + 1));
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut z.which, 2, "These pages");
+                                if ui.add(egui::TextEdit::singleline(&mut z.list).hint_text("1, 8, 9-12").desired_width(190.).margin(vec2(8., 6.))).gained_focus() { z.which = 2; }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Subset");
+                                let names = ["All pages", "Odd pages only", "Even pages only"];
+                                egui::ComboBox::from_id_salt("half").selected_text(names[z.half]).width(170.).show_ui(ui, |ui| for (k, t) in names.iter().enumerate() { ui.selectable_value(&mut z.half, k, *t); });
+                            });
+                            list = z.pages(n);
+                        });
+                        ui.vertical(|ui| {
+                            let (area, _) = ui.allocate_exact_size(vec2(300., 320.), egui::Sense::hover());
+                            ui.painter().rect_filled(area, 6., ui.visuals().widgets.inactive.bg_fill);
+                            if z.pic.as_ref().is_none_or(|p| p.0 != z.at) {
+                                if let Some(Ok(img)) = self.doc().map(|d| d.pdf.render(z.at, 420. / was.0.max(was.1), true, false)) { z.pic = Some((z.at, to_tex(&ctx, "resize", &img))); }
+                            }
+                            let hit = list.as_ref().is_ok_and(|l| l.contains(&z.at));
+                            let to = if hit { now } else { was };
+                            // Both sizes at one scale, so the change can be seen.
+                            let k = (270. / to.0.max(was.0)).min(290. / to.1.max(was.1)) as f32;
+                            let paper = egui::Rect::from_center_size(area.center(), vec2(to.0 as f32, to.1 as f32) * k);
+                            ui.painter().rect_filled(paper, 0., Color32::WHITE);
+                            let f = if z.keep || !hit { 1. } else { (to.0 / was.0).min(to.1 / was.1) as f32 };
+                            if let Some(p) = &z.pic { ui.painter().with_clip_rect(paper).image(p.1.id(), egui::Rect::from_center_size(paper.center(), vec2(was.0 as f32, was.1 as f32) * k * f), egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE); }
+                            ui.horizontal(|ui| {
+                                for (g, to) in [(ic::CARET_DOUBLE_LEFT, 0), (ic::CARET_LEFT, z.at.saturating_sub(1))] { if ui.add_enabled(z.at > 0, egui::Button::new(g)).clicked() { z.at = to; } }
+                                ui.label(format!("Page {} of {n}{}", z.at + 1, if hit { "" } else { " (stays)" }));
+                                for (g, to) in [(ic::CARET_RIGHT, z.at + 1), (ic::CARET_DOUBLE_RIGHT, n - 1)] { if ui.add_enabled(z.at + 1 < n, egui::Button::new(g)).clicked() { z.at = to; } }
+                            });
+                        });
+                    });
+                    if let Err(e) = &list { ui.label(RichText::new(e.to_string()).color(theme::GROUP[0])); }
+                    ui.add_space(6.);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(list.is_ok(), theme::primary("Resize").min_size(vec2(90., 0.))).clicked() {
+                            keep = false;
+                            let l = list.as_ref().unwrap().clone();
+                            let (w, h, way) = z.target();
+                            let fit = if z.keep { crate::content::Fit::Keep } else { crate::content::Fit::Scale };
+                            crate::busy::say("Resizing pages");
+                            if let Some(r) = self.doc().map(|d| d.pages_rewrite(|p| { p.resize_pages(&l, w, h, way, fit)?; p.enable_form(); Ok(()) })) {
+                                if self.check(r).is_some() { self.say(format!("Resized {} page{}. Ctrl+Z undoes it.", l.len(), if l.len() == 1 { "" } else { "s" })); }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
                 Modal::Close(id) => {
@@ -2651,7 +2858,7 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
                         ui.label(RichText::new(short(&if what.is_empty() || what == "This PDF" { format!("{}…", w.what) } else { format!("{what}…") }, 52)).font(theme::semibold(14.)));
                         ui.horizontal(|ui| {
                             ui.visuals_mut().extreme_bg_color = ui.visuals().widgets.inactive.bg_fill;
-                            ui.add(egui::ProgressBar::new(w.shown as f32).desired_width(260.).fill(theme::ACCENT));
+                            ui.add(egui::ProgressBar::new(w.shown as f32).desired_height(5.).desired_width(260.).fill(theme::ACCENT));
                             ui.add_sized(vec2(36., 20.), egui::Label::new(format!("{}%", (w.shown * 100.) as u32)));
                             if ui.button("Cancel").clicked() { stop = Some(n); }
                         });

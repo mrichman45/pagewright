@@ -1120,3 +1120,72 @@ pub fn strip(doc: &mut Document, kind: &str) -> Result<bool> {
     }
     Ok(had)
 }
+
+/// What happens to a page's contents when its paper changes
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fit {
+    /// Made larger or smaller to fit
+    Scale,
+    /// Same size, in the middle of the new page
+    Keep,
+}
+/// Give a page another size, as displayed. Text, links, fields and comments all stay what they are.
+pub fn resize(doc: &mut Document, id: ObjectId, size: (f64, f64), fit: Fit) -> Result<()> {
+    let inherited = |doc: &Document, k: &[u8]| -> Option<Object> {
+        let mut cur = Some(id);
+        for _ in 0..32 {
+            let d = doc.get_dictionary(cur?).ok()?;
+            if let Ok(v) = d.get(k) {
+                return doc.dereference(v).ok().map(|v| v.1.clone());
+            }
+            cur = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
+        }
+        None
+    };
+    let nums = |doc: &Document, o: &Object| -> Option<Vec<f64>> {
+        o.as_array().ok()?.iter().map(|x| doc.dereference(x).ok().and_then(|x| x.1.as_float().ok()).map(|f| f as f64)).collect()
+    };
+    let area = |doc: &Document, k: &[u8]| inherited(doc, k).and_then(|o| nums(doc, &o)).filter(|v| v.len() == 4).map(|v| Rect::new(v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])));
+    let media = area(doc, b"MediaBox").unwrap_or(Rect::new(0., 0., 612., 792.));
+    let crop = area(doc, b"CropBox").map(|c| Rect::new(c.x0.max(media.x0), c.y0.max(media.y0), c.x1.min(media.x1), c.y1.min(media.y1))).filter(|c| c.x1 > c.x0 && c.y1 > c.y0).unwrap_or(media);
+    let turned = inherited(doc, b"Rotate").and_then(|r| r.as_i64().ok()).unwrap_or(0).rem_euclid(180) == 90;
+    let unit = doc.get_dictionary(id)?.get(b"UserUnit").and_then(|u| u.as_float()).map(|u| u as f64).unwrap_or(1.).max(0.01);
+    let (w, h) = if turned { (size.1 / unit, size.0 / unit) } else { (size.0 / unit, size.1 / unit) };
+    let z = match fit { Fit::Scale => (w / crop.w()).min(h / crop.h()), Fit::Keep => 1. };
+    let (dx, dy) = ((w - crop.w() * z) / 2. - crop.x0 * z, (h - crop.h() * z) / 2. - crop.y0 * z);
+    let page = Page::read(doc, id)?;
+    let old = doc.get_page_contents(id);
+    let cut = format!("{:.4} {:.4} {:.4} {:.4} re W n ", crop.x0, crop.y0, crop.w(), crop.h());
+    let open = [format!("q {} cm {cut}", mat(&Mat::new(z, 0., 0., z, dx, dy))).into_bytes(), b"q ".repeat((-page.min_depth) as usize), b"\n".to_vec()].concat();
+    let close = [b"\n".to_vec(), b"Q ".repeat((1 - page.min_depth + page.depth).max(0) as usize), b"\n".to_vec()].concat();
+    let (a, b) = (doc.add_object(Stream::new(Dictionary::new(), open)), doc.add_object(Stream::new(Dictionary::new(), close)));
+    let list: Vec<Object> = [a].into_iter().chain(old).chain([b]).map(Object::Reference).collect();
+    // Comments, links and fields move along. Some are objects of their own, others part of the page.
+    let mut notes = doc.get_dictionary(id)?.get(b"Annots").ok().and_then(|a| doc.dereference(a).ok()).and_then(|a| a.1.as_array().ok().cloned()).unwrap_or_default();
+    let moved = |v: Vec<f64>| -> Vec<Object> { v.iter().enumerate().map(|(i, v)| Object::Real((v * z + if i % 2 == 0 { dx } else { dy }) as f32)).collect() };
+    for n in &mut notes {
+        let Some(mut d) = doc.dereference(n).ok().and_then(|o| o.1.as_dict().ok().cloned()) else { continue };
+        for k in [&b"Rect"[..], b"QuadPoints", b"L", b"Vertices", b"CL"] {
+            if let Some(v) = d.get(k).ok().and_then(|o| doc.dereference(o).ok()).and_then(|o| nums(doc, o.1)) {
+                d.set(k, moved(v));
+            }
+        }
+        if let Some(v) = d.get(b"InkList").ok().and_then(|o| doc.dereference(o).ok()).and_then(|o| o.1.as_array().ok().cloned()) {
+            let v: Vec<Object> = v.iter().map(|s| match doc.dereference(s).ok().and_then(|s| nums(doc, s.1)) { Some(v) => Object::Array(moved(v)), None => s.clone() }).collect();
+            d.set("InkList", v);
+        }
+        match n.as_reference() {
+            Ok(r) => { doc.objects.insert(r, Object::Dictionary(d)); }
+            Err(_) => *n = Object::Dictionary(d),
+        }
+    }
+    let p = doc.get_object_mut(id)?.as_dict_mut()?;
+    for k in [&b"TrimBox"[..], b"BleedBox", b"ArtBox"] { p.remove(k); }
+    let whole = vec![Object::Integer(0), Object::Integer(0), Object::Real(w as f32), Object::Real(h as f32)];
+    // Set here as well, or an inherited one would cut the new page.
+    p.set("CropBox", whole.clone());
+    p.set("MediaBox", whole);
+    if !notes.is_empty() { p.set("Annots", notes); }
+    p.set("Contents", list);
+    Ok(())
+}

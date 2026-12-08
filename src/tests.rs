@@ -414,7 +414,9 @@ fn sheets_and_sizes() {
     p.crop(1, 25., 35., 45., 55.).unwrap();
     let n = Pdf::load(Arc::new(p.n_up(2, 1, (792., 612.)).unwrap()), None).unwrap();
     assert_eq!((n.page_count(), n.page_size(0)), (2, (792., 612.)));
-    let r = Pdf::load(Arc::new(p.resized(306., 396.).unwrap()), None).unwrap();
+    let mut r = Pdf::load(Arc::new(p.save().unwrap()), None).unwrap();
+    let all: Vec<usize> = (0..r.page_count()).collect();
+    r.resize_pages(&all, 306., 396., None, crate::content::Fit::Scale).unwrap();
     assert_eq!((r.page_size(0), r.page_size(1)), ((306., 396.), (396., 306.)));
     for i in 0..3 {
         // same picture, scaled and centred
@@ -1375,12 +1377,12 @@ fn other_programs_headers_come_off() {
         let mut d = Pdf::load(std::sync::Arc::new(v), None).unwrap();
         let f = d.margins().unwrap();
         let foot = f.iter().find(|f| !f.top && f.text.is_some()).unwrap();
-        assert_eq!((foot.code.as_str(), foot.first, foot.side), ("Page {n} of {t}", 2, 'c'), "{marked} {form}");
+        assert_eq!((foot.code.as_str(), foot.first, foot.side), ("Page <<1>> of {t}", 2, 'c'), "{marked} {form}");
         assert_eq!(f.iter().find(|f| f.top && f.text.is_some()).unwrap().code, "Maple School");
-        assert_eq!(d.strip_margins(false, &|top, _| !top, &mut |_| {}).unwrap(), (5, 0));
+        assert_eq!(d.strip_margins(false, None, true, &|top, _| !top, &mut |_| {}).unwrap(), (5, 0));
         let t = d.text(2).unwrap();
         assert!(t.contains("Maple") && t.contains("Body text three") && !t.contains("Page"), "{t}");
-        assert_eq!(d.strip_margins(false, &|_, _| true, &mut |_| {}).unwrap(), (5, 0));
+        assert_eq!(d.strip_margins(false, None, true, &|_, _| true, &mut |_| {}).unwrap(), (5, 0));
         assert_eq!(d.text(4).unwrap().trim(), "Body text five");
         assert!(d.shapes(0).unwrap().is_empty());
         assert!(d.margins().unwrap().is_empty());
@@ -1482,4 +1484,54 @@ fn how_long() {
     t("items", &mut || { p.items(5).unwrap(); });
     let it = p.items(5).unwrap().into_iter().find(|i| matches!(i.kind, crate::engine::ItemKind::Text { .. })).unwrap();
     t("delete text", &mut || { p.delete_item(5, &it).unwrap(); });
+}
+#[test]
+fn exhibit_footers_are_told_from_tables() {
+    let _g = lock();
+    let d = Pdf::new().unwrap();
+    let st = Style { size: 18., ..Default::default() };
+    let mut d = { for i in 0..12 { d.insert_blank(i, 612., 792.).unwrap(); } d };
+    // A one page, B 3 to 8, exhibit 4 on the rest; amounts where a table happens to end.
+    for i in 0..12usize {
+        let t = match i { 0 => "A - 1".to_string(), 1..=6 => format!("B - {}", i + 2), _ => format!("4 - {}", i - 6) };
+        d.add_text(i, crate::geom::pt(290., 740.), &t, &st).unwrap();
+        if i % 3 == 0 { d.add_text(i, crate::geom::pt(400., 60.), "$17.35", &st).unwrap(); }
+        d.add_text(i, crate::geom::pt(60., 300.), &format!("Body {i}"), &st).unwrap();
+    }
+    let f = d.margins().unwrap();
+    let v: Vec<_> = f.iter().map(|f| (f.code.as_str(), f.range.as_str(), f.first, f.side)).collect();
+    assert_eq!(v, [("A - 1", "1", 1, 'c'), ("B - <<1>>", "2-7", 3, 'c'), ("4 - <<1>>", "8-12", 1, 'c')]);
+    let b: Vec<usize> = (1..7).collect();
+    assert_eq!(d.strip_margins(false, Some(&b), true, &|top, k| !top && k == f[1].key, &mut |_| {}).unwrap(), (6, 0));
+    assert!(!d.text(3).unwrap().contains("B -") && d.text(0).unwrap().contains("A - 1") && d.text(3).unwrap().contains("$17.35"));
+    // The batch tool leaves amounts alone as well.
+    d.strip_margins(true, None, true, &|_, _| true, &mut |_| {}).unwrap();
+    assert!(d.text(9).unwrap().contains("$17.35") && !d.text(9).unwrap().contains("4 -"));
+}
+#[test]
+fn pages_get_new_paper() {
+    let _g = lock();
+    let mut d = basic();
+    d.rotate(&[1], 1).unwrap();
+    d.add_note(0, crate::geom::pt(100., 100.), "note", [255, 0, 0]).unwrap();
+    let (t, was) = (d.text(0).unwrap(), d.annots(0).unwrap()[0].rect);
+    let (w, h) = d.page_size(0);
+    let two = d.page_size(1);
+    d.resize_pages(&[0, 1], 612., 1008., None, crate::content::Fit::Scale).unwrap();
+    let near = |a: (f64, f64), b: (f64, f64)| assert!((a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1, "{a:?} {b:?}");
+    near(d.page_size(0), (612., 1008.));
+    near(d.page_size(1), if two.0 > two.1 { (1008., 612.) } else { (612., 1008.) });
+    assert_eq!(d.text(0).unwrap(), t);
+    let z = (612. / w).min(1008. / h);
+    let now = d.annots(0).unwrap()[0].rect;
+    near(((now.x0 + now.x1) / 2., (now.y0 + now.y1) / 2.), ((was.x0 + was.x1) / 2. * z + (612. - w * z) / 2., (was.y0 + was.y1) / 2. * z + (1008. - h * z) / 2.));
+    // A header still lands where it should, and comes off again.
+    let mut o = tools::defaults(tools::find("header").unwrap());
+    o.insert("tl".into(), "Head".into());
+    tools::set_layer(&mut d, "header", "x", Some(&o)).unwrap();
+    let c = d.chars(0).unwrap().into_iter().rev().find(|c| c.c == 'H' && c.r.y0 < 60.).unwrap();
+    assert!((c.r.x0 - 36.).abs() < 3. && (c.r.h() - 11.).abs() < 4., "{:?}", c.r);
+    d.resize_pages(&[2], 300., 400., Some(true), crate::content::Fit::Keep).unwrap();
+    near(d.page_size(2), (400., 300.));
+    assert!(d.resize_pages(&[0], 1., 5., None, crate::content::Fit::Keep).is_err());
 }

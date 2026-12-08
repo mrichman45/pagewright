@@ -121,7 +121,7 @@ impl Brain {
                 ui.label(RichText::new(format!("{}…", if what.is_empty() { "Working" } else { &what })).font(theme::semibold(14.)));
                 ui.horizontal(|ui| {
                     ui.visuals_mut().extreme_bg_color = ui.visuals().widgets.inactive.bg_fill;
-                    ui.add(egui::ProgressBar::new(self.shown as f32).desired_width(285.).fill(theme::ACCENT));
+                    ui.add(egui::ProgressBar::new(self.shown as f32).desired_height(5.).desired_width(285.).fill(theme::ACCENT));
                     ui.label(format!("{}%", (self.shown * 100.) as u32));
                 });
             });

@@ -77,7 +77,7 @@ fn range_words(v: &str) -> String {
     let r = match b.kind {
         1 if b.to.is_empty() => format!("Page {} to the end", b.from),
         1 => format!("Pages {} to {}", b.from, b.to),
-        2 => format!("Pages {}", short(&b.list, 24)),
+        2 => format!("{} {}", if b.list.trim().parse::<usize>().is_ok() { "Page" } else { "Pages" }, short(&b.list, 24)),
         _ => "All pages".into(),
     };
     match b.subset { "" => r, "even" => format!("{r}, even only"), _ => format!("{r}, odd only") }

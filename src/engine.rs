@@ -1795,30 +1795,22 @@ impl Pdf {
         Self::wrap(d, Arc::new(vec![])).save()
     }
     /// Scale every page to fit a new page size, centred.
-    pub fn resized(&self, w: f64, h: f64) -> Result<Vec<u8>> {
-        let out = Pdf::new()?;
-        for i in 0..self.page_count() {
-            let (pw, ph) = self.page_size(i);
-            let (w, h) = if (pw > ph) == (w > h) { (w, h) } else { (h, w) };
-            out.insert_blank(i, w, h)?;
-            let z = (w / pw).min(h / ph);
-            unsafe {
-                let x = FPDF_NewXObjectFromPage(out.doc, self.doc, i as c_int);
-                if x.is_null() {
-                    bail!("Page {} could not be resized.", i + 1);
-                }
-                let o = FPDF_NewFormObjectFromXObject(x);
-                // Copied pages arrive already upright and cropped.
-                let m = Mat::new(z, 0., 0., z, (w - pw * z) / 2., (h - ph * z) / 2.);
-                FPDFPageObj_Transform(o, m.a, m.b, m.c, m.d, m.e, m.f);
-                let r = out.insert(i, o);
-                FPDF_CloseXObject(x);
-                r?;
-            }
-            out.close_pages();
-            self.trim_pages(8);
+    /// New paper for these pages. `lie`: Some(true) for landscape, None to keep each page's direction.
+    pub fn resize_pages(&mut self, pages: &[usize], w: f64, h: f64, lie: Option<bool>, fit: content::Fit) -> Result<()> {
+        if !(20. ..=14400.).contains(&w) || !(20. ..=14400.).contains(&h) {
+            bail!("Pages can be between 0.3 and 200 inches (7 mm to 5 m) on a side.");
         }
-        out.save()
+        let sizes: Vec<(f64, f64)> = pages.iter().map(|i| self.page_size(*i)).collect();
+        self.restructure(|doc| {
+            let ids = doc.get_pages();
+            for (k, (i, s)) in pages.iter().zip(&sizes).enumerate() {
+                crate::busy::at(k as f64 / pages.len() as f64);
+                let wide = lie.unwrap_or(s.0 > s.1);
+                let to = if wide { (w.max(h), w.min(h)) } else { (w.min(h), w.max(h)) };
+                content::resize(doc, ids[&(*i as u32 + 1)], to, fit).map_err(|e| anyhow!("Page {}: {e}", i + 1))?;
+            }
+            Ok(())
+        })
     }
     /// Copying pages between files leaves the form machinery behind, so burn answers in first.
     pub fn settle_form(&self) -> Result<bool> {

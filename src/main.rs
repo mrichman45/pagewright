@@ -20,6 +20,7 @@ mod more;
 mod print;
 mod profiles;
 mod script;
+mod selftest;
 mod shell;
 mod sign;
 mod structure;
@@ -44,6 +45,7 @@ fn main() {
             0
         }
         Some("--menu") => std::env::current_exe().map_err(Into::into).and_then(|e| shell::menu(&e, a.get(1).is_none_or(|x| x != "off"))).map(|_| 0).unwrap_or(1),
+        Some("--test") => selftest::main(),
         Some("--version") => {
             println!("pagewright {}", env!("CARGO_PKG_VERSION"));
             0

@@ -259,6 +259,8 @@ pub struct DocView {
     pub read_only: bool,
     pub dirty: bool,
     pub sizes: Vec<(f64, f64)>,
+    /// Pixels per point when last drawn
+    drawn_at: f32,
     /// Different for every state of the document
     version: usize,
     past: crate::history::Store,
@@ -360,7 +362,7 @@ impl DocView {
         let title = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or("Untitled.pdf".into());
         let outline = pdf.outline();
         let mut d = DocView {
-            id, pdf, path, title, read_only, dirty: false, sizes: vec![], version: next_version(), past: Default::default(), undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
+            id, pdf, path, title, read_only, dirty: false, sizes: vec![], drawn_at: 0., version: next_version(), past: Default::default(), undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),
@@ -913,6 +915,11 @@ impl DocView {
         if self.present {
             area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         }
+        // A panel opening or the window changing shape zooms the page: stay at the same spot.
+        if self.goto.is_none() && self.jump.is_none() && self.drawn_at > 0. && (self.drawn_at - k).abs() > 1e-4 && !self.present && self.top.0 < self.sizes.len() {
+            self.goto = Some((self.top.0, self.top.1 * self.sizes[self.top.0].1));
+        }
+        self.drawn_at = k;
         if let Some((p, yy)) = self.goto.take() {
             area = area.vertical_scroll_offset(if self.present { (tops[p] + self.sizes[p].1 as f32 * k / 2. - avail.y / 2.).max(0.) } else { (tops[p] - GAP + yy as f32 * k).max(0.) });
         } else if let Some(j) = self.jump.take() {

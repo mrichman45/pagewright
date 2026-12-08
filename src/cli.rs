@@ -58,7 +58,7 @@ pub fn job() -> i32 {
 }
 
 pub fn help() {
-    println!("Pagewright {}\n\n  pagewright [file.pdf ...]                      open the editor\n  pagewright tool <name> <files> [--out DIR] [--option value]\n\nLocked files: add --password PASSWORD\n\nTools:", env!("CARGO_PKG_VERSION"));
+    println!("Pagewright {}\n\n  pagewright [file.pdf ...]                      open the editor\n  pagewright tool <name> <files> [--out DIR] [--option value]\n  pagewright --test                              try every tool on sample files\n\nLocked files: add --password PASSWORD\n\nTools:", env!("CARGO_PKG_VERSION"));
     for t in tools::TOOLS.iter().filter(|t| t.group < 9) {
         let o: Vec<String> = t.opts.iter().map(|o| match o {
             tools::Opt::Choice(k, _, c) => format!("--{k} {}", c.iter().map(|x| format!("{:?}", x.0)).collect::<Vec<_>>().join("|").replace('"', if c.iter().any(|x| x.0.contains(' ')) { "\"" } else { "" })),

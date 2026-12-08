@@ -25,6 +25,8 @@ struct Bit {
     /// Distance from its edge of the page
     off: f64,
     parts: Vec<Part>,
+    /// Runs on into the text of the page, line after line
+    body: bool,
 }
 /// One header or footer entry, the same on all its pages apart from numbers
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -36,16 +38,34 @@ pub struct Found {
     /// How it reads on one page
     pub text: Option<String>,
     pub pages: usize,
+    /// Page range as typed, or nothing for all pages
+    pub range: String,
+    /// Its first page
+    pub from: usize,
+    /// and its last
+    pub to: usize,
     /// l, c or r
     pub side: char,
-    /// With {n} and {t} for the page numbers, and the number on the first page
+    /// With <<1>> and {t} for the page numbers, and the number on its first page
     pub code: String,
     pub first: i64,
     /// Font, size, color, bold, italic
     pub style: Option<(String, f64, Rgb, bool, bool)>,
 }
 
+/// "C - 12": an exhibit or section, and the page in it. Returns where the number starts.
+fn stamped(s: &str) -> Option<usize> {
+    let t = s.trim_end();
+    let d = t.len() - t.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let (head, num) = t.split_at(d);
+    let name = head.trim_end().strip_suffix(['-', '–', '—'])?.trim();
+    ((1..=4).contains(&num.len()) && (1..=6).contains(&name.chars().count()) && name.chars().all(|c| c.is_alphanumeric() || c == '.')).then_some(d)
+}
 fn normal(s: &str) -> String {
+    // Exhibits 1 and 2 are two different footers, so only the page counts as "some number".
+    if let Some(d) = stamped(s) {
+        return s[..d].chars().filter(|c| !c.is_whitespace()).map(|c| if matches!(c, '–' | '—') { '-' } else { c }).collect::<String>().to_lowercase() + "#";
+    }
     let mut out = String::new();
     for c in s.chars().filter(|c| !c.is_whitespace()) {
         if !c.is_ascii_digit() {
@@ -124,13 +144,21 @@ impl Pdf {
                 b.parts.push(part);
                 return;
             }
-            bits.push(Bit { page: i, top, marked, area: *r, text: wordy.then(String::new), key: String::new(), off: 0., parts: vec![part] });
+            bits.push(Bit { page: i, top, marked, area: *r, text: wordy.then(String::new), key: String::new(), off: 0., parts: vec![part], body: false });
         };
         for (n, (r, _)) in text.iter().enumerate() { add(Part::Text(n), r, page.mark(&page.show_span(n))); }
         if page.images.len() == pics.len() { for (n, (r, _)) in pics.iter().enumerate() { add(Part::Image(n), r, page.mark(&page.images[n])); } }
         if page.paths.len() == paths.len() { for (n, (r, _)) in paths.iter().enumerate() { add(Part::Path(n), r, page.mark(&page.paths[n])); } }
         if page.forms.len() == forms.len() { for (n, (r, _)) in forms.iter().enumerate() { add(Part::Form(n), r, page.mark(&page.forms[n])); } }
         for b in &mut bits {
+            // Follow the lines toward the middle of the page. A header ends in a gap before that.
+            let (mut edge, mut tall) = (if b.top { b.area.y1 } else { b.area.y0 }, b.area.h().max(4.));
+            loop {
+                let next = text.iter().filter(|t| t.0.h() > 1.).filter(|t| if b.top { t.0.y1 > edge + 1. && t.0.y0 - edge < tall * 0.9 } else { t.0.y0 < edge - 1. && edge - t.0.y1 < tall * 0.9 });
+                let Some(n) = (if b.top { next.min_by(|x, y| x.0.y1.total_cmp(&y.0.y1)) } else { next.max_by(|x, y| x.0.y0.total_cmp(&y.0.y0)) }) else { break };
+                (edge, tall) = (if b.top { n.0.y1 } else { n.0.y0 }, n.0.h().max(4.));
+                if if b.top { edge > band } else { edge < h - band } { b.body = true; break; }
+            }
             b.off = if b.top { b.area.y1 } else { h - b.area.y0 };
             let t = b.text.take().map(|_| words(&b.area)).filter(|t| !t.trim().is_empty());
             b.key = match &t {
@@ -145,7 +173,8 @@ impl Pdf {
         Ok((page, at, bits))
     }
     /// Only those that count as header or footer: labeled as such, or repeated in the same place.
-    fn margin_scan(&self, doc: &lopdf::Document, pages: &[usize], step: &mut dyn FnMut(f64)) -> Vec<Bit> {
+    /// `lone`: "C - 1" counts even where an exhibit has only that one page.
+    fn margin_scan(&self, doc: &lopdf::Document, pages: &[usize], lone: bool, step: &mut dyn FnMut(f64)) -> Vec<Bit> {
         let ids = doc.get_pages();
         let mut all: Vec<Bit> = vec![];
         for (k, i) in pages.iter().enumerate() {
@@ -157,22 +186,38 @@ impl Pdf {
         }
         let mut where_: HashMap<(bool, &str), Vec<(usize, f64)>> = HashMap::new();
         for b in &all { where_.entry((b.top, &b.key)).or_default().push((b.page, b.off)); }
-        let keep: Vec<bool> = all.iter().map(|b| b.marked || {
+        // Amounts and headings from tables also turn up in the same place here and there. What counts
+        // is a number that climbs from page to page, or the same thing on at least half of the pages.
+        let half = (pages.len().div_ceil(2)).max(if pages.len() <= 4 { 2 } else { 3 });
+        let mut climb: HashSet<(bool, &str, usize)> = HashSet::new();
+        for ((top, key), v) in &where_ {
+            if !key.contains('#') { continue; }
+            let here: Vec<&Bit> = all.iter().filter(|b| b.top == *top && b.key == *key && b.text.is_some()).collect();
+            let _ = v;
+            for (n, b) in here.iter().enumerate() {
+                let Some(c) = here[n + 1..].iter().find(|c| c.page > b.page && c.page <= b.page + 2 && (c.off - b.off).abs() < 5.) else { continue };
+                let (x, y) = (numbers(b.text.as_ref().unwrap()), numbers(c.text.as_ref().unwrap()));
+                if x.len() == y.len() && x.iter().zip(&y).any(|(x, y)| y.1 - x.1 == (c.page - b.page) as i64) {
+                    climb.extend([(*top, *key, b.page), (*top, *key, c.page)]);
+                }
+            }
+        }
+        let keep: Vec<bool> = all.iter().map(|b| b.marked || climb.contains(&(b.top, b.key.as_str(), b.page)) || {
             let n = where_[&(b.top, b.key.as_str())].iter().filter(|o| (o.1 - b.off).abs() < 5.).map(|o| o.0).collect::<HashSet<_>>().len();
-            n >= 3 || (n == 2 && pages.len() <= 4)
+            (n >= half && !b.body) || (lone && b.text.as_ref().is_some_and(|t| stamped(t).is_some() && t.starts_with(|c: char| c.is_ascii_uppercase())))
         }).collect();
         all.into_iter().zip(keep).filter(|x| x.1).map(|x| x.0).collect()
     }
-    /// Headers and footers from other programs. Looks at no more than the first 40 pages.
+    /// Headers and footers from other programs.
     pub fn margins(&self) -> Result<Vec<Found>> {
         let doc = lopdf::Document::load_mem(&self.save()?)?;
         let total = self.page_count();
-        let pages: Vec<usize> = (0..total.min(40)).collect();
+        let pages: Vec<usize> = (0..total).collect();
         let mut groups: Vec<Vec<Bit>> = vec![];
-        for b in self.margin_scan(&doc, &pages, &mut |_| {}) {
+        for b in self.margin_scan(&doc, &pages, true, &mut |_| {}) {
             match groups.iter_mut().find(|g| g[0].top == b.top && g[0].key == b.key) { Some(g) => g.push(b), None => groups.push(vec![b]) }
         }
-        groups.retain(|g| g[0].key != " ");
+        groups.retain(|g| g[0].text.is_some());
         groups.sort_by(|a, b| (!a[0].top, a[0].text.is_none()).cmp(&(!b[0].top, b[0].text.is_none())).then(a[0].area.y0.total_cmp(&b[0].area.y0)).then(a[0].area.x0.total_cmp(&b[0].area.x0)));
         Ok(groups.into_iter().map(|g| {
             let b = g.last().unwrap();
@@ -180,34 +225,38 @@ impl Pdf {
             let mid = (b.area.x0 + b.area.x1) / 2. / w;
             let side = if b.area.w() > w * 0.6 { if b.area.x0 < w * 0.15 { 'l' } else { 'c' } } else if mid < 0.38 { 'l' } else if mid > 0.62 { 'r' } else { 'c' };
             let mut code = b.text.clone().unwrap_or_default();
+            let (from, to) = (g[0].page, b.page);
             let mut first = 1;
             // A number that climbs by one per page is the page number.
             let lists: Vec<(usize, Vec<(Range<usize>, i64)>)> = g.iter().filter_map(|b| Some((b.page, numbers(b.text.as_ref()?)))).collect();
-            if let Some((page, last)) = lists.last() {
-                let climbs = |k: usize| {
-                    let d = last[k].1 - *page as i64;
-                    lists.iter().all(|(p, l)| l.get(k).is_some_and(|n| n.1 - *p as i64 == d)) && (lists.len() > 1 || d == 1) && (0..100_000).contains(&d)
-                };
-                let n = (0..last.len()).find(|k| climbs(*k));
-                if let Some(n) = n { first = last[n].1 - *page as i64; }
-                for (k, (r, v)) in last.iter().enumerate().rev() {
-                    if Some(k) == n { code.replace_range(r.clone(), "{n}"); } else if n.is_some_and(|n| k > n) && *v == total as i64 + first - 1 { code.replace_range(r.clone(), "{t}"); }
+            if let (Some((_, one)), Some((_, last))) = (lists.first(), lists.last()) {
+                let climbs = |k: usize| lists.windows(2).any(|w| matches!((w[0].1.get(k), w[1].1.get(k)), (Some(x), Some(y)) if w[1].0 > w[0].0 && y.1 - x.1 == (w[1].0 - w[0].0) as i64));
+                if let Some(n) = (0..last.len()).rev().find(|k| climbs(*k)).filter(|n| one.len() > *n) {
+                    // The last one that climbs is the page within "Exhibit 3, page 7"; "7 of 7" has the total after it.
+                    let n = (0..n).find(|k| climbs(*k)).unwrap_or(n);
+                    first = one[n].1;
+                    let end = first + (to - from) as i64;
+                    for (k, (r, v)) in last.iter().enumerate().rev() {
+                        if k == n { code.replace_range(r.clone(), "<<1>>"); } else if k > n && (*v == end || *v == total as i64 + first - 1) { code.replace_range(r.clone(), "{t}"); }
+                    }
                 }
             }
+            let range = if (from, to) == (0, total - 1) { String::new() } else if from == to { (from + 1).to_string() } else { format!("{}-{}", from + 1, to + 1) };
             let style = self.items(b.page).ok().and_then(|v| v.into_iter().find_map(|x| match x.kind { ItemKind::Text { style: s, .. } if b.area.grow(1.).contains(pt((x.rect.x0 + x.rect.x1) / 2., (x.rect.y0 + x.rect.y1) / 2.)) => Some((crate::fonts::name(s.family).to_string(), s.size, s.color, s.bold, s.italic)), _ => None }));
-            Found { top: b.top, marked: g.iter().any(|b| b.marked), key: b.key.clone(), text: b.text.clone(), pages: g.len(), side, code, first, style }
+            Found { top: b.top, marked: g.iter().any(|b| b.marked), key: b.key.clone(), text: b.text.clone(), pages: g.len(), range, from, to, side, code, first, style }
         }).collect())
     }
     /// Take them off. `want` says which, by top or bottom and key. Returns how many pages changed,
     /// and how many had to be left alone.
     /// `sure`: where the file labels its headers, trust that and leave other repeated text alone.
-    pub fn strip_margins(&mut self, sure: bool, want: &dyn Fn(bool, &str) -> bool, step: &mut dyn FnMut(f64)) -> Result<(usize, usize)> {
+    /// `only`: just these pages. `check`: compare every page before and after.
+    pub fn strip_margins(&mut self, sure: bool, only: Option<&[usize]>, check: bool, want: &dyn Fn(bool, &str) -> bool, step: &mut dyn FnMut(f64)) -> Result<(usize, usize)> {
         let data = self.save()?;
         self.swap(data)?;
         let mut doc = lopdf::Document::load_mem(&self.data)?;
-        let all: Vec<usize> = (0..self.page_count()).collect();
+        let all: Vec<usize> = only.map_or_else(|| (0..self.page_count()).collect(), |o| o.to_vec());
         let mut by: BTreeMap<usize, Vec<Bit>> = BTreeMap::new();
-        let found = self.margin_scan(&doc, &all, &mut |f| step(f * 0.4));
+        let found = self.margin_scan(&doc, &all, !sure, &mut |f| step(f * 0.4));
         let labeled = sure && found.iter().any(|b| b.marked && b.key != " ");
         for b in found {
             if labeled && !b.marked { continue; }
@@ -240,7 +289,7 @@ impl Pdf {
         content::check(new.page_count() == self.page_count())?;
         let count = old.len();
         let mut bad = vec![];
-        for (k, i) in old.keys().enumerate() {
+        for (k, i) in old.keys().enumerate().filter(|_| check) {
             step(0.4 + 0.6 * k as f64 / count as f64);
             let (a, b) = (self.render(*i, 1., false, false)?, new.render(*i, 1., false, false)?);
             let moved = a.enumerate_pixels().filter(|(x, y, p)| {
