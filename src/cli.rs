@@ -100,6 +100,7 @@ pub fn tool(args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("Error: {}", explain(&e));
+            crate::errlog::record("Error (command line)", &explain(&e));
             1
         }
     }

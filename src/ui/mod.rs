@@ -145,6 +145,8 @@ enum Modal {
     /// Action waiting for its new keys
     Settings(Option<&'static str>),
     About,
+    /// The record of errors on this computer, and whether it was just copied
+    Errors(bool),
     /// A newer version to offer
     Update(crate::update::Release),
     /// Installed: restart into this program
@@ -499,7 +501,9 @@ impl App {
     }
     pub fn fail(&mut self, t: impl Into<String>) {
         let until = self.ctx.input(|i| i.time) + 12.;
-        self.toasts.push(Toast { text: t.into(), bad: true, until });
+        let text = t.into();
+        crate::errlog::record("Error", &text);
+        self.toasts.push(Toast { text, bad: true, until });
     }
     fn check<T>(&mut self, r: Result<T>) -> Option<T> {
         r.map_err(|e| self.fail(cli::explain(&e))).ok()
@@ -2008,9 +2012,10 @@ impl App {
         let mut people = false;
         let mut settings = false;
         let mut update: Option<Option<crate::update::Release>> = None;
+        let mut errors = false;
         let mut restart: Option<PathBuf> = None;
         let r = egui::Modal::new("modal".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(&ctx, |ui| {
-            ui.set_width(match &m { Modal::Sign { .. } => 520., #[cfg(not(windows))] Modal::Print(_) => 590., _ => 400. });
+            ui.set_width(match &m { Modal::Sign { .. } => 520., Modal::Errors(_) => 620., #[cfg(not(windows))] Modal::Print(_) => 590., _ => 400. });
             match &mut m {
                 Modal::Password { path, buf, wrong, lost } => {
                     ui.heading("Password Needed");
@@ -2849,6 +2854,30 @@ impl App {
                         if ui.button("Close").clicked() { keep = false; }
                     });
                 }
+                Modal::Errors(copied) => {
+                    let list = crate::errlog::entries();
+                    ui.heading("Error Log");
+                    ui.label(RichText::new(if list.is_empty() { "No errors recorded on this computer.".to_string() } else { format!("{} recorded on this computer, newest first. Copy leaves out file names and folders.", if list.len() == 1 { "1 error".to_string() } else { format!("{} errors", list.len()) }) }).color(theme::muted(ui)));
+                    ui.add_space(6.);
+                    if !list.is_empty() {
+                        egui::ScrollArea::vertical().max_height(360.).auto_shrink([false, true]).show(ui, |ui| {
+                            for e in list.iter().take(200) {
+                                ui.label(RichText::new(e).monospace().size(12.));
+                                ui.separator();
+                            }
+                        });
+                        ui.add_space(6.);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!list.is_empty(), theme::primary(if *copied { "Copied" } else { "Copy" })).clicked() {
+                            ui.ctx().copy_text(crate::errlog::hide_names(&list.join("\n\n")));
+                            *copied = true;
+                        }
+                        if ui.add_enabled(!list.is_empty(), egui::Button::new("Open File")).clicked() { let _ = open::that_detached(crate::errlog::path()); }
+                        if ui.add_enabled(!list.is_empty(), egui::Button::new("Clear")).clicked() { crate::errlog::clear(); *copied = false; }
+                        if ui.button("Close").clicked() { keep = false; }
+                    });
+                }
                 Modal::Update(r) => {
                     ui.heading(format!("Pagewright {} is available", r.version));
                     ui.label(format!("You have {}. Your open documents stay open until you restart.", env!("CARGO_PKG_VERSION")));
@@ -2880,6 +2909,7 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
                         if ui.button("Close").clicked() { keep = false; }
                         if ui.button("Settings and Shortcuts").clicked() { keep = false; settings = true; }
                         if ui.button("Check for Updates").clicked() { keep = false; update = Some(None); }
+                        if ui.button("Error Log").clicked() { keep = false; errors = true; }
                         if ui.button("Licenses").clicked() {
                             let p = cfg_dir().join("THIRD-PARTY.txt");
                             let _ = std::fs::create_dir_all(cfg_dir());
@@ -2896,6 +2926,7 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
         if keep { self.modal = Some(m); }
         if again { self.open_spell(); }
         if settings { self.modal = Some(Modal::Settings(None)); }
+        if errors { self.modal = Some(Modal::Errors(false)); }
         match update {
             Some(None) => self.background("Checking for updates".into(), Goal::Update(None), |_, _| {
                 let r = crate::update::check()?;

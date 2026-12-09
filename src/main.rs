@@ -5,6 +5,7 @@ mod cert;
 mod cli;
 mod content;
 mod engine;
+mod errlog;
 mod export;
 mod extra;
 mod ffi;
@@ -36,6 +37,7 @@ mod update;
 mod ui;
 
 fn main() {
+    errlog::catch_crashes();
     shell::terminal();
     let a: Vec<String> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
     let code = match a.first().map(String::as_str) {
