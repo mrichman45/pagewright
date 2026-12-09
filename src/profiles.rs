@@ -22,6 +22,8 @@ pub fn load(tool: &str) -> Vec<Profile> {
 pub fn keep(t: &Tool, o: &Opts) -> Opts {
     t.opts.iter().filter_map(|x| match x {
         Opt::Pass(..) => None,
+        // Which pages belongs to one document, not to a saved style
+        Opt::Text("pages", ..) => None,
         // An action may hold steps with passwords of their own.
         Opt::Steps(k) => {
             let v: Vec<(String, Opts)> = o.get(*k).and_then(|s| serde_json::from_str(s).ok())?;

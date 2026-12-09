@@ -174,7 +174,7 @@ impl ToolPage {
                     self.opts.insert(k, v);
                 }
                 self.profile = p.map(|(n, o)| {
-                    self.opts.extend(o);
+                    self.opts.extend(o.into_iter().filter(|(k, _)| k != "pages"));
                     n
                 });
             }
