@@ -26,11 +26,17 @@ Section
   nsExec::Exec '"$INSTDIR\pagewright.exe" --menu on'
   WriteRegStr HKCU "${UN}" "DisplayName" "Pagewright"
   WriteRegStr HKCU "${UN}" "DisplayIcon" "$INSTDIR\pagewright.exe"
-  WriteRegStr HKCU "${UN}" "DisplayVersion" "0.8.4"
+  WriteRegStr HKCU "${UN}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UN}" "Publisher" "Pagewright"
+  WriteRegStr HKCU "${UN}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "${UN}" "NoModify" 1
+  WriteRegDWORD HKCU "${UN}" "NoRepair" 1
   WriteRegStr HKCU "${UN}" "UninstallString" '"$INSTDIR\uninstall.exe"'
 SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\pagewright.exe"
+  Delete "$INSTDIR\Pagewright.old.exe"
+  Delete "$INSTDIR\Pagewright.new.exe"
   Delete "$INSTDIR\pdfium.dll"
   Delete "$INSTDIR\THIRD-PARTY.txt"
   Delete "$INSTDIR\uninstall.exe"

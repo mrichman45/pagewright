@@ -10,8 +10,11 @@ Offline PDF editor and toolbox for Linux and Windows, written in Rust.
 - **64 tools** for merging, splitting, compressing, OCR (with a check of doubtful words), converting, cleaning, signing and protecting in bulk, plus batch actions, folder search, comparison and print-shop checks. Turns Office files, photos (HEIC and PSD too), Markdown, email, e-books, comics and ZIPs into PDFs. Find any of them with Ctrl+K.
 
 ## Install
-Linux: unpack `pagewright-linux-x64.tar.gz`, run `./install.sh` (`--uninstall` removes it).
-Windows: run `Pagewright.exe` (one file, nothing to install) or `Pagewright-Setup.exe` (adds a Start menu entry). They are not code-signed, so SmartScreen may ask you to confirm.
+CachyOS and Arch: `sudo pacman -U pagewright-linux-x64.pkg.tar.zst` (remove with `sudo pacman -R pagewright`).
+Other Linux: run `Pagewright-x86_64.AppImage`, or unpack `pagewright-linux-x64.tar.gz` and run `./install.sh` (`--uninstall` removes it).
+Windows: run `Pagewright-Setup.exe` (Start menu entry, listed in Settings > Apps), or just `Pagewright.exe` (one file, nothing to install). They are not code-signed, so SmartScreen may ask you to confirm.
+
+Check for Updates (in About) updates whichever of these you use.
 
 Virtual machines without a graphics driver (WinBoat, for example) are fine: the window is then drawn on the CPU. `--software` forces that.
 

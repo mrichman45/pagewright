@@ -7,10 +7,36 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 const REPO: &str = "mrichman45/pagewright";
-#[cfg(windows)]
-const ASSET: &str = "Pagewright.exe";
-#[cfg(not(windows))]
-const ASSET: &str = "pagewright-linux-x64.tar.gz";
+/// How this copy was installed
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Kind {
+    /// Pagewright.exe on Windows, alone or put there by Pagewright-Setup.exe
+    Exe,
+    /// A pacman package, in /usr
+    Pacman,
+    /// An AppImage file
+    AppImage,
+    /// The tarball's install.sh, in ~/.local
+    Tarball,
+}
+fn kind() -> Kind {
+    if cfg!(windows) {
+        return Kind::Exe;
+    }
+    if std::env::var_os("APPIMAGE").is_some() {
+        return Kind::AppImage;
+    }
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default();
+    if exe.starts_with("/usr/") { Kind::Pacman } else { Kind::Tarball }
+}
+fn asset() -> &'static str {
+    match kind() {
+        Kind::Exe => "Pagewright.exe",
+        Kind::Pacman => "pagewright-linux-x64.pkg.tar.zst",
+        Kind::AppImage => "Pagewright-x86_64.AppImage",
+        Kind::Tarball => "pagewright-linux-x64.tar.gz",
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Release {
@@ -76,7 +102,7 @@ pub fn check() -> Result<Option<Release>> {
     if !newer(tag, &mine) {
         return Ok(None);
     }
-    let a = j["assets"].as_array().and_then(|a| a.iter().find(|a| a["name"] == ASSET)).ok_or_else(|| anyhow!("Version {} has no {ASSET} to download yet.", tag.trim_start_matches('v')))?;
+    let a = j["assets"].as_array().and_then(|a| a.iter().find(|a| a["name"] == asset())).ok_or_else(|| anyhow!("Version {} has no {} to download yet.", tag.trim_start_matches('v'), asset()))?;
     Ok(Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         notes: j["body"].as_str().unwrap_or_default().trim().to_string(),
@@ -133,7 +159,7 @@ pub fn install(r: &Release, dir: &Path, step: &mut dyn FnMut(f64) -> bool) -> Re
         let old = exe.with_file_name("Pagewright.old.exe");
         if download(r, &new, step).is_err() {
             // The folder may not be writable: leave the new version in Downloads instead.
-            let d = dirs::download_dir().ok_or_else(|| anyhow!("Could not save the update."))?.join(ASSET);
+            let d = dirs::download_dir().ok_or_else(|| anyhow!("Could not save the update."))?.join(asset());
             download(r, &d, step)?;
             bail!("Pagewright can't change its own folder, so the new version was saved to {}. Close Pagewright and use that one instead.", d.display());
         }
@@ -145,12 +171,50 @@ pub fn install(r: &Release, dir: &Path, step: &mut dyn FnMut(f64) -> bool) -> Re
             let _ = std::fs::rename(&old, &exe);
             return Err(e).context("Could not put the new version in place.");
         }
+        // Installed with Pagewright-Setup.exe: keep Settings > Apps showing the right version.
+        if exe.with_file_name("uninstall.exe").is_file() {
+            let _ = crate::tools::quiet(&mut Command::new("reg"))
+                .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Pagewright", "/v", "DisplayVersion", "/d", &r.version, "/f"])
+                .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
         step(1.);
         Ok(exe)
     }
     #[cfg(not(windows))]
+    match kind() {
+        Kind::Pacman => {
+            let pkg = dir.join(asset());
+            download(r, &pkg, step)?;
+            // pacman needs the administrator password; pkexec asks for it in a window.
+            let ok = crate::tools::quiet(&mut Command::new("pkexec")).args(["pacman", "-U", "--noconfirm"]).arg(&pkg).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+            if !ok {
+                let keep = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join(asset());
+                let _ = std::fs::copy(&pkg, &keep);
+                bail!("The update wasn't installed (the password was not given, or pkexec is missing). It was saved to {}. To install it, run: sudo pacman -U \"{}\"", keep.display(), keep.display());
+            }
+            let exe = PathBuf::from("/usr/lib/pagewright/pagewright");
+            runs(&exe, &r.version)?;
+            step(1.);
+            Ok(exe)
+        }
+        Kind::AppImage => {
+            let app = PathBuf::from(std::env::var_os("APPIMAGE").unwrap());
+            let new = app.with_extension("new");
+            download(r, &new, step)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&new, &app).context("Could not replace the AppImage. Is its folder read-only?")?;
+            step(1.);
+            Ok(app)
+        }
+        _ => tarball(r, dir, step),
+    }
+}
+
+#[cfg(not(windows))]
+fn tarball(r: &Release, dir: &Path, step: &mut dyn FnMut(f64) -> bool) -> Result<PathBuf> {
     {
-        let tgz = dir.join(ASSET);
+        let tgz = dir.join(asset());
         download(r, &tgz, step)?;
         let st = crate::tools::quiet(&mut Command::new("tar")).arg("xzf").arg(&tgz).arg("-C").arg(dir).status()?;
         let pkg = dir.join("pagewright-linux");

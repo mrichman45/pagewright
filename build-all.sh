@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds into dist/, from Linux.
-#   ./build-all.sh windows   dist/Pagewright.exe only: one file, nothing to install
-#   ./build-all.sh linux     the Linux package only
-#   ./build-all.sh           both, plus a Windows installer if makensis is present (AUR: nsis)
+#   ./build-all.sh windows   dist/Pagewright.exe, and Pagewright-Setup.exe if makensis is present (AUR: nsis)
+#   ./build-all.sh linux     the Linux tarball, a pacman package if makepkg is present (not as root),
+#                            and an AppImage if appimagetool is present (AUR: appimagetool-bin)
+#   ./build-all.sh           all of them
 #
 # On CachyOS/Arch, once:
 #   sudo pacman -S --needed rustup base-devel mingw-w64-gcc
@@ -18,6 +19,8 @@ cargo build --release
 D=dist/pagewright-linux; rm -rf "$D"; mkdir "$D"
 cp "$OUT/release/pagewright" vendor/linux/libpdfium.so packaging/pagewright.desktop packaging/install.sh THIRD-PARTY.txt "$D"; cp assets/icon-256.png "$D/pagewright.png"; chmod +x "$D/install.sh"
 tar -C dist -czf dist/pagewright-linux-x64.tar.gz pagewright-linux; rm -rf "$D"
+if command -v makepkg >/dev/null && [ "$(id -u)" != 0 ]; then packaging/arch/make.sh; else echo "No pacman package made (needs makepkg, and not as root)."; fi
+packaging/appimage/make.sh
 fi
 
 if [ "$WHAT" != linux ]; then
@@ -26,12 +29,11 @@ if [ "$WHAT" != linux ]; then
   [ -d "$(rustc --print sysroot)/lib/rustlib/$T/lib" ] || rustup target add "$T" || { echo "Install rustup, then run: rustup target add $T" >&2; exit 1; }
   cargo build --release --target "$T"
   cp "$OUT/$T/release/pagewright.exe" dist/Pagewright.exe
-  if [ "$WHAT" = all ]; then
-    if command -v makensis >/dev/null; then
-      (cd packaging && makensis -V2 -DEXE=../dist/Pagewright.exe -DOUT=../dist/Pagewright-Setup.exe windows.nsi)
-    else
-      echo "makensis not found, so no installer was made. Pagewright.exe works without one."
-    fi
+  if command -v makensis >/dev/null; then
+    VER=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+    (cd packaging && makensis -V2 -DEXE=../dist/Pagewright.exe -DOUT=../dist/Pagewright-Setup.exe -DVERSION="$VER" windows.nsi)
+  else
+    echo "makensis not found, so no installer was made. Pagewright.exe works without one."
   fi
 fi
 echo "Done. Your files are in $(pwd)/dist"
