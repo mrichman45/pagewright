@@ -2026,3 +2026,12 @@ fn measure(paint: &egui::Painter, f: egui::Rect, k: f32, a: &Pt, b: &Pt, pens: &
     paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand(5.), 4., theme::ACCENT);
     paint.galley(at, g, Color32::WHITE);
 }
+impl DocView {
+    /// The pages picked in the thumbnails, or else the page on screen, as "3" or "2, 5-7"
+    pub fn selected_range(&self) -> String {
+        let v: Vec<usize> = if self.picked.len() > 1 { self.picked.iter().copied().collect() } else { vec![self.page] };
+        let mut out: Vec<(usize, usize)> = vec![];
+        for p in v { match out.last_mut() { Some(l) if l.1 + 1 == p => l.1 = p, _ => out.push((p, p)) } }
+        out.iter().map(|(a, b)| if a == b { (a + 1).to_string() } else { format!("{}-{}", a + 1, b + 1) }).collect::<Vec<_>>().join(", ")
+    }
+}

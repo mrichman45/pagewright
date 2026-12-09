@@ -29,8 +29,9 @@ impl Run {
 }
 /// The Page Range Options box.
 struct RangeBox {
-    /// 0 all, 1 from/to, 2 typed list
+    /// 0 all, 1 from/to, 2 typed list, 3 the selected page or pages
     kind: u8,
+    here: Option<String>,
     from: String,
     to: String,
     list: String,
@@ -39,9 +40,9 @@ struct RangeBox {
     count: Option<usize>,
 }
 impl RangeBox {
-    fn new(v: &str, count: Option<usize>) -> Self {
+    fn new(v: &str, count: Option<usize>, here: Option<String>) -> Self {
         let (r, subset) = tools::split_subset(v);
-        let mut b = RangeBox { kind: 0, from: "1".into(), to: String::new(), list: String::new(), subset, count };
+        let mut b = RangeBox { kind: 0, here, from: "1".into(), to: String::new(), list: String::new(), subset, count };
         let num = |s: &str| s.is_empty() || s.parse::<usize>().is_ok();
         match r.split_once('-') {
             _ if r.is_empty() => {}
@@ -51,6 +52,7 @@ impl RangeBox {
             }
             _ => (b.kind, b.list) = (2, r.into()),
         }
+        if !r.is_empty() && b.here.as_deref() == Some(r.trim()) { b.kind = 3; }
         b
     }
     fn value(&self) -> String {
@@ -58,6 +60,7 @@ impl RangeBox {
         let r = match self.kind {
             1 => format!("{}-{}", if self.from.trim().is_empty() { "1" } else { self.from.trim() }, self.to.trim()),
             2 => self.list.trim().to_string(),
+            3 => self.here.clone().unwrap_or_default(),
             _ => String::new(),
         };
         format!("{r}{sub}").trim().to_string()
@@ -73,7 +76,7 @@ impl RangeBox {
     }
 }
 fn range_words(v: &str) -> String {
-    let b = RangeBox::new(v, None);
+    let b = RangeBox::new(v, None, None);
     let r = match b.kind {
         1 if b.to.is_empty() => format!("Page {} to the end", b.from),
         1 => format!("Pages {} to {}", b.from, b.to),
@@ -97,13 +100,15 @@ pub struct ToolPage {
     range: Option<RangeBox>,
     /// Pages of the open document, when used beside one
     pub count: Option<usize>,
+    /// The page being looked at, or the pages picked in the thumbnails, as a range
+    pub here: Option<String>,
     /// Steps of a batch action, with their settings
     pub steps: Vec<ToolPage>,
     pub run: Option<Run>,
 }
 impl ToolPage {
     pub fn new(tool: &'static Tool) -> Self {
-        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, count: None, steps: vec![], run: None }
+        ToolPage { tool, files: vec![], opts: tools::defaults(tool), out: None, need_password: tool.id == "unlock", missing: tools::missing(tool.id), profiles: profiles::load(tool.id), profile: None, naming: None, range: None, count: None, here: None, steps: vec![], run: None }
     }
     pub fn accepts(&self, p: &std::path::Path) -> bool {
         let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -258,7 +263,7 @@ impl ToolPage {
                     _ if *o == tools::PAGES => {
                         if ui.add(egui::Button::new(range_words(v)).min_size(vec2(wide, 0.))).on_hover_text("Choose which pages").clicked() {
                             let pw = password.as_deref();
-                            t.range = Some(RangeBox::new(v, t.count.or_else(|| t.files.first().and_then(|f| crate::engine::Pdf::open(f, pw).ok()).map(|p| p.page_count()))));
+                            t.range = Some(RangeBox::new(v, t.count.or_else(|| t.files.first().and_then(|f| crate::engine::Pdf::open(f, pw).ok()).map(|p| p.page_count())), t.here.clone()));
                         }
                     }
                     Opt::Text(_, _, _, hint) => { ui.add(egui::TextEdit::singleline(v).hint_text(*hint).desired_width(wide).margin(vec2(8., 6.))); }
@@ -346,6 +351,10 @@ impl ToolPage {
                 ui.radio_value(&mut b.kind, 2, "These pages:");
                 if ui.add(egui::TextEdit::singleline(&mut b.list).hint_text("1-3, 7, 10-").desired_width(190.).margin(vec2(8., 6.))).gained_focus() { b.kind = 2; }
             });
+            if let Some(h) = b.here.clone() {
+                let one = h.parse::<usize>().is_ok();
+                ui.radio_value(&mut b.kind, 3, format!("{} only ({h})", if one { "Selected page" } else { "Selected pages" }));
+            }
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 ui.label("Subset:");

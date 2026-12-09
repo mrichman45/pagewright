@@ -882,6 +882,7 @@ impl App {
         self.check(typed);
         let mut t = ToolPage::new(tools::find(id).unwrap());
         t.count = Some(count);
+        t.here = self.doc().map(|d| d.selected_range());
         let mine = tools::layers(&data, id);
         let slot = mine.first().map(|m| m.0.clone()).unwrap_or(id.into());
         if let Some(o) = mine.first() { t.opts.extend(o.1.clone()); }
@@ -896,6 +897,7 @@ impl App {
     fn panel_ui(&mut self, ctx: &egui::Context) {
         if self.panel.as_ref().is_some_and(|p| Some(p.doc) != self.active) { self.close_panel(); }
         let Some(mut p) = self.panel.take() else { return };
+        if let Some(d) = self.by_id(p.doc) { p.t.here = Some(d.selected_range()); }
         let id = p.t.tool.id;
         let (mut go, mut off, mut close, mut fail) = (false, false, false, None);
         let mut want = None;
@@ -1592,6 +1594,7 @@ impl App {
             let count = self.doc().map(|d| d.sizes.len());
             let mut t = ToolPage::new(tools::find(id).unwrap());
             t.count = count;
+            t.here = self.doc().map(|d| d.selected_range());
             self.modal = Some(Modal::Quick(Box::new(t)));
             return;
         }
