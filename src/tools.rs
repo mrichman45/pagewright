@@ -352,13 +352,9 @@ pub fn ghostscript() -> Option<PathBuf> {
         v.pop()
     })
 }
-pub fn qpdf() -> Option<PathBuf> {
-    locate(&["qpdf"], &[]).or_else(|| std::fs::read_dir(r"C:\Program Files").ok().into_iter().flatten().flatten().map(|d| d.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("qpdf"))).map(|p| p.join("bin").join("qpdf.exe")).find(|p| p.is_file()))
-}
 /// Shown up front when a tool needs a program that is not installed.
 pub fn missing(id: &str) -> Option<&'static str> {
     match id {
-        "webview" if qpdf().is_none() => Some(if cfg!(windows) { "This needs the free qpdf program. In a terminal: winget install QPDF.QPDF" } else { "This needs qpdf. On CachyOS or Arch: sudo pacman -S qpdf" }),
         "ocr" | "ocrwords" if tesseract().is_none() => Some(if cfg!(windows) { "OCR needs the free Tesseract program. In a terminal: winget install UB-Mannheim.TesseractOCR" } else { "OCR needs Tesseract. On CachyOS or Arch: sudo pacman -S tesseract tesseract-data-eng" }),
         "libre" if libreoffice().is_none() => Some(if cfg!(windows) { "Or install LibreOffice. In a terminal: winget install TheDocumentFoundation.LibreOffice" } else { "Or install LibreOffice. On CachyOS or Arch: sudo pacman -S libreoffice-fresh" }),
         "pdfx" | "inks" | "outlines" if ghostscript().is_none() => Some(if cfg!(windows) { "This needs the free Ghostscript program. In a terminal: winget install ArtifexSoftware.GhostScript" } else { "This needs Ghostscript. On CachyOS or Arch: sudo pacman -S ghostscript" }),

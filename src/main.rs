@@ -15,6 +15,7 @@ mod geom;
 mod history;
 mod html;
 mod import;
+mod linearize;
 mod merge;
 mod more;
 mod print;

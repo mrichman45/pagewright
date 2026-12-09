@@ -24,7 +24,7 @@ mod error;
 mod outlines;
 mod processor;
 mod toc;
-mod writer;
+pub mod writer;
 
 mod object_stream;
 mod parser;

@@ -361,6 +361,8 @@ impl Panel {
 }
 
 pub struct App {
+    /// When open files were last checked
+    watched: f64,
     work: Vec<Work>,
     panel: Option<Panel>,
     recovery: recover::Recovery,
@@ -457,6 +459,7 @@ impl App {
         let (recovery, lost) = recover::Recovery::start(&cfg_dir().join("recovery"));
         let modal = (!lost.is_empty()).then_some(Modal::Recover(lost));
         let mut a = App {
+            watched: 0.,
             work: vec![], panel: None, recovery, lost: vec![], carry: None, radio: String::new(), closed: vec![], has_menu: None, find_tool: String::new(), find_mark: String::new(), split: None, signed_bytes: vec![], playing: vec![], noted: (0., vec![]), leaving: false, filter: (String::new(), "", false), copied: None, copied_tag: String::new(), copied_at: None, copied_mine: false,
             ctx: ctx.clone(), cfg, dark, docs: vec![], active: None, last_doc: 0, next_id: 1, tool: None, mode: Mode::Select,
             pens: Pens { ink: [0xC6, 0x28, 0x28], light: [0xFF, 0xE0, 0x4D], width: 2., fill: false, paragraphs: true, text: Style::default(), stamp: "APPROVED".into(), stamp_pic: None, area: false, scale: 1., unit: "in".into(), image: None, signature },
@@ -905,6 +908,17 @@ impl App {
                 ui.label(RichText::new(p.t.tool.name).font(theme::semibold(17.)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
             });
+            // The buttons stay in view at the bottom however long the list above them gets
+            egui::TopBottomPanel::bottom("layer_buttons").show_separator_line(true).frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 10 })).show_inside(ui, |ui| {
+                if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); ui.add_space(4.); }
+                ui.horizontal_wrapped(|ui| {
+                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had || p.old.is_some() { "Update" } else { "Add to this PDF" })).clicked();
+                    off = ui.add_enabled(p.had || p.old.is_some(), egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
+                    close |= ui.button("Close").clicked();
+                });
+                ui.add_space(4.);
+                ui.label(RichText::new(if p.had || p.old.is_some() { "Update changes the one picked above. Add another puts in a new one next to it." } else { "The page shows how it will look. This stays open so you can add more." }).size(12.5).color(theme::muted(ui)));
+            });
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 if !entries.is_empty() {
                     ui.label(RichText::new("In this PDF").font(theme::semibold(14.)));
@@ -916,7 +930,7 @@ impl App {
                             r.context_menu(|ui| if ui.button(format!("{}  Remove {}", ic::TRASH, e.name)).clicked() { kill = Some(e.clone()); ui.close_menu(); });
                         }
                         let new = p.old.is_none() && !p.had;
-                        if ui.selectable_label(new, format!("{}  Add another", ic::PLUS)).clicked() && !new { go_to = Some(Entry::new(tools::free_slot(id, &p.mine))); }
+                        if ui.selectable_label(new, format!("{}  Add another", ic::PLUS)).clicked() { go_to = Some(Entry::new(tools::free_slot(id, &p.mine))); }
                     });
                     ui.add_space(8.);
                 }
@@ -926,14 +940,6 @@ impl App {
                 if id == "header" { ui.label(RichText::new("Codes: {n} page, {t} last page, {date}, {file}, {bates}. Acrobat’s <<1>> and <<mm/dd/yyyy>> work too.").size(12.5).color(theme::muted(ui))); }
                 p.t.options(ui, true, &mut want, |_, _, _| {});
                 ui.add_space(8.);
-                ui.horizontal_wrapped(|ui| {
-                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had || p.old.is_some() { "Update" } else { "Add to this PDF" })).clicked();
-                    off = ui.add_enabled(p.had || p.old.is_some(), egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
-                    close |= ui.button("Close").clicked();
-                });
-                ui.add_space(6.);
-                if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); }
-                ui.label(RichText::new(if p.had || p.old.is_some() { "Update changes the one picked above. Add another puts in a new one next to it." } else { "The page shows how it will look. This stays open so you can add more." }).size(12.5).color(theme::muted(ui)));
             });
         });
         p.t.range_box(ctx);
@@ -1239,7 +1245,31 @@ impl App {
     fn saving(&self, id: Option<u64>) -> bool {
         self.work.iter().any(|w| matches!(&w.goal, Goal::Save(i, ..) if id.is_none_or(|x| x == *i)))
     }
+    /// Every two seconds: keep each open file held, and notice one deleted or moved from its folder.
+    fn watch_files(&mut self, t: f64) {
+        if self.docs.iter().all(|d| d.path.is_none()) { return; }
+        self.ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        if t - self.watched < 1.9 { return; }
+        self.watched = t;
+        let busy: Vec<u64> = self.work.iter().filter_map(|w| match &w.goal { Goal::Save(i, ..) => Some(*i), _ => None }).collect();
+        let mut lost = vec![];
+        for d in self.docs.iter_mut().filter(|d| !busy.contains(&d.id)) {
+            let Some(p) = d.path.clone() else { continue };
+            if p.exists() {
+                d.gone = false;
+                if d.hold.is_none() { d.hold = hold(&p); }
+            } else if !d.gone {
+                d.gone = true;
+                d.hold = None;
+                d.dirty = true;
+                lost.push(d.title.clone());
+            }
+        }
+        for n in lost { self.say(format!("{n} was deleted or moved out of its folder. Your work is safe here: press Save to put it back, or Save As to keep it somewhere else.")); }
+    }
     fn write(&mut self, id: u64, path: PathBuf) {
+        // Let go of the file so the new version can take its place
+        if let Some(d) = self.by_id(id) { d.hold = None; }
         crate::busy::say("Saving");
         if self.saving(Some(id)) { self.save_next = Some((id, path)); return; }
         let Some(d) = self.by_id(id) else { return };
@@ -2933,6 +2963,7 @@ impl App {
         self.recovery.sync(&self.docs, t);
         self.note_places(false);
         if self.docs.iter().any(|d| d.dirty) { ctx.request_repaint_after(std::time::Duration::from_secs(10)); }
+        self.watch_files(t);
         let now = self.drops.poll(ctx);
         if self.modal.is_none() { self.take_drop(now); }
         self.carry_step();
@@ -3095,4 +3126,16 @@ impl App {
         self.modals();
         self.show_toasts();
     }
+}
+
+/// Opens the file so that, on Windows, other programs can read it but not delete or change it.
+fn hold(p: &Path) -> Option<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(1); // FILE_SHARE_READ
+    }
+    o.open(p).ok()
 }

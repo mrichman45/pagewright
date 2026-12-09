@@ -251,7 +251,18 @@ impl Pdf {
         let pw = CString::new(password.unwrap_or(""))?;
         let doc = unsafe { FPDF_LoadMemDocument64(data.as_ptr() as _, data.len(), pw.as_ptr()) };
         if doc.is_null() {
-            match unsafe { FPDF_GetLastError() } {
+            let err = unsafe { FPDF_GetLastError() };
+            // Damaged structure: rebuild it from the objects in the file and try once more.
+            if matches!(err, 2 | 3) {
+                if let Some(fixed) = lopdf::Document::load_mem(&data).ok().and_then(|mut d| { let mut v = vec![]; d.save_to(&mut v).ok()?; Some(v) }) {
+                    let fixed = Arc::new(fixed);
+                    let doc = unsafe { FPDF_LoadMemDocument64(fixed.as_ptr() as _, fixed.len(), pw.as_ptr()) };
+                    if !doc.is_null() {
+                        return Ok(Self::wrap(doc, fixed));
+                    }
+                }
+            }
+            match err {
                 4 => bail!(ERR_PASSWORD),
                 3 => bail!("This file is not a PDF, or it is too damaged to open. Try Repair PDF."),
                 n => bail!("Could not open this PDF (error {n})."),

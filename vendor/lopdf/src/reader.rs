@@ -249,45 +249,14 @@ impl Reader<'_> {
             }
         }
 
-        let xref_start = Self::get_xref_start(self.buffer)?;
-        if xref_start > self.buffer.len() {
-            return Err(Error::Xref(XrefError::Start));
-        }
-        self.document.xref_start = xref_start;
-
-        let (mut xref, mut trailer) =
-            parser::xref_and_trailer(ParserInput::new_extra(&self.buffer[xref_start..], "xref"), &self)?;
-
-        // Read previous Xrefs of linearized or incremental updated document.
-        let mut already_seen = HashSet::new();
-        let mut prev_xref_start = trailer.remove(b"Prev");
-        while let Some(prev) = prev_xref_start.and_then(|offset| offset.as_i64().ok()) {
-            if already_seen.contains(&prev) {
-                break;
+        let (mut xref, trailer, mut rebuilt) = match self.read_xrefs() {
+            Ok((x, t)) => (x, t, false),
+            Err(e) => {
+                warn!("Cross-reference table could not be read ({e:?}); rebuilding it from the objects in the file.");
+                let (x, t) = Self::rebuild_xref(self.buffer);
+                (x, t, true)
             }
-            already_seen.insert(prev);
-            if prev < 0 || prev as usize > self.buffer.len() {
-                return Err(Error::Xref(XrefError::PrevStart));
-            }
-
-            let (prev_xref, prev_trailer) =
-                parser::xref_and_trailer(ParserInput::new_extra(&self.buffer[prev as usize..], ""), &self)?;
-            xref.merge(prev_xref);
-
-            // Read xref stream in hybrid-reference file
-            let prev_xref_stream_start = trailer.remove(b"XRefStm");
-            if let Some(prev) = prev_xref_stream_start.and_then(|offset| offset.as_i64().ok()) {
-                if prev < 0 || prev as usize > self.buffer.len() {
-                    return Err(Error::Xref(XrefError::StreamStart));
-                }
-
-                let (prev_xref, _) =
-                    parser::xref_and_trailer(ParserInput::new_extra(&self.buffer[prev as usize..], ""), &self)?;
-                xref.merge(prev_xref);
-            }
-
-            prev_xref_start = prev_trailer.get(b"Prev").cloned().ok();
-        }
+        };
         let xref_entry_count = xref.max_id().checked_add(1).ok_or(ParseError::InvalidXref)?;
         if xref.size != xref_entry_count {
             warn!(
@@ -313,9 +282,202 @@ impl Reader<'_> {
             self.load_objects_raw(filter_func)?;
         }
         
+        // A table that pointed at the wrong places: rebuild it and load again
+        if !rebuilt && !self.catalog_loaded() {
+            warn!("The document catalog did not load; rebuilding the cross-reference table.");
+            let (mut x, t) = Self::rebuild_xref(self.buffer);
+            // Objects packed inside object streams can't be found by scanning; keep what the old table said
+            for (k, e) in std::mem::take(&mut self.document.reference_table.entries) {
+                if let XrefEntry::Compressed { .. } = e {
+                    x.entries.entry(k).or_insert(e);
+                }
+            }
+            x.size = x.max_id().saturating_add(1);
+            self.document.max_id = x.size.saturating_sub(1);
+            let mut old = std::mem::take(&mut self.document.trailer);
+            for (k, v) in t.into_iter() {
+                old.set(k, v);
+            }
+            self.document.trailer = old;
+            self.document.reference_table = x;
+            self.document.objects.clear();
+            self.raw_objects.clear();
+            // Check if encrypted
+            let is_encrypted = self.document.trailer.get(b"Encrypt").is_ok();
+            
+            if is_encrypted {
+                // For encrypted PDFs, use a special loading strategy
+                self.load_encrypted_document(filter_func)?;
+            } else {
+                // For non-encrypted PDFs, use the normal loading
+                self.load_objects_raw(filter_func)?;
+            }
+            
+            rebuilt = true;
+        }
+        if rebuilt {
+            self.fix_trailer();
+        }
         Ok(self.document)
     }
     
+    fn read_xrefs(&mut self) -> Result<(crate::xref::Xref, crate::Dictionary)> {
+            let xref_start = Self::get_xref_start(self.buffer)?;
+            if xref_start > self.buffer.len() {
+                return Err(Error::Xref(XrefError::Start));
+            }
+            self.document.xref_start = xref_start;
+
+            let (mut xref, mut trailer) =
+                parser::xref_and_trailer(ParserInput::new_extra(&self.buffer[xref_start..], "xref"), &self)?;
+
+            // Read previous Xrefs of linearized or incremental updated document.
+            let mut already_seen = HashSet::new();
+            let mut prev_xref_start = trailer.remove(b"Prev");
+            while let Some(prev) = prev_xref_start.and_then(|offset| offset.as_i64().ok()) {
+                if already_seen.contains(&prev) {
+                        break;
+                }
+                already_seen.insert(prev);
+                if prev < 0 || prev as usize > self.buffer.len() {
+                        return Err(Error::Xref(XrefError::PrevStart));
+                }
+
+                let (prev_xref, prev_trailer) =
+                        parser::xref_and_trailer(ParserInput::new_extra(&self.buffer[prev as usize..], ""), &self)?;
+                xref.merge(prev_xref);
+
+                // Read xref stream in hybrid-reference file
+                let prev_xref_stream_start = trailer.remove(b"XRefStm");
+                if let Some(prev) = prev_xref_stream_start.and_then(|offset| offset.as_i64().ok()) {
+                        if prev < 0 || prev as usize > self.buffer.len() {
+                            return Err(Error::Xref(XrefError::StreamStart));
+                        }
+
+                        let (prev_xref, _) =
+                            parser::xref_and_trailer(ParserInput::new_extra(&self.buffer[prev as usize..], ""), &self)?;
+                        xref.merge(prev_xref);
+                }
+
+                prev_xref_start = prev_trailer.get(b"Prev").cloned().ok();
+            }
+        Ok((xref, trailer))
+    }
+
+    fn catalog_loaded(&self) -> bool {
+        self.document
+            .trailer
+            .get(b"Root")
+            .and_then(|r| r.as_reference())
+            .is_ok_and(|r| matches!(self.document.objects.get(&r), Some(Object::Dictionary(_))))
+    }
+
+    /// Finds every "n g obj" in the file, skipping over stream data, and keeps the last copy of
+    /// each object, the way PDF viewers repair a damaged file. Trailer dictionaries are merged.
+    fn rebuild_xref(buf: &[u8]) -> (crate::xref::Xref, crate::Dictionary) {
+        fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
+            if from >= h.len() {
+                return None;
+            }
+            h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
+        }
+        let delim = |c: u8| c.is_ascii_whitespace() || b"()<>[]{}/%".contains(&c);
+        let mut xref = crate::xref::Xref::new(0, crate::xref::XrefType::CrossReferenceTable);
+        let mut i = 0;
+        while let Some(q) = find(buf, b"obj", i) {
+            i = q + 3;
+            if buf.get(q + 3).is_some_and(|&c| !delim(c)) {
+                continue;
+            }
+            // Walk back over: space, generation, space, number
+            let mut p = q;
+            let back_space = |p: &mut usize| {
+                let e = *p;
+                while *p > 0 && buf[*p - 1].is_ascii_whitespace() {
+                    *p -= 1;
+                }
+                *p < e
+            };
+            let back_digits = |p: &mut usize| {
+                let e = *p;
+                while *p > 0 && buf[*p - 1].is_ascii_digit() {
+                    *p -= 1;
+                }
+                (*p < e).then(|| std::str::from_utf8(&buf[*p..e]).ok().and_then(|s| s.parse::<u64>().ok())).flatten()
+            };
+            if !back_space(&mut p) {
+                continue;
+            }
+            let Some(generation) = back_digits(&mut p) else { continue };
+            if !back_space(&mut p) {
+                continue;
+            }
+            let Some(num) = back_digits(&mut p) else { continue };
+            if p > 0 && !delim(buf[p - 1]) || num == 0 || num > u32::MAX as u64 || generation > u16::MAX as u64 || p > u32::MAX as usize {
+                continue;
+            }
+            xref.insert(num as u32, XrefEntry::Normal { offset: p as u32, generation: generation as u16 });
+            // Skip stream data so that bytes inside it are not mistaken for objects
+            let end = find(buf, b"endobj", i);
+            if let Some(st) = find(buf, b"stream", i) {
+                if end.is_none_or(|e| st < e) {
+                    if let Some(es) = find(buf, b"endstream", st + 6) {
+                        i = es + 9;
+                    }
+                }
+            }
+        }
+        let mut trailer = crate::Dictionary::new();
+        let mut i = 0;
+        while let Some(t) = find(buf, b"trailer", i) {
+            i = t + 7;
+            if let Some(j) = crate::parser::fast::space(buf, i) {
+                if let Some((d, _)) = crate::parser::fast::dictionary(buf, j, 0) {
+                    for (k, v) in d.into_iter() {
+                        trailer.set(k, v);
+                    }
+                }
+            }
+        }
+        trailer.remove(b"Prev");
+        trailer.remove(b"XRefStm");
+        xref.size = xref.max_id().saturating_add(1);
+        (xref, trailer)
+    }
+
+    /// After a rebuild: point the trailer at a catalog and information that really exist
+    fn fix_trailer(&mut self) {
+        let objects = &self.document.objects;
+        let is = |r: &Object, t: &[u8]| {
+            r.as_reference().ok().and_then(|r| objects.get(&r)).and_then(|o| o.as_dict().ok()).is_some_and(|d| t.is_empty() || d.has_type(t))
+        };
+        let mut t = std::mem::take(&mut self.document.trailer);
+        // Cross-reference streams carry the trailer keys too
+        for o in objects.values() {
+            if let Object::Stream(s) = o {
+                if s.dict.has_type(b"XRef") {
+                    for k in [&b"Root"[..], b"Info", b"ID"] {
+                        if let Ok(v) = s.dict.get(k) {
+                            if t.get(k).map_or(true, |x| !is(x, b"") && k != b"ID") {
+                                t.set(k, v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !t.get(b"Root").is_ok_and(|r| is(r, b"")) {
+            if let Some(id) = objects.iter().filter(|(_, o)| o.as_dict().is_ok_and(|d| d.has_type(b"Catalog") && d.get(b"Pages").is_ok())).map(|(id, _)| *id).max() {
+                t.set("Root", Object::Reference(id));
+            }
+        }
+        if !t.get(b"Info").is_ok_and(|r| is(r, b"")) {
+            t.remove(b"Info");
+        }
+        t.set("Size", Object::Integer(self.document.max_id as i64 + 1));
+        self.document.trailer = t;
+    }
+
     fn load_encrypted_document(&mut self, _filter_func: Option<FilterFunc>) -> Result<()> {
         // First, extract all raw object bytes without parsing
         let entries: Vec<_> = self.document.reference_table.entries.iter().map(|(k, v)| (*k, v.clone())).collect();

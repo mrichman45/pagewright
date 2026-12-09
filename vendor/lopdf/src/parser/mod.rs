@@ -21,7 +21,7 @@ use nom_locate::LocatedSpan;
 
 pub(crate) mod cmap_parser;
 
-mod fast;
+pub(crate) mod fast;
 /// For comparing both parsers
 #[cfg(debug_assertions)]
 fn slow() -> bool {

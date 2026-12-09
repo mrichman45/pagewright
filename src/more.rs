@@ -505,14 +505,7 @@ pub fn json(d: &Pdf, name: &str, step: &mut dyn FnMut(f64)) -> Result<Vec<u8>> {
 }
 /// Reorder for web servers, so that the first page shows before the rest has arrived
 pub fn web_view(data: &[u8]) -> Result<Vec<u8>> {
-    let t = Scratch::new()?;
-    std::fs::write(t.0.join("in.pdf"), data)?;
-    let r = quiet(Command::new(crate::tools::qpdf().ok_or_else(|| anyhow!("This needs qpdf."))?).arg("--linearize").arg(t.0.join("in.pdf")).arg(t.0.join("out.pdf"))).output()?;
-    // 3 means it worked, with remarks
-    if !matches!(r.status.code(), Some(0 | 3)) {
-        bail!("qpdf could not convert this file. {}", String::from_utf8_lossy(&r.stderr).lines().next().unwrap_or(""));
-    }
-    Ok(std::fs::read(t.0.join("out.pdf"))?)
+    crate::linearize::linearize(data)
 }
 
 // ---------------------------------------------------------------- OCR with review

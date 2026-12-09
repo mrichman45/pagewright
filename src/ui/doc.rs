@@ -258,6 +258,10 @@ pub struct DocView {
     pub password: Option<String>,
     pub read_only: bool,
     pub dirty: bool,
+    /// Kept open so the file can't be deleted while it is being worked on (Windows; Linux can't stop it)
+    pub hold: Option<std::fs::File>,
+    /// The file was deleted or moved away from its folder
+    pub gone: bool,
     pub sizes: Vec<(f64, f64)>,
     /// Pixels per point when last drawn
     drawn_at: f32,
@@ -362,7 +366,7 @@ impl DocView {
         let title = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or("Untitled.pdf".into());
         let outline = pdf.outline();
         let mut d = DocView {
-            id, pdf, path, title, read_only, dirty: false, sizes: vec![], drawn_at: 0., version: next_version(), past: Default::default(), undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
+            id, pdf, path, title, read_only, dirty: false, hold: None, gone: false, sizes: vec![], drawn_at: 0., version: next_version(), past: Default::default(), undo: vec![], redo: vec![], cur, purge: false, form_changed: false, zoom: 1.0, fit: Fit::Width,
             password: password.filter(|_| encrypted),
             offset: Vec2::ZERO, jump: None, page: 0, goto: None, tex: HashMap::new(), stale: BTreeSet::new(), zoomed_at: 0., thumbs: HashMap::new(), chars: HashMap::new(),
             items: HashMap::new(), annots: HashMap::new(), text_sel: None, sel: None, drag: None, typing: None, redactions: BTreeMap::new(), search: Search::default(),

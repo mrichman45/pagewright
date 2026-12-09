@@ -101,13 +101,22 @@ impl Pdf {
         let (view, (w, h)) = (self.view_matrix(i)?, self.page_size(i));
         let p = self.page(i)?;
         let mut kinds: [Vec<(Rect, Mat)>; 4] = Default::default();
+        // Size and color of each run of text, so that a footer is not joined to page text beside it
+        let mut looks: Vec<(f64, [u32; 3])> = vec![];
         unsafe {
             for k in 0..FPDFPage_CountObjects(p) {
                 let o = FPDFPage_GetObject(p, k);
                 let slot = match FPDFPageObj_GetType(o) { 1 => 0, 3 => 1, 2 => 2, 5 => 3, _ => continue };
                 let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
                 FPDFPageObj_GetBounds(o, &mut l, &mut b, &mut r, &mut t);
-                kinds[slot].push((view.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64)), obj_matrix(o)));
+                let m = obj_matrix(o);
+                if slot == 0 {
+                    let (mut size, mut c) = (0f32, [0u32; 4]);
+                    FPDFTextObj_GetFontSize(o, &mut size);
+                    FPDFPageObj_GetFillColor(o, &mut c[0], &mut c[1], &mut c[2], &mut c[3]);
+                    looks.push((size as f64 * (m.a * m.d - m.b * m.c).abs().sqrt(), [c[0], c[1], c[2]]));
+                }
+                kinds[slot].push((view.rect(&Rect::new(l as f64, b as f64, r as f64, t as f64)), m));
             }
         }
         let [text, pics, paths, forms] = kinds;
@@ -138,8 +147,15 @@ impl Pdf {
                 content::Mark::Other => return,
             };
             let wordy = matches!(part, Part::Text(_) | Part::Form(_));
-            // Runs on one line belong together.
-            if let (Part::Text(_), Some(b)) = (part, bits.iter_mut().rev().find(|b| b.marked == marked && b.top == top && matches!(b.parts[0], Part::Text(_)) && (b.area.y0 + b.area.y1 - r.y0 - r.y1).abs() < b.area.h().max(r.h()) && r.x0 - b.area.x1 < 14. && b.area.x0 - r.x1 < 14.)) {
+            // Runs on one line belong together, when they look alike.
+            let alike = |x: &Part, y: &Part| match (x, y) {
+                (Part::Text(x), Part::Text(y)) => match (looks.get(*x), looks.get(*y)) {
+                    (Some(p), Some(q)) => p.1 == q.1 && (p.0 - q.0).abs() <= p.0.max(q.0) * 0.15 + 0.1,
+                    _ => true,
+                },
+                _ => false,
+            };
+            if let (Part::Text(_), Some(b)) = (part, bits.iter_mut().rev().find(|b| b.marked == marked && b.top == top && alike(&b.parts[0], &part) && (b.area.y0 + b.area.y1 - r.y0 - r.y1).abs() < b.area.h().max(r.h()) && r.x0 - b.area.x1 < 14. && b.area.x0 - r.x1 < 14.)) {
                 b.area = b.area.union(r);
                 b.parts.push(part);
                 return;
