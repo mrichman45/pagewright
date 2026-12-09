@@ -32,6 +32,7 @@ mod surgery;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod update;
 mod ui;
 
 fn main() {
@@ -66,7 +67,9 @@ fn window() -> i32 {
     if soft {
         files.remove(0);
     }
+    update::clean_up();
     let r = if soft { ui::run_software(files) } else { ui::run(files) };
+    update::restart();
     let Err(e) = r else { return 0 };
     eprintln!("{e}");
     log::warn!("Trying again without a graphics driver");

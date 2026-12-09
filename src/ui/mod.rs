@@ -145,6 +145,10 @@ enum Modal {
     /// Action waiting for its new keys
     Settings(Option<&'static str>),
     About,
+    /// A newer version to offer
+    Update(crate::update::Release),
+    /// Installed: restart into this program
+    Updated(PathBuf, String),
     Link { page: usize, rect: Rect, url: String, to: usize, web: bool },
     Crop { page: usize, rect: Rect },
     Field { page: usize, rect: Rect, kind: Field, name: String, options: String, required: bool, date: bool, calc: usize, of: Vec<(String, bool)> },
@@ -224,6 +228,8 @@ enum Goal {
     Words(u64, usize),
     /// A new document per file
     Open,
+    /// Looking for a newer version (None), or installing this one
+    Update(Option<crate::update::Release>),
 }
 /// LibreOffice or a scanner at work.
 struct Work {
@@ -796,6 +802,14 @@ impl App {
                 let t = notes.join(" ");
                 self.say(if t.is_empty() { format!("{name}: done. Ctrl+Z undoes it.") } else { t });
             }
+            Goal::Update(None) => match pieces.into_iter().next().map(|p| p.1) {
+                Some(Piece::Done(_, n)) if !n.is_empty() => match serde_json::from_str(&n[0]) {
+                    Ok(r) => self.modal = Some(Modal::Update(r)),
+                    Err(_) => self.fail("Could not read the update information."),
+                },
+                _ => self.say(format!("Pagewright {} is the newest version.", env!("CARGO_PKG_VERSION"))),
+            },
+            Goal::Update(Some(r)) => if let Some(Piece::File(exe)) = pieces.into_iter().next().map(|p| p.1) { self.modal = Some(Modal::Updated(exe, r.version)); },
             Goal::Open => for (name, p) in pieces {
                 let r = read(&name, &p).and_then(|p| DocView::new(self.next_id, Arc::new(p.save()?), None, None));
                 if let Some(mut d) = self.check(r) {
@@ -1993,6 +2007,8 @@ impl App {
         let mut run: Option<(&'static str, bool)> = None;
         let mut people = false;
         let mut settings = false;
+        let mut update: Option<Option<crate::update::Release>> = None;
+        let mut restart: Option<PathBuf> = None;
         let r = egui::Modal::new("modal".into()).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(match &m { Modal::Sign { .. } => 520., #[cfg(not(windows))] Modal::Print(_) => 590., _ => 400. });
             match &mut m {
@@ -2833,6 +2849,28 @@ impl App {
                         if ui.button("Close").clicked() { keep = false; }
                     });
                 }
+                Modal::Update(r) => {
+                    ui.heading(format!("Pagewright {} is available", r.version));
+                    ui.label(format!("You have {}. Your open documents stay open until you restart.", env!("CARGO_PKG_VERSION")));
+                    if !r.notes.is_empty() {
+                        ui.add_space(6.);
+                        egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| { ui.label(RichText::new(&r.notes).color(theme::muted(ui))); });
+                    }
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Update now")).clicked() { keep = false; update = Some(Some(r.clone())); }
+                        if ui.button("Later").clicked() { keep = false; }
+                    });
+                }
+                Modal::Updated(exe, v) => {
+                    ui.heading(format!("Pagewright {v} is installed"));
+                    ui.label("Restart to start using it. You'll be asked to save anything unsaved first.");
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary("Restart now")).clicked() { keep = false; restart = Some(exe.clone()); }
+                        if ui.button("Later").clicked() { keep = false; }
+                    });
+                }
                 Modal::About => {
                     ui.heading(format!("Pagewright {}", env!("CARGO_PKG_VERSION")));
                     ui.label("Offline PDF editor and toolbox. Built on PDFium.");
@@ -2841,6 +2879,7 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
                     ui.horizontal(|ui| {
                         if ui.button("Close").clicked() { keep = false; }
                         if ui.button("Settings and shortcuts").clicked() { keep = false; settings = true; }
+                        if ui.button("Check for updates").clicked() { keep = false; update = Some(None); }
                         if ui.button("Licenses").clicked() {
                             let p = cfg_dir().join("THIRD-PARTY.txt");
                             let _ = std::fs::create_dir_all(cfg_dir());
@@ -2857,6 +2896,25 @@ ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selecte
         if keep { self.modal = Some(m); }
         if again { self.open_spell(); }
         if settings { self.modal = Some(Modal::Settings(None)); }
+        match update {
+            Some(None) => self.background("Checking for updates".into(), Goal::Update(None), |_, _| {
+                let r = crate::update::check()?;
+                Ok(vec![(String::new(), Piece::Done(vec![], r.map(|r| serde_json::to_string(&r).unwrap_or_default()).into_iter().collect()))])
+            }),
+            Some(Some(r)) => {
+                let what = format!("Downloading Pagewright {}", r.version);
+                let rr = r.clone();
+                self.background(what.clone(), Goal::Update(Some(r)), move |dir, tick| {
+                    let exe = crate::update::install(&rr, dir, &mut |f| { tick.set(f * 0.95, what.clone()); !tick.halted() })?;
+                    Ok(vec![(String::new(), Piece::File(exe))])
+                });
+            }
+            None => {}
+        }
+        if let Some(exe) = restart {
+            crate::update::restart_into(exe);
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if people { self.modal = Some(Modal::People { list: vec![], password: String::new() }); }
         if let Some((id, tool)) = run { if !tool { self.command(id); } else if self.active.is_some() && tools::find(id).is_some_and(|t| t.takes == tools::Takes::EachPdf) { self.open_tool(id); } else { self.active = None; self.tool = tools::find(id).map(ToolPage::new); } }
         if more { self.open_tool("protect"); }

@@ -588,7 +588,7 @@ impl App {
                 let made: Vec<(String, PathBuf)> = self.cfg.history.iter().filter(|h| h.1.exists()).take(5).cloned().collect();
                 if !self.cfg.recent.is_empty() {
                     ui.add_space(6.);
-                    let mut open = None;
+                    let (mut open, mut clear) = (None, false);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Recent").color(theme::muted(ui)));
                         for p in self.cfg.recent.iter().take(6) {
@@ -597,7 +597,14 @@ impl App {
                                 open = Some(p.clone());
                             }
                         }
+                        if ui.add(egui::Button::new(RichText::new(format!("{}  Clear", ic::X)).color(theme::muted(ui))).frame(false)).on_hover_text("Clear the list of recent files. The files themselves stay where they are.").clicked() {
+                            clear = true;
+                        }
                     });
+                    if clear {
+                        self.cfg.recent.clear();
+                        self.cfg.save();
+                    }
                     if let Some(p) = open {
                         self.open_path(p, None);
                     }
