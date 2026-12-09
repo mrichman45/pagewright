@@ -55,9 +55,9 @@ pub const OFFICE_EXT: &[&str] = &[
 ];
 
 const FONT: Opt = Opt::Font("font", "Font");
-const LOOK: Opt = Opt::Choice("look", "Font style", &[("regular", "Regular"), ("bold", "Bold"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
-const LOOK_BOLD: Opt = Opt::Choice("look", "Font style", &[("bold", "Bold"), ("regular", "Regular"), ("italic", "Italic"), ("bolditalic", "Bold italic")]);
-pub const PAGES: Opt = Opt::Text("pages", "Page range", "", "All pages, or e.g. 1-3, 7, 10-");
+const LOOK: Opt = Opt::Choice("look", "Font Style", &[("regular", "Regular"), ("bold", "Bold"), ("italic", "Italic"), ("bolditalic", "Bold Italic")]);
+const LOOK_BOLD: Opt = Opt::Choice("look", "Font Style", &[("bold", "Bold"), ("regular", "Regular"), ("italic", "Italic"), ("bolditalic", "Bold Italic")]);
+pub const PAGES: Opt = Opt::Text("pages", "Page Range", "", "All pages, or e.g. 1-3, 7, 10-");
 const SHEET: Opt = Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("a4", "A4"), ("legal", "Legal"), ("a3", "A3"), ("a5", "A5")]);
 /// Paper sizes: key, name, width and height in points
 pub const PAPER: &[(&str, &str, f64, f64)] = &[
@@ -69,119 +69,119 @@ pub const PAPER: &[(&str, &str, f64, f64)] = &[
 pub const TOOLS: &[Tool] = &[
     Tool { id: "merge", name: "Merge PDF", about: "Join files in any order", group: 0, takes: Takes::Pdfs, opts: &[] },
     Tool { id: "split", name: "Split PDF", about: "One file into several", group: 0, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("mode", "Split", &[("every", "Every so many pages"), ("ranges", "By page ranges"), ("bookmarks", "At each main bookmark"), ("size", "By file size")]),
-        Opt::Num("every", "Pages per file", 1., 1., 5000.),
+        Opt::Choice("mode", "Split", &[("every", "Every So Many Pages"), ("ranges", "By Page Ranges"), ("bookmarks", "At Each Main Bookmark"), ("size", "By File Size")]),
+        Opt::Num("every", "Pages per File", 1., 1., 5000.),
         Opt::Text("ranges", "Ranges", "", "One file per range, e.g. 1-3, 4-10"),
-        Opt::Num("mb", "Largest file (MB)", 10., 0.1, 2000.) ] },
-    Tool { id: "extract", name: "Extract pages", about: "Keep the pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to keep", "", "e.g. 1-3, 7, 10-")] },
-    Tool { id: "remove", name: "Remove pages", about: "Delete pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to remove", "", "e.g. 2, 5-6")] },
+        Opt::Num("mb", "Largest File (MB)", 10., 0.1, 2000.) ] },
+    Tool { id: "extract", name: "Extract Pages", about: "Keep the pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to Keep", "", "e.g. 1-3, 7, 10-")] },
+    Tool { id: "remove", name: "Remove Pages", about: "Delete pages you pick", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("pages", "Pages to Remove", "", "e.g. 2, 5-6")] },
     Tool { id: "rotate", name: "Rotate PDF", about: "Turn pages upright", group: 0, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("angle", "Turn", &[("90", "90° right"), ("180", "180°"), ("270", "90° left")]), PAGES] },
-    Tool { id: "nup", name: "Pages per sheet", about: "Or a fold-over booklet", group: 0, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("layout", "Layout", &[("2", "2 per sheet"), ("4", "4 per sheet"), ("6", "6 per sheet"), ("9", "9 per sheet"), ("booklet", "Booklet (print both sides, fold)")]), SHEET] },
-    Tool { id: "resize", name: "Resize pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("legal", "Legal"), ("tabloid", "Tabloid"), ("half", "Half letter"), ("executive", "Executive"), ("folio", "Folio"), ("a2", "A2"), ("a3", "A3"), ("a4", "A4"), ("a5", "A5"), ("a6", "A6"), ("b4", "B4"), ("b5", "B5"), ("photo4", "Photo 4 × 6"), ("photo5", "Photo 5 × 7"), ("photo8", "Photo 8 × 10"), ("custom", "Custom")]),
-        Opt::Num("wide", "Custom width (inches)", 8.5, 0.3, 200.), Opt::Num("high", "Custom height (inches)", 11., 0.3, 200.),
-        Opt::Choice("way", "Orientation", &[("same", "As each page is"), ("tall", "Portrait"), ("wide", "Landscape")]),
-        Opt::Choice("fit", "Contents", &[("scale", "Scale to fit the page"), ("keep", "Keep their size")]), PAGES] },
+        Opt::Choice("angle", "Turn", &[("90", "90° Right"), ("180", "180°"), ("270", "90° Left")]), PAGES] },
+    Tool { id: "nup", name: "Pages per Sheet", about: "Or a fold-over booklet", group: 0, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("layout", "Layout", &[("2", "2 per Sheet"), ("4", "4 per Sheet"), ("6", "6 per Sheet"), ("9", "9 per Sheet"), ("booklet", "Booklet (Print Both Sides, Fold)")]), SHEET] },
+    Tool { id: "resize", name: "Resize Pages", about: "Letter, A4, A3 and more", group: 0, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("sheet", "Paper", &[("letter", "Letter"), ("legal", "Legal"), ("tabloid", "Tabloid"), ("half", "Half Letter"), ("executive", "Executive"), ("folio", "Folio"), ("a2", "A2"), ("a3", "A3"), ("a4", "A4"), ("a5", "A5"), ("a6", "A6"), ("b4", "B4"), ("b5", "B5"), ("photo4", "Photo 4 × 6"), ("photo5", "Photo 5 × 7"), ("photo8", "Photo 8 × 10"), ("custom", "Custom")]),
+        Opt::Num("wide", "Custom Width (Inches)", 8.5, 0.3, 200.), Opt::Num("high", "Custom Height (Inches)", 11., 0.3, 200.),
+        Opt::Choice("way", "Orientation", &[("same", "As Each Page Is"), ("tall", "Portrait"), ("wide", "Landscape")]),
+        Opt::Choice("fit", "Contents", &[("scale", "Scale to Fit the Page"), ("keep", "Keep Their Size")]), PAGES] },
     Tool { id: "poster", name: "Poster", about: "One page, many sheets", group: 0, takes: Takes::EachPdf, opts: &[
-        Opt::Num("across", "Sheets across", 2., 1., 10.), SHEET, Opt::Num("overlap", "Overlap (points)", 18., 0., 100.)] },
+        Opt::Num("across", "Sheets Across", 2., 1., 10.), SHEET, Opt::Num("overlap", "Overlap (Points)", 18., 0., 100.)] },
     Tool { id: "portfolio", name: "Portfolio", about: "Any files in one PDF", group: 0, takes: Takes::Any, opts: &[] },
-    Tool { id: "findin", name: "Search a folder", about: "Every PDF inside it", group: 0, takes: Takes::Nothing, opts: &[Opt::Folder("folder", "Folder"), Opt::Text("text", "Look for", "", "Words to find")] },
-    Tool { id: "action", name: "Batch actions", about: "Several steps in one go", group: 1, takes: Takes::EachPdf, opts: &[Opt::Steps("steps")] },
-    Tool { id: "cleanscan", name: "Clean up scans", about: "Straighten and whiten", group: 1, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("straighten", "Straighten", &[("yes", "Yes"), ("no", "No")]), Opt::Choice("whiten", "White paper", &[("yes", "Yes"), ("no", "No")]),
-        Opt::Choice("specks", "Remove specks", &[("yes", "Yes"), ("no", "No")]), PAGES] },
+    Tool { id: "findin", name: "Search a Folder", about: "Every PDF inside it", group: 0, takes: Takes::Nothing, opts: &[Opt::Folder("folder", "Folder"), Opt::Text("text", "Look For", "", "Words to find")] },
+    Tool { id: "action", name: "Batch Actions", about: "Several steps in one go", group: 1, takes: Takes::EachPdf, opts: &[Opt::Steps("steps")] },
+    Tool { id: "cleanscan", name: "Clean Up Scans", about: "Straighten and whiten", group: 1, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("straighten", "Straighten", &[("yes", "Yes"), ("no", "No")]), Opt::Choice("whiten", "White Paper", &[("yes", "Yes"), ("no", "No")]),
+        Opt::Choice("specks", "Remove Specks", &[("yes", "Yes"), ("no", "No")]), PAGES] },
     Tool { id: "compress", name: "Compress PDF", about: "Make the file smaller", group: 1, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("level", "Strength", &[("balanced", "Balanced (150 dpi)"), ("light", "Light (200 dpi, best quality)"), ("strong", "Strong (96 dpi, smallest)")])] },
+        Opt::Choice("level", "Strength", &[("balanced", "Balanced (150 DPI)"), ("light", "Light (200 DPI, Best Quality)"), ("strong", "Strong (96 DPI, Smallest)")])] },
     Tool { id: "repair", name: "Repair PDF", about: "Rebuild a damaged file", group: 1, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "ocr", name: "OCR PDF", about: "Make scans searchable", group: 1, takes: Takes::EachPdf, opts: &[
         Opt::Text("lang", "Language", "eng", "Tesseract code, e.g. eng, spa, eng+fra"),
-        Opt::Choice("which", "Pages", &[("scans", "Only pages without text"), ("all", "Every page")])] },
+        Opt::Choice("which", "Pages", &[("scans", "Only Pages Without Text"), ("all", "Every Page")])] },
     Tool { id: "img2pdf", name: "Images to PDF", about: "JPG, PNG, HEIC, PSD", group: 2, takes: Takes::Images, opts: &[
-        Opt::Choice("size", "Page size", &[("fit", "Same as picture"), ("letter", "Letter"), ("a4", "A4")]),
-        Opt::Num("margin", "Margin (points)", 0., 0., 144.)] },
+        Opt::Choice("size", "Page Size", &[("fit", "Same as Picture"), ("letter", "Letter"), ("a4", "A4")]),
+        Opt::Num("margin", "Margin (Points)", 0., 0., 144.)] },
     Tool { id: "office2pdf", name: "Files to PDF", about: "Office, email, e-books", group: 2, takes: Takes::Office, opts: &[] },
     Tool { id: "scan", name: "Scan to PDF", about: "Straight from a scanner", group: 2, takes: Takes::Nothing, opts: if cfg!(windows) { &[
-        Opt::Text("title", "File name", "Scan", "")] } else { &[
-        Opt::Text("title", "File name", "Scan", ""),
-        Opt::Choice("source", "From", &[("glass", "The glass (one page)"), ("feeder", "The document feeder (all pages)")]),
-        Opt::Choice("mode", "Color", &[("color", "Color"), ("gray", "Gray")]), Opt::Num("dpi", "Resolution (dpi)", 300., 75., 1200.), SHEET,
+        Opt::Text("title", "File Name", "Scan", "")] } else { &[
+        Opt::Text("title", "File Name", "Scan", ""),
+        Opt::Choice("source", "From", &[("glass", "The Glass (One Page)"), ("feeder", "The Document Feeder (All Pages)")]),
+        Opt::Choice("mode", "Color", &[("color", "Color"), ("gray", "Gray")]), Opt::Num("dpi", "Resolution (DPI)", 300., 75., 1200.), SHEET,
         Opt::Text("device", "Scanner", "", "Part of its name, if you have several")] } },
-    Tool { id: "pdf2img", name: "PDF to images", about: "JPG, PNG, WebP, TIFF", group: 3, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("format", "Format", &[("jpg", "JPG"), ("png", "PNG"), ("webp", "WebP"), ("tiff", "TIFF"), ("bmp", "BMP")]), Opt::Choice("tone", "Color", &[("color", "Color"), ("gray", "Grayscale")]), Opt::Num("dpi", "Resolution (dpi)", 150., 36., 600.), PAGES] },
+    Tool { id: "pdf2img", name: "PDF to Images", about: "JPG, PNG, WebP, TIFF", group: 3, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("format", "Format", &[("jpg", "JPG"), ("png", "PNG"), ("webp", "WebP"), ("tiff", "TIFF"), ("bmp", "BMP")]), Opt::Choice("tone", "Color", &[("color", "Color"), ("gray", "Grayscale")]), Opt::Num("dpi", "Resolution (DPI)", 150., 36., 600.), PAGES] },
     Tool { id: "pdf2word", name: "PDF to Word", about: "Editable text, pictures", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2excel", name: "PDF to Excel", about: "Tables into cells", group: 3, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "pdf2ppt", name: "PDF to PowerPoint", about: "Slides you can edit", group: 3, takes: Takes::EachPdf, opts: &[Opt::Choice("text", "Text", &[("edit", "Editable"), ("picture", "Part of the picture (exact look)")])] },
-    Tool { id: "pdf2text", name: "PDF to text", about: "Plain text, nothing else", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pdf2ppt", name: "PDF to PowerPoint", about: "Slides you can edit", group: 3, takes: Takes::EachPdf, opts: &[Opt::Choice("text", "Text", &[("edit", "Editable"), ("picture", "Part of the Picture (Exact Look)")])] },
+    Tool { id: "pdf2text", name: "PDF to Text", about: "Plain text, nothing else", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2html", name: "PDF to HTML", about: "A simple web page", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2csv", name: "PDF to CSV", about: "Tables as plain data", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "protect", name: "Protect PDF", about: "Lock with a password", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Pass("new_password", "Password to open"), Opt::Pass("confirm", "Type it again"),
-        Opt::Choice("limit", "Without the owner password", &[("none", "No limits"), ("edit", "No changes"), ("copy", "No changes or copying"), ("all", "No changes, copying or printing")]),
-        Opt::Pass("owner", "Owner password (for limits)")] },
-    Tool { id: "certsign", name: "Certificate sign", about: "Sign with a digital ID", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::File("id", "Digital ID", &["p12", "pfx"]), Opt::Pass("id_password", "ID password"),
+        Opt::Pass("new_password", "Password to Open"), Opt::Pass("confirm", "Type It Again"),
+        Opt::Choice("limit", "Without the Owner Password", &[("none", "No Limits"), ("edit", "No Changes"), ("copy", "No Changes or Copying"), ("all", "No Changes, Copying or Printing")]),
+        Opt::Pass("owner", "Owner Password (for Limits)")] },
+    Tool { id: "certsign", name: "Certificate Sign", about: "Sign with a Digital ID", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::File("id", "Digital ID", &["p12", "pfx"]), Opt::Pass("id_password", "ID Password"),
         Opt::Text("reason", "Reason", "", "Optional, e.g. I approve this"), Opt::Text("place", "Location", "", "Optional"),
-        Opt::Choice("show", "Signature box", &[("yes", "On the last page"), ("no", "Invisible")])] },
-    Tool { id: "checksign", name: "Check signatures", about: "Is a signed PDF intact?", group: 4, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "makeid", name: "Create digital ID", about: "For certificate signing", group: 4, takes: Takes::Nothing, opts: &[
-        Opt::Text("name", "Your name", "", ""), Opt::Text("email", "Email", "", "Optional"), Opt::Pass("new_password", "New password"), Opt::Pass("confirm", "Type it again")] },
+        Opt::Choice("show", "Signature Box", &[("yes", "On the Last Page"), ("no", "Invisible")])] },
+    Tool { id: "checksign", name: "Check Signatures", about: "Is a signed PDF intact?", group: 4, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "makeid", name: "Create Digital ID", about: "For certificate signing", group: 4, takes: Takes::Nothing, opts: &[
+        Opt::Text("name", "Your Name", "", ""), Opt::Text("email", "Email", "", "Optional"), Opt::Pass("new_password", "New Password"), Opt::Pass("confirm", "Type It Again")] },
     Tool { id: "unlock", name: "Unlock PDF", about: "Remove its password", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "watermark", name: "Watermark", about: "Text across every page", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Text("text", "Text", "CONFIDENTIAL", ""), FONT, LOOK_BOLD, Opt::Color("color", "Font color", "#B03030"),
+        Opt::Text("text", "Text", "CONFIDENTIAL", ""), FONT, LOOK_BOLD, Opt::Color("color", "Font Color", "#B03030"),
         Opt::Num("opacity", "Opacity (%)", 20., 5., 100.),
         Opt::Choice("angle", "Direction", &[("45", "Diagonal"), ("0", "Straight")]),
-        Opt::Choice("layer", "Place", &[("over", "Over the page"), ("under", "Behind the page")]), PAGES] },
-    Tool { id: "logo", name: "Logo or background", about: "A picture on every page", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("what", "Add", &[("picture", "A picture"), ("color", "A background color")]), Opt::File("file", "Picture", IMG_EXT), Opt::Color("color", "Page color", "#FFF8E7"),
-        Opt::Choice("place", "Position", &[("tl", "Top left"), ("tc", "Top center"), ("tr", "Top right"), ("mc", "Middle"), ("bl", "Bottom left"), ("bc", "Bottom center"), ("br", "Bottom right"), ("fit", "Whole page"), ("fill", "Whole page, stretched")]),
-        Opt::Num("wide", "Width (% of page)", 20., 2., 100.), Opt::Num("edge", "From the edge (points)", 24., 0., 300.), Opt::Num("opacity", "Opacity (%)", 100., 5., 100.),
-        Opt::Choice("layer", "Place", &[("under", "Behind the page"), ("over", "Over the page")]), PAGES] },
-    Tool { id: "number", name: "Page numbers", about: "Numbers on every page", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("pos", "Position", &[("bc", "Bottom center"), ("br", "Bottom right"), ("bl", "Bottom left"), ("tc", "Top center"), ("tr", "Top right"), ("tl", "Top left")]),
+        Opt::Choice("layer", "Place", &[("over", "Over the Page"), ("under", "Behind the Page")]), PAGES] },
+    Tool { id: "logo", name: "Logo or Background", about: "A picture on every page", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("what", "Add", &[("picture", "A Picture"), ("color", "A Background Color")]), Opt::File("file", "Picture", IMG_EXT), Opt::Color("color", "Page Color", "#FFF8E7"),
+        Opt::Choice("place", "Position", &[("tl", "Top Left"), ("tc", "Top Center"), ("tr", "Top Right"), ("mc", "Middle"), ("bl", "Bottom Left"), ("bc", "Bottom Center"), ("br", "Bottom Right"), ("fit", "Whole Page"), ("fill", "Whole Page, Stretched")]),
+        Opt::Num("wide", "Width (% of Page)", 20., 2., 100.), Opt::Num("edge", "From the Edge (Points)", 24., 0., 300.), Opt::Num("opacity", "Opacity (%)", 100., 5., 100.),
+        Opt::Choice("layer", "Place", &[("under", "Behind the Page"), ("over", "Over the Page")]), PAGES] },
+    Tool { id: "number", name: "Page Numbers", about: "Numbers on every page", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("pos", "Position", &[("bc", "Bottom Center"), ("br", "Bottom Right"), ("bl", "Bottom Left"), ("tc", "Top Center"), ("tr", "Top Right"), ("tl", "Top Left")]),
         Opt::Choice("format", "Format", &[("{n}", "1"), ("{n} / {t}", "1 / 10"), ("Page {n} of {t}", "Page 1 of 10")]),
-        FONT, LOOK, Opt::Num("size", "Font size", 11., 4., 144.), Opt::Color("color", "Font color", "#141414"), PAGES, Opt::Num("start", "First number", 1., 0., 99999.)] },
+        FONT, LOOK, Opt::Num("size", "Font Size", 11., 4., 144.), Opt::Color("color", "Font Color", "#141414"), PAGES, Opt::Num("start", "First Number", 1., 0., 99999.)] },
     Tool { id: "header", name: "Headers and Footers", about: "Also Bates numbering", group: 4, takes: Takes::EachPdf, opts: &[
-        PAGES, FONT, LOOK, Opt::Num("size", "Font size", 10., 4., 144.), Opt::Color("color", "Font color", "#141414"),
-        Opt::Text("tl", "Top left", "", ""), Opt::Text("tc", "Top center", "", ""), Opt::Text("tr", "Top right", "", ""),
-        Opt::Text("bl", "Bottom left", "", ""), Opt::Text("bc", "Bottom center", "", ""), Opt::Text("br", "Bottom right", "", ""),
-        Opt::Num("first", "First page number", 1., 0., 99999.), Opt::Num("start", "Bates start", 1., 0., 99999999.), Opt::Num("digits", "Bates digits", 6., 1., 12.)] },
+        PAGES, FONT, LOOK, Opt::Num("size", "Font Size", 10., 4., 144.), Opt::Color("color", "Font Color", "#141414"),
+        Opt::Text("tl", "Top Left", "", ""), Opt::Text("tc", "Top Center", "", ""), Opt::Text("tr", "Top Right", "", ""),
+        Opt::Text("bl", "Bottom Left", "", ""), Opt::Text("bc", "Bottom Center", "", ""), Opt::Text("br", "Bottom Right", "", ""),
+        Opt::Num("first", "First Page Number", 1., 0., 99999.), Opt::Num("start", "Bates Start", 1., 0., 99999999.), Opt::Num("digits", "Bates Digits", 6., 1., 12.)] },
     Tool { id: "crop", name: "Crop PDF", about: "Trim the page margins", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Num("left", "Left (points)", 36., 0., 2000.), Opt::Num("top", "Top (points)", 36., 0., 2000.),
-        Opt::Num("right", "Right (points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (points)", 36., 0., 2000.), PAGES] },
-    Tool { id: "comments", name: "Comment summary", about: "List them in a PDF or CSV", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("format", "Save as", &[("pdf", "PDF to read or print"), ("csv", "CSV for a spreadsheet")])] },
-    Tool { id: "formdata", name: "Form answers", about: "Many forms to one table", group: 3, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "formfill", name: "Fill from a table", about: "One PDF per row", group: 2, takes: Takes::EachPdf, opts: &[Opt::File("data", "CSV table", &["csv", "tsv", "txt"])] },
+        Opt::Num("left", "Left (Points)", 36., 0., 2000.), Opt::Num("top", "Top (Points)", 36., 0., 2000.),
+        Opt::Num("right", "Right (Points)", 36., 0., 2000.), Opt::Num("bottom", "Bottom (Points)", 36., 0., 2000.), PAGES] },
+    Tool { id: "comments", name: "Comment Summary", about: "List them in a PDF or CSV", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("format", "Save As", &[("pdf", "PDF to Read or Print"), ("csv", "CSV for a Spreadsheet")])] },
+    Tool { id: "formdata", name: "Form Answers", about: "Many forms to one table", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "formfill", name: "Fill from a Table", about: "One PDF per row", group: 2, takes: Takes::EachPdf, opts: &[Opt::File("data", "CSV Table", &["csv", "tsv", "txt"])] },
     Tool { id: "flatten", name: "Flatten PDF", about: "Lock in form answers", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdfa", name: "PDF/A", about: "For long-term archiving", group: 1, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdfx", name: "PDF/X", about: "For a print shop", group: 1, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "inks", name: "Ink preview", about: "See each printing plate", group: 1, takes: Takes::EachPdf, opts: &[PAGES] },
+    Tool { id: "inks", name: "Ink Preview", about: "See each printing plate", group: 1, takes: Takes::EachPdf, opts: &[PAGES] },
     Tool { id: "compare", name: "Compare PDFs", about: "See changes in red", group: 1, takes: Takes::TwoPdfs, opts: &[] },
-    Tool { id: "clean", name: "Remove metadata", about: "Strip author, app info", group: 4, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "reverse", name: "Reverse pages", about: "Last page first", group: 0, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "clean", name: "Remove Metadata", about: "Strip author, app info", group: 4, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "reverse", name: "Reverse Pages", about: "Last page first", group: 0, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "weave", name: "Interleave PDFs", about: "Fronts and backs together", group: 0, takes: Takes::Pdfs, opts: &[
-        Opt::Choice("flip", "Second file", &[("no", "In normal order"), ("yes", "Back to front (as scanned)")])] },
-    Tool { id: "halves", name: "Cut pages in half", about: "Split double pages", group: 0, takes: Takes::EachPdf, opts: &[Opt::Choice("cut", "Cut into", &[("sides", "Left and right"), ("rows", "Top and bottom")]), PAGES] },
-    Tool { id: "tilt", name: "Rotate any angle", about: "Not just quarter turns", group: 0, takes: Takes::EachPdf, opts: &[Opt::Num("deg", "Degrees right (minus: left)", 5., -180., 180.), Opt::Choice("grow", "Corners", &[("no", "Keep the page size"), ("yes", "Make the page bigger")]), PAGES] },
-    Tool { id: "onepage", name: "One big page", about: "A long strip, or a grid", group: 0, takes: Takes::EachPdf, opts: &[Opt::Num("across", "Pages in a row", 1., 1., 50.), Opt::Num("gap", "Space between (points)", 0., 0., 200.)] },
-    Tool { id: "blanks", name: "Remove blank pages", about: "Finds them for you", group: 0, takes: Takes::EachPdf, opts: &[Opt::Choice("kind", "Pages are", &[("scan", "Scans (ignore dust)"), ("exact", "Digital (completely empty)")])] },
-    Tool { id: "contents", name: "Contents page", about: "Made from bookmarks", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("title", "Heading", "Contents", "")] },
+        Opt::Choice("flip", "Second File", &[("no", "In Normal Order"), ("yes", "Back to Front (as Scanned)")])] },
+    Tool { id: "halves", name: "Cut Pages in Half", about: "Split double pages", group: 0, takes: Takes::EachPdf, opts: &[Opt::Choice("cut", "Cut Into", &[("sides", "Left and Right"), ("rows", "Top and Bottom")]), PAGES] },
+    Tool { id: "tilt", name: "Rotate Any Angle", about: "Not just quarter turns", group: 0, takes: Takes::EachPdf, opts: &[Opt::Num("deg", "Degrees Right (Minus: Left)", 5., -180., 180.), Opt::Choice("grow", "Corners", &[("no", "Keep the Page Size"), ("yes", "Make the Page Bigger")]), PAGES] },
+    Tool { id: "onepage", name: "One Big Page", about: "A long strip, or a grid", group: 0, takes: Takes::EachPdf, opts: &[Opt::Num("across", "Pages in a Row", 1., 1., 50.), Opt::Num("gap", "Space Between (Points)", 0., 0., 200.)] },
+    Tool { id: "blanks", name: "Remove Blank Pages", about: "Finds them for you", group: 0, takes: Takes::EachPdf, opts: &[Opt::Choice("kind", "Pages Are", &[("scan", "Scans (Ignore Dust)"), ("exact", "Digital (Completely Empty)")])] },
+    Tool { id: "contents", name: "Contents Page", about: "Made from bookmarks", group: 0, takes: Takes::EachPdf, opts: &[Opt::Text("title", "Heading", "Contents", "")] },
     Tool { id: "gray", name: "Grayscale PDF", about: "Color to shades of gray", group: 1, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "invert", name: "Invert colors", about: "A dark version", group: 1, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "textcolor", name: "Text color", about: "Recolor all text", group: 1, takes: Takes::EachPdf, opts: &[Opt::Color("color", "Color", "#000000"), Opt::Choice("white", "White text", &[("keep", "Leave white"), ("change", "Change too")])] },
-    Tool { id: "raster", name: "Pages to pictures", about: "Nothing left to select", group: 1, takes: Takes::EachPdf, opts: &[Opt::Num("dpi", "Resolution (dpi)", 200., 50., 600.)] },
-    Tool { id: "outlines", name: "Text to outlines", about: "Fonts become shapes", group: 1, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "webview", name: "Fast web view", about: "First page loads first", group: 1, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "sizes", name: "Page sizes", about: "What size is each page?", group: 1, takes: Takes::EachPdf, opts: &[] },
-    Tool { id: "pics", name: "Extract pictures", about: "Every one in the PDF", group: 3, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "invert", name: "Invert Colors", about: "A dark version", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "textcolor", name: "Text Color", about: "Recolor all text", group: 1, takes: Takes::EachPdf, opts: &[Opt::Color("color", "Color", "#000000"), Opt::Choice("white", "White Text", &[("keep", "Leave White"), ("change", "Change Too")])] },
+    Tool { id: "raster", name: "Pages to Pictures", about: "Nothing left to select", group: 1, takes: Takes::EachPdf, opts: &[Opt::Num("dpi", "Resolution (DPI)", 200., 50., 600.)] },
+    Tool { id: "outlines", name: "Text to Outlines", about: "Fonts become shapes", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "webview", name: "Fast Web View", about: "First page loads first", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "sizes", name: "Page Sizes", about: "What size is each page?", group: 1, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "pics", name: "Extract Pictures", about: "Every one in the PDF", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2md", name: "PDF to Markdown", about: "Headings, lists, tables", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "pdf2json", name: "PDF to JSON", about: "Text and details as data", group: 3, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "zip", name: "Files to ZIP", about: "Pack them together", group: 3, takes: Takes::Any, opts: &[] },
-    Tool { id: "sanitize", name: "Remove hidden data", about: "Scripts, files, layers", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("comments", "Comments", &[("keep", "Keep"), ("remove", "Remove too")])] },
-    Tool { id: "unheader", name: "Remove headers and footers", about: "Made by any program", group: 4, takes: Takes::EachPdf, opts: &[
-        Opt::Choice("which", "Remove", &[("both", "Headers and footers"), ("top", "Headers"), ("bottom", "Footers")])] },
-    Tool { id: "uncomment", name: "Remove comments", about: "All of them at once", group: 4, takes: Takes::EachPdf, opts: &[] },
+    Tool { id: "sanitize", name: "Remove Hidden Data", about: "Scripts, files, layers", group: 4, takes: Takes::EachPdf, opts: &[Opt::Choice("comments", "Comments", &[("keep", "Keep"), ("remove", "Remove Too")])] },
+    Tool { id: "unheader", name: "Remove Headers and Footers", about: "Made by any program", group: 4, takes: Takes::EachPdf, opts: &[
+        Opt::Choice("which", "Remove", &[("both", "Headers and Footers"), ("top", "Headers"), ("bottom", "Footers")])] },
+    Tool { id: "uncomment", name: "Remove Comments", about: "All of them at once", group: 4, takes: Takes::EachPdf, opts: &[] },
     Tool { id: "ocrwords", name: "", about: "", group: 9, takes: Takes::EachPdf, opts: &[Opt::Text("lang", "", "eng", "")] },
 ];
 pub fn find(id: &str) -> Option<&'static Tool> {
@@ -583,7 +583,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
         for f in inputs {
             v.push((f.file_name().unwrap_or_default().to_string_lossy().into_owned(), lopdf::Document::load_mem(&Pdf::open_rw(f, pw).with_context(|| f.display().to_string())?.save()?)?));
         }
-        let p = fresh(&dir_for(&inputs[0]), "Form answers", "csv");
+        let p = fresh(&dir_for(&inputs[0]), "Form Answers", "csv");
         write_atomic(&p, &crate::forms::table(&v)?)?;
         emit(Event::Output(p));
         return Ok(());
@@ -914,7 +914,7 @@ pub fn run(id: &str, inputs: &[PathBuf], out: Option<&Path>, o: &BTreeMap<String
                 "reverse" => { d.move_pages(&(0..n).rev().collect::<Vec<_>>(), 0)?; done.push((format!("{name} reversed"), "pdf", d.save()?)); }
                 "halves" => {
                     done.push((format!("{name} halves"), "pdf", crate::more::halves(&d, &pages()?, get("cut") == "rows")?));
-                    notes.push("Each half still holds the hidden other half. Use Pages to pictures if that matters.".into());
+                    notes.push("Each half still holds the hidden other half. Use Pages to Pictures if that matters.".into());
                 }
                 "tilt" => { let p = pages()?; d.tilt(&p, num("deg")?, get("grow") == "yes")?; done.push((format!("{name} rotated"), "pdf", d.save()?)); }
                 "onepage" => { d.flatten()?; done.push((format!("{name} one page"), "pdf", d.one_page(num("across")? as usize, num("gap")?)?)); }

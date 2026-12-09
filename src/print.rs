@@ -22,7 +22,7 @@ pub fn choices(printer: &str) -> Vec<Choice> {
 }
 #[cfg(not(windows))]
 pub fn parse_choices(out: &str) -> Vec<Choice> {
-    const WANT: [(&str, &str); 9] = [("PageSize", "Paper"), ("media", "Paper"), ("Duplex", "Sides"), ("sides", "Sides"), ("ColorModel", "Color"), ("print-color-mode", "Color"), ("ColorMode", "Color"), ("InputSlot", "Tray"), ("MediaType", "Paper type")];
+    const WANT: [(&str, &str); 9] = [("PageSize", "Paper"), ("media", "Paper"), ("Duplex", "Sides"), ("sides", "Sides"), ("ColorModel", "Color"), ("print-color-mode", "Color"), ("ColorMode", "Color"), ("InputSlot", "Tray"), ("MediaType", "Paper Type")];
     let mut v: Vec<Choice> = vec![];
     for (k, label) in WANT {
         let Some((_, vals)) = out.lines().find_map(|l| l.split_once(':').filter(|x| x.0.split('/').next() == Some(k))) else { continue };
@@ -34,10 +34,10 @@ pub fn parse_choices(out: &str) -> Vec<Choice> {
             let r = x.trim_start_matches('*');
             if x.starts_with('*') { now = r.into(); }
             let nice = match r {
-                "None" | "one-sided" if label == "Sides" => "One side",
-                "DuplexNoTumble" | "two-sided-long-edge" => "Both sides, flip on the long edge",
-                "DuplexTumble" | "two-sided-short-edge" => "Both sides, flip on the short edge",
-                "Gray" | "Grayscale" | "KGray" | "Black" | "Mono" | "monochrome" | "FastGray" if label == "Color" => "Black and white",
+                "None" | "one-sided" if label == "Sides" => "One Side",
+                "DuplexNoTumble" | "two-sided-long-edge" => "Both Sides, Flip on the Long Edge",
+                "DuplexTumble" | "two-sided-short-edge" => "Both Sides, Flip on the Short Edge",
+                "Gray" | "Grayscale" | "KGray" | "Black" | "Mono" | "monochrome" | "FastGray" if label == "Color" => "Black and White",
                 "RGB" | "CMYK" | "Color" | "color" | "CMY" if label == "Color" => "Color",
                 r => r,
             };

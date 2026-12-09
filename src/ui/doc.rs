@@ -1837,11 +1837,11 @@ impl DocView {
                                 b(ui, format!("Duplicate {}", s(n)), "Ctrl+D", PageJob::Duplicate);
                                 b(ui, format!("Delete {}", s(n)), "Del", PageJob::Delete);
                                 ui.separator();
-                                b(ui, "Turn left".into(), "", PageJob::Turn(-1));
-                                b(ui, "Turn right".into(), "", PageJob::Turn(1));
-                                b(ui, "Turn upside down".into(), "", PageJob::Turn(2));
-                                b(ui, "Flip left to right".into(), "", PageJob::Flip(true));
-                                b(ui, "Flip top to bottom".into(), "", PageJob::Flip(false));
+                                b(ui, "Turn Left".into(), "", PageJob::Turn(-1));
+                                b(ui, "Turn Right".into(), "", PageJob::Turn(1));
+                                b(ui, "Turn Upside Down".into(), "", PageJob::Turn(2));
+                                b(ui, "Flip Left to Right".into(), "", PageJob::Flip(true));
+                                b(ui, "Flip Top to Bottom".into(), "", PageJob::Flip(false));
                                 ui.separator();
                             }
                             if !self.read_only { b(ui, format!("Save {} as a new PDF…", s(n)), "", PageJob::Save); }

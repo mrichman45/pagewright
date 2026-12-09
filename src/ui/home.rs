@@ -81,7 +81,7 @@ fn range_words(v: &str) -> String {
         1 if b.to.is_empty() => format!("Page {} to the end", b.from),
         1 => format!("Pages {} to {}", b.from, b.to),
         2 => format!("{} {}", if b.list.trim().parse::<usize>().is_ok() { "Page" } else { "Pages" }, short(&b.list, 24)),
-        _ => "All pages".into(),
+        _ => "All Pages".into(),
     };
     match b.subset { "" => r, "even" => format!("{r}, even only"), _ => format!("{r}, odd only") }
 }
@@ -163,8 +163,8 @@ impl ToolPage {
                 return;
             }
             let mut pick = None;
-            egui::ComboBox::from_id_salt("profile").selected_text(self.profile.as_deref().unwrap_or(if self.profiles.is_empty() { "None saved yet" } else { "Choose a profile" })).width(if tight { 130. } else { 200. }).truncate().show_ui(ui, |ui| {
-                if ui.selectable_label(self.profile.is_none(), "Start fresh").clicked() {
+            egui::ComboBox::from_id_salt("profile").selected_text(self.profile.as_deref().unwrap_or(if self.profiles.is_empty() { "None Saved Yet" } else { "Choose a Profile" })).width(if tight { 130. } else { 200. }).truncate().show_ui(ui, |ui| {
+                if ui.selectable_label(self.profile.is_none(), "Start Fresh").clicked() {
                     pick = Some(None);
                 }
                 for p in &self.profiles {
@@ -198,7 +198,7 @@ impl ToolPage {
                     }
                 }
             }
-            if ui.button(if tight { format!("{}  New", ic::PLUS) } else { format!("{}  New profile", ic::PLUS) }).on_hover_text("Save the settings below under a name").clicked() {
+            if ui.button(if tight { format!("{}  New", ic::PLUS) } else { format!("{}  New Profile", ic::PLUS) }).on_hover_text("Save the settings below under a name").clicked() {
                 self.naming = Some(profiles::next_name(&self.profiles));
             }
         });
@@ -270,11 +270,11 @@ impl ToolPage {
                     Opt::Pass(..) => { ui.add(egui::TextEdit::singleline(v).password(true).desired_width(wide).margin(vec2(8., 6.))); }
                     Opt::Font(..) => {}
                     Opt::File(..) => {
-                        let s = if v.is_empty() { "Choose file".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
+                        let s = if v.is_empty() { "Choose File".to_string() } else { short(&std::path::Path::new(v.as_str()).file_name().unwrap_or_default().to_string_lossy(), 36) };
                         if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { *want = Some(Pick::ToolOpt(k)); }
                     }
                     Opt::Folder(..) => {
-                        let s = if v.is_empty() { "Choose folder".to_string() } else { short(v, 34) };
+                        let s = if v.is_empty() { "Choose Folder".to_string() } else { short(v, 34) };
                         if ui.button(format!("{}  {s}", ic::FOLDER_OPEN)).clicked() { *want = Some(Pick::ToolFolder(k)); }
                     }
                     Opt::Steps(_) => { ui.vertical(|ui| t.steps_ui(ui, k, want)); }
@@ -325,7 +325,7 @@ impl ToolPage {
         }
         if let Some(k) = up { self.steps.swap(k, k - 1); }
         if let Some(k) = rm { self.steps.remove(k); }
-        egui::ComboBox::from_id_salt("addstep").selected_text(format!("{}  Add a step", ic::PLUS)).width(200.).height(420.).show_ui(ui, |ui| for t in TOOLS.iter().filter(|t| tools::chains(t)) {
+        egui::ComboBox::from_id_salt("addstep").selected_text(format!("{}  Add a Step", ic::PLUS)).width(200.).height(420.).show_ui(ui, |ui| for t in TOOLS.iter().filter(|t| tools::chains(t)) {
             if ui.selectable_label(false, t.name).clicked() { self.steps.push(ToolPage::new(t)); }
         });
         if n == 0 { ui.label(RichText::new("Each file goes through every step, top to bottom. Save the list as a profile to use it again.").color(theme::muted(ui))); }
@@ -338,9 +338,9 @@ impl ToolPage {
             ui.set_width(360.);
             ui.heading("Page Range Options");
             ui.add_space(4.);
-            ui.radio_value(&mut b.kind, 0, "All pages");
+            ui.radio_value(&mut b.kind, 0, "All Pages");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut b.kind, 1, "Pages from:");
+                ui.radio_value(&mut b.kind, 1, "Pages From:");
                 let f = ui.add(egui::TextEdit::singleline(&mut b.from).desired_width(50.).margin(vec2(8., 6.)));
                 ui.label("to:");
                 let last = b.count.map(|c| c.to_string()).unwrap_or("last".into());
@@ -348,17 +348,17 @@ impl ToolPage {
                 if f.gained_focus() || t.gained_focus() { b.kind = 1; }
             });
             ui.horizontal(|ui| {
-                ui.radio_value(&mut b.kind, 2, "These pages:");
+                ui.radio_value(&mut b.kind, 2, "These Pages:");
                 if ui.add(egui::TextEdit::singleline(&mut b.list).hint_text("1-3, 7, 10-").desired_width(190.).margin(vec2(8., 6.))).gained_focus() { b.kind = 2; }
             });
             if let Some(h) = b.here.clone() {
                 let one = h.parse::<usize>().is_ok();
-                ui.radio_value(&mut b.kind, 3, format!("{} only ({h})", if one { "Selected page" } else { "Selected pages" }));
+                ui.radio_value(&mut b.kind, 3, format!("{} Only ({h})", if one { "Selected Page" } else { "Selected Pages" }));
             }
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 ui.label("Subset:");
-                let names = [("", "All pages in range"), ("even", "Even pages only"), ("odd", "Odd pages only")];
+                let names = [("", "All Pages in Range"), ("even", "Even Pages Only"), ("odd", "Odd Pages Only")];
                 egui::ComboBox::from_id_salt("subset").selected_text(names.iter().find(|n| n.0 == b.subset).unwrap().1).width(200.).show_ui(ui, |ui| for n in names { ui.selectable_value(&mut b.subset, n.0, n.1); });
             });
             if b.kind == 1 { ui.label(RichText::new("Leave “to” empty to go to the last page.").size(12.).color(theme::muted(ui))); }
@@ -612,7 +612,7 @@ impl App {
                 if !made.is_empty() {
                     let mut open = None;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Made with tools").color(theme::muted(ui)));
+                        ui.label(RichText::new("Made with Tools").color(theme::muted(ui)));
                         for (tool, p) in &made {
                             if ui.add(egui::Button::new(format!("{} {}", ic::CHECK, short(&p.file_name().unwrap_or_default().to_string_lossy(), 26)))).on_hover_text(format!("{tool}\n{}", p.display())).clicked() { open = Some(p.clone()); }
                         }
@@ -631,13 +631,13 @@ impl App {
                     return;
                 }
                 ui.add_space(14.);
-                ui.label(RichText::new("Open in the editor").font(theme::semibold(16.)));
+                ui.label(RichText::new("Open in the Editor").font(theme::semibold(16.)));
                 let quick = [
-                    (ic::PENCIL_SIMPLE, "Edit text and pictures", "Change what’s there", Mode::Edit, false),
-                    (ic::SIGNATURE, "Fill and sign", "Type or draw a signature", Mode::Sign, false),
-                    (ic::HIGHLIGHTER, "Mark up", "Highlight, draw, add notes", Mode::Highlight, false),
+                    (ic::PENCIL_SIMPLE, "Edit Text and Pictures", "Change what’s there", Mode::Edit, false),
+                    (ic::SIGNATURE, "Fill and Sign", "Type or draw a signature", Mode::Sign, false),
+                    (ic::HIGHLIGHTER, "Mark Up", "Highlight, draw, add notes", Mode::Highlight, false),
                     (ic::DETECTIVE, "Redact", "Remove details for good", Mode::Redact, false),
-                    (ic::SQUARES_FOUR, "Organize pages", "Drag, rotate, delete", Mode::Select, true),
+                    (ic::SQUARES_FOUR, "Organize Pages", "Drag, rotate, delete", Mode::Select, true),
                 ];
                 if let Some(i) = grid(ui, quick.iter().map(|q| (q.0, theme::ACCENT, q.1, q.2)).collect()) {
                     self.after_open = Some((quick[i].3, quick[i].4));
@@ -696,7 +696,7 @@ impl App {
                 ui.set_max_width(680.);
                 ui.add_space(18.);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new(format!("{}  All tools", ic::ARROW_LEFT)).frame(false)).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(format!("{}  All Tools", ic::ARROW_LEFT)).frame(false)).clicked() {
                         back = true;
                     }
                     ui.horizontal(|ui| {
@@ -709,7 +709,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(ic::WARNING).size(18.).color(theme::GROUP[2]));
                             ui.add(egui::Label::new(m).selectable(true));
-                            if ui.button("Check again").clicked() {
+                            if ui.button("Check Again").clicked() {
                                 t.missing = tools::missing(t.tool.id);
                             }
                         });
@@ -737,7 +737,7 @@ impl App {
                             if let Some(i) = up { t.files.swap(i, i - 1); }
                             if let Some(i) = rm { t.files.remove(i); }
                             ui.horizontal(|ui| {
-                                let label = match t.tool.takes { Takes::Images => "Add pictures", Takes::Office => "Add documents", Takes::Any => "Add files", Takes::TwoPdfs => "Add the old version, then the new one", _ => "Add PDFs" };
+                                let label = match t.tool.takes { Takes::Images => "Add Pictures", Takes::Office => "Add Documents", Takes::Any => "Add Files", Takes::TwoPdfs => "Add the old version, then the new one", _ => "Add PDFs" };
                                 if ui.button(format!("{}  {label}", ic::PLUS)).clicked() { want = Some(Pick::ToolFiles); }
                                 if let Some(s) = suggestion.filter(|s| t.files.is_empty() && t.accepts(s)) {
                                     if ui.button(format!("Use {}", short(&s.file_name().unwrap_or_default().to_string_lossy(), 34))).clicked() { t.files.push(s); }
@@ -751,14 +751,14 @@ impl App {
                         if t.tool.id == "header" { ui.label(RichText::new("Type text in any position. Codes: {n} page number, {t} last page number, {date}, {file} file name, {bates} running number across files. Acrobat codes like <<1>> and <<mm/dd/yyyy>> work too.").color(theme::muted(ui))); }
                         t.options(ui, false, &mut want, |t, ui, want| {
                             if t.need_password {
-                                ui.label("Current password");
+                                ui.label("Current Password");
                                 ui.add(egui::TextEdit::singleline(t.opts.entry("password".into()).or_default()).password(true).desired_width(250.).margin(vec2(8., 6.)));
                                 ui.end_row();
                             }
                             if matches!(t.tool.id, "checksign" | "findin") { return; }
-                            ui.label("Save in");
+                            ui.label("Save In");
                             ui.horizontal(|ui| {
-                                let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or(if t.tool.takes == Takes::Nothing { "Documents" } else { "Same folder as the original" }.into());
+                                let s = t.out.as_ref().map(|p| short(&p.display().to_string(), 40)).unwrap_or(if t.tool.takes == Takes::Nothing { "Documents" } else { "Same Folder as the Original" }.into());
                                 if ui.button(format!("{}  {s}", ic::FOLDER)).clicked() { *want = Some(Pick::ToolDir); }
                                 if t.out.is_some() && ui.button(ic::X).clicked() { t.out = None; }
                             });
@@ -794,7 +794,7 @@ impl App {
                                 ui.label(RichText::new(ic::CHECK).size(18.).color(theme::GROUP[1]));
                                 ui.label(RichText::new(short(&p.file_name().unwrap_or_default().to_string_lossy(), 48)).font(theme::semibold(14.))).on_hover_text(p.display().to_string());
                                 if ui.button("Open").clicked() { open = Some((p.clone(), false)); }
-                                if ui.button("Show in folder").clicked() { open = Some((p.clone(), true)); }
+                                if ui.button("Show in Folder").clicked() { open = Some((p.clone(), true)); }
                             });
                         }
                         for n in &r.notes { ui.label(RichText::new(n).color(theme::muted(ui))); }

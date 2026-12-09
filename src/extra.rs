@@ -305,7 +305,7 @@ pub fn comment_list(d: &Pdf) -> Vec<(usize, usize, Annot)> {
     out
 }
 pub fn kind(a: &Annot) -> &'static str {
-    match a.subtype { _ if a.reply_to.is_some() => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or stamp", _ => "Markup" }
+    match a.subtype { _ if a.reply_to.is_some() => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text Box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or Stamp", _ => "Markup" }
 }
 /// Words under a highlight, underline or strikeout
 pub fn marked_text(d: &Pdf, page: usize, a: &Annot) -> String {

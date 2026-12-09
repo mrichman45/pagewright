@@ -57,10 +57,10 @@ pub struct MyStamp {
 }
 /// Every action that can have a shortcut: name, words, keys at first
 const KEYS: [(&str, &str, &str); 26] = [
-    ("palette", "Find a command", "Ctrl+K"), ("reopen", "Reopen closed tab", "Ctrl+Shift+T"),
-    ("open", "Open", "Ctrl+O"), ("save", "Save", "Ctrl+S"), ("saveas", "Save as", "Ctrl+Shift+S"), ("print", "Print", "Ctrl+P"), ("close", "Close tab", "Ctrl+W"), ("undo", "Undo", "Ctrl+Z"), ("redo", "Redo", "Ctrl+Y"), ("find", "Find", "Ctrl+F"),
-    ("present", "Present full screen", "F5"), ("zoomin", "Zoom in", "Ctrl+Plus"), ("zoomout", "Zoom out", "Ctrl+Minus"), ("zoom1", "Actual size", "Ctrl+0"), ("split", "Side by side", "F6"), ("spell", "Check spelling", "F7"),
-    ("select", "Select tool", "Ctrl+1"), ("edit", "Edit text", "Ctrl+2"), ("addtext", "Add text", "Ctrl+3"), ("highlight", "Highlight", "Ctrl+4"), ("pen", "Draw", "Ctrl+5"), ("note", "Note", "Ctrl+6"), ("textbox", "Text box", ""), ("sign", "Sign", ""), ("redact", "Redact", ""), ("measure", "Measure", ""),
+    ("palette", "Find a Command", "Ctrl+K"), ("reopen", "Reopen Closed Tab", "Ctrl+Shift+T"),
+    ("open", "Open", "Ctrl+O"), ("save", "Save", "Ctrl+S"), ("saveas", "Save As", "Ctrl+Shift+S"), ("print", "Print", "Ctrl+P"), ("close", "Close Tab", "Ctrl+W"), ("undo", "Undo", "Ctrl+Z"), ("redo", "Redo", "Ctrl+Y"), ("find", "Find", "Ctrl+F"),
+    ("present", "Present Full Screen", "F5"), ("zoomin", "Zoom In", "Ctrl+Plus"), ("zoomout", "Zoom Out", "Ctrl+Minus"), ("zoom1", "Actual Size", "Ctrl+0"), ("split", "Side by Side", "F6"), ("spell", "Check Spelling", "F7"),
+    ("select", "Select Tool", "Ctrl+1"), ("edit", "Edit Text", "Ctrl+2"), ("addtext", "Add Text", "Ctrl+3"), ("highlight", "Highlight", "Ctrl+4"), ("pen", "Draw", "Ctrl+5"), ("note", "Note", "Ctrl+6"), ("textbox", "Text Box", ""), ("sign", "Sign", ""), ("redact", "Redact", ""), ("measure", "Measure", ""),
 ];
 fn parse_keys(s: &str) -> Option<KeyboardShortcut> {
     let mut m = Modifiers::NONE;
@@ -203,7 +203,7 @@ struct Toast {
     until: f64,
 }
 
-const SUMS: [(&str, &str); 6] = [("", "Typed in by hand"), ("SUM", "Sum"), ("PRD", "Product"), ("AVG", "Average"), ("MIN", "Smallest"), ("MAX", "Largest")];
+const SUMS: [(&str, &str); 6] = [("", "Typed In by Hand"), ("SUM", "Sum"), ("PRD", "Product"), ("AVG", "Average"), ("MIN", "Smallest"), ("MAX", "Largest")];
 
 /// Files on their way to becoming pages.
 enum Piece {
@@ -524,7 +524,7 @@ impl App {
                 let all: Vec<&str> = ["pdf"].iter().chain(tools::OFFICE_EXT).chain(tools::IMG_EXT).copied().collect();
                 let both = |v: &[&str]| -> Vec<String> { v.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect() };
                 let d = if what == Pick::Open { d.add_filter("PDF", &both(&["pdf"])).add_filter("PDF, Office, pictures", &both(&all)) } else { d.add_filter("PDF, Office, pictures", &both(&all)).add_filter("PDF", &both(&["pdf"])) };
-                d.add_filter("Documents and spreadsheets", &both(tools::OFFICE_EXT)).add_filter("Pictures", &both(tools::IMG_EXT))
+                d.add_filter("Documents and Spreadsheets", &both(tools::OFFICE_EXT)).add_filter("Pictures", &both(tools::IMG_EXT))
             }
             Pick::ToolFiles => { let e = self.tool.as_ref().map(|t| t.exts()).unwrap_or(&["pdf"]); if e.is_empty() { d } else { d.add_filter("Files", e) } }
             Pick::Media => d.add_filter("Video, sound, 3D", &structure::MEDIA),
@@ -928,16 +928,16 @@ impl App {
             egui::TopBottomPanel::bottom("layer_buttons").show_separator_line(true).frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 10 })).show_inside(ui, |ui| {
                 if let Some(e) = &p.problem { ui.label(RichText::new(e).color(theme::muted(ui))); ui.add_space(4.); }
                 ui.horizontal_wrapped(|ui| {
-                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had || p.old.is_some() { "Update" } else { "Add to this PDF" })).clicked();
+                    go = ui.add_enabled(p.problem.is_none(), theme::primary(if p.had || p.old.is_some() { "Update" } else { "Add to This PDF" })).clicked();
                     off = ui.add_enabled(p.had || p.old.is_some(), egui::Button::new(format!("{}  Remove", ic::TRASH))).clicked();
                     close |= ui.button("Close").clicked();
                 });
                 ui.add_space(4.);
-                ui.label(RichText::new(if p.had || p.old.is_some() { "Update changes the one picked above. Add another puts in a new one next to it." } else { "The page shows how it will look. This stays open so you can add more." }).size(12.5).color(theme::muted(ui)));
+                ui.label(RichText::new(if p.had || p.old.is_some() { "Update changes the one picked above. Add Another puts in a new one next to it." } else { "The page shows how it will look. This stays open so you can add more." }).size(12.5).color(theme::muted(ui)));
             });
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 if !entries.is_empty() {
-                    ui.label(RichText::new("In this PDF").font(theme::semibold(14.)));
+                    ui.label(RichText::new("In This PDF").font(theme::semibold(14.)));
                     ui.horizontal_wrapped(|ui| {
                         for e in &entries {
                             let on = match &e.old { Some(f) => p.old.as_ref().is_some_and(|o| (o.top, &o.key) == (f.top, &f.key)), None => p.old.is_none() && p.slot == e.slot };
@@ -946,7 +946,7 @@ impl App {
                             r.context_menu(|ui| if ui.button(format!("{}  Remove {}", ic::TRASH, e.name)).clicked() { kill = Some(e.clone()); ui.close_menu(); });
                         }
                         let new = p.old.is_none() && !p.had;
-                        if ui.selectable_label(new, format!("{}  Add another", ic::PLUS)).clicked() { go_to = Some(Entry::new(tools::free_slot(id, &p.mine))); }
+                        if ui.selectable_label(new, format!("{}  Add Another", ic::PLUS)).clicked() { go_to = Some(Entry::new(tools::free_slot(id, &p.mine))); }
                     });
                     ui.add_space(8.);
                 }
@@ -1188,7 +1188,7 @@ impl App {
         egui::SidePanel::right("split").resizable(true).default_width(ctx.screen_rect().width() * 0.42).min_width(220.).frame(egui::Frame::new().fill(theme::canvas(dark))).show(ctx, |ui| {
             egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(6).show(ui, |ui| ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("splitof").selected_text(short(&s.view.title, 26)).width(170.).show_ui(ui, |ui| for (id, t) in &names { if ui.selectable_label(*id == s.of, short(t, 40)).clicked() { pick = Some(*id); } });
-                ui.checkbox(&mut s.together, "Scroll together");
+                ui.checkbox(&mut s.together, "Scroll Together");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text("Close").clicked() { close = true; });
             }));
             if let (true, Some(p)) = (s.together, lead) { s.view.follow_place(p); }
@@ -1549,8 +1549,8 @@ impl App {
                         if r.clicked() { go = Some(d.id); }
                         r.context_menu(|ui| {
                             ui.set_min_width(190.);
-                            if ui.add_enabled(d.path.is_some() && !d.dirty, egui::Button::new("Move to its own window")).on_disabled_hover_text("Save it first").clicked() { apart = d.path.clone().map(|p| (d.id, p)); ui.close_menu(); }
-                            if ui.add_enabled(!self.closed.is_empty(), egui::Button::new("Reopen closed tab")).clicked() { again = true; ui.close_menu(); }
+                            if ui.add_enabled(d.path.is_some() && !d.dirty, egui::Button::new("Move to Its Own Window")).on_disabled_hover_text("Save it first").clicked() { apart = d.path.clone().map(|p| (d.id, p)); ui.close_menu(); }
+                            if ui.add_enabled(!self.closed.is_empty(), egui::Button::new("Reopen Closed Tab")).clicked() { again = true; ui.close_menu(); }
                             if ui.button("Close").clicked() { close = Some(d.id); ui.close_menu(); }
                         });
                         if dragging && Some(d.id) != self.active && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))) { carry = Some(d.id); }
@@ -1659,7 +1659,7 @@ impl App {
             ui.add_space(4.);
             ui.separator();
             ui.add_space(4.);
-            for (t, n) in [(Tab::Edit, "Edit"), (Tab::Comment, "Comment"), (Tab::Forms, "Forms and sign"), (Tab::Pages, "Pages"), (Tab::Protect, "Protect"), (Tab::View, "View")] {
+            for (t, n) in [(Tab::Edit, "Edit"), (Tab::Comment, "Comment"), (Tab::Forms, "Forms and Sign"), (Tab::Pages, "Pages"), (Tab::Protect, "Protect"), (Tab::View, "View")] {
                 let on = self.tab == t;
                 let r = ui.add(egui::Button::new(RichText::new(n).font(if on { theme::semibold(14.) } else { egui::FontId::proportional(14.) })).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE));
                 if on { ui.painter().hline(r.rect.x_range().shrink(10.), r.rect.max.y, egui::Stroke::new(2.5_f32, theme::ACCENT)); }
@@ -1681,43 +1681,43 @@ impl App {
             let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro || *x == Mode::Select || *x == Mode::Snapshot || *x == Mode::Measure) { set = Some(*x); } };
             match self.tab {
                 Tab::Edit => {
-                    m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit text", Mode::Edit), (ic::TEXT_T, "Add text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::SHAPES, "Shapes", Mode::Shapes), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
+                    m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::PENCIL_SIMPLE, "Edit Text", Mode::Edit), (ic::TEXT_T, "Add Text", Mode::AddText), (ic::IMAGE, "Picture", Mode::Image), (ic::SHAPES, "Shapes", Mode::Shapes), (ic::LINK, "Link", Mode::Link), (ic::CROP, "Crop", Mode::Crop)]);
                     if big(ui, ic::TEXT_AA, "Spelling", false, !ro) { self.open_spell(); }
                     if big(ui, ic::FILM_STRIP, "Media", false, !ro) { self.pick(Pick::Media); }
                     if big(ui, ic::SWAP, "Replace", false, !ro) { let d = self.doc().unwrap(); d.search.open = true; d.search.focus = true; }
                     ui.separator();
-                    for (g, n, t) in [(ic::NOTE, "Headers and Footers", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo, background", "logo")] {
+                    for (g, n, t) in [(ic::NOTE, "Headers and Footers", "header"), (ic::HASH, "Numbers", "number"), (ic::DROP_HALF, "Watermark", "watermark"), (ic::IMAGE_SQUARE, "Logo or Background", "logo")] {
                         let on = self.panel.as_ref().is_some_and(|p| p.t.tool.id == t);
                         if big(ui, g, n, on, !ro) { if on { self.close_panel(); } else { self.open_panel(t); } }
                     }
                     if big(ui, ic::SCAN, "OCR", false, !ro) { self.open_tool("ocr"); }
                 }
                 Tab::Comment => {
-                    m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::HIGHLIGHTER, "Highlight", Mode::Highlight), (ic::TEXT_UNDERLINE, "Underline", Mode::Underline), (ic::TEXT_STRIKETHROUGH, "Strike out", Mode::Strike)]);
+                    m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::HIGHLIGHTER, "Highlight", Mode::Highlight), (ic::TEXT_UNDERLINE, "Underline", Mode::Underline), (ic::TEXT_STRIKETHROUGH, "Strike Out", Mode::Strike)]);
                     let draw = mode.draws() && !grid;
                     if big(ui, ic::SCRIBBLE, "Draw", draw, !ro) && !draw { set = Some(Mode::Pen); }
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro || *x == Mode::Measure) { set = Some(*x); } };
-                    m(ui, &[(ic::CHAT_TEXT, "Note", Mode::Note), (ic::TEXTBOX, "Text box", Mode::TextBox), (ic::CHAT_CENTERED_TEXT, "Callout", Mode::Callout), (ic::STAMP, "Stamp", Mode::Stamp), (ic::RULER, "Measure", Mode::Measure)]);
+                    m(ui, &[(ic::CHAT_TEXT, "Note", Mode::Note), (ic::TEXTBOX, "Text Box", Mode::TextBox), (ic::CHAT_CENTERED_TEXT, "Callout", Mode::Callout), (ic::STAMP, "Stamp", Mode::Stamp), (ic::RULER, "Measure", Mode::Measure)]);
                     ui.separator();
                     if big(ui, ic::FILE_TEXT, "Summary", false, true) { self.open_tool("comments"); }
-                    if big(ui, ic::CHATS, "All comments", side == Side::Comments, true) { let d = self.doc().unwrap(); d.side = if side == Side::Comments { Side::None } else { Side::Comments }; }
+                    if big(ui, ic::CHATS, "All Comments", side == Side::Comments, true) { let d = self.doc().unwrap(); d.side = if side == Side::Comments { Side::None } else { Side::Comments }; }
                 }
                 Tab::Forms => {
-                    m(ui, &[(ic::CURSOR, "Fill in", Mode::Select), (ic::SIGNATURE, "Sign", Mode::Sign)]);
+                    m(ui, &[(ic::CURSOR, "Fill In", Mode::Select), (ic::SIGNATURE, "Sign", Mode::Sign)]);
                     if big(ui, ic::SEAL_CHECK, "Certificate", mode == Mode::Certify, !ro) { self.set_mode(Mode::Certify); }
                     if big(ui, ic::SEAL_QUESTION, "Check", false, true) { self.check_signs(); }
                     ui.separator();
                     let mut m = |ui: &mut Ui, list: &[(&str, &str, Mode)]| for (g, n, x) in list { if big(ui, g, n, is(*x), !ro) { set = Some(*x); } };
-                    m(ui, &[(ic::TEXTBOX, "Text field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::RADIO_BUTTON, "Radio", Mode::Field(Field::Radio)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice)), (ic::SIGNATURE, "Sign here", Mode::Field(Field::Sign))]);
-                    if big(ui, ic::MAGIC_WAND, "Find blanks", false, !ro) { self.open_blanks(); }
+                    m(ui, &[(ic::TEXTBOX, "Text Field", Mode::Field(Field::Text)), (ic::ARTICLE, "Text Area", Mode::Field(Field::Multiline)), (ic::CHECK_SQUARE, "Checkbox", Mode::Field(Field::Check)), (ic::RADIO_BUTTON, "Radio", Mode::Field(Field::Radio)), (ic::CARET_CIRCLE_DOWN, "Dropdown", Mode::Field(Field::Choice)), (ic::SIGNATURE, "Sign Here", Mode::Field(Field::Sign))]);
+                    if big(ui, ic::MAGIC_WAND, "Find Blanks", false, !ro) { self.open_blanks(); }
                 }
                 Tab::Pages => {
                     if big(ui, ic::SQUARES_FOUR, "Organize", grid, true) { let d = self.doc().unwrap(); d.grid = !grid; }
-                    if big(ui, ic::FILE_PLUS, "Insert file", false, !ro) { self.pick(Pick::InsertPdf); }
-                    if big(ui, ic::TAG, "Page labels", false, !ro) { self.open_labels(); }
-                    if big(ui, ic::SCAN, "From scanner", false, !ro) { self.modal = Some(Modal::Scan(Box::new(ToolPage::new(tools::find("scan").unwrap())))); }
+                    if big(ui, ic::FILE_PLUS, "Insert File", false, !ro) { self.pick(Pick::InsertPdf); }
+                    if big(ui, ic::TAG, "Page Labels", false, !ro) { self.open_labels(); }
+                    if big(ui, ic::SCAN, "From Scanner", false, !ro) { self.modal = Some(Modal::Scan(Box::new(ToolPage::new(tools::find("scan").unwrap())))); }
                     ui.separator();
-                    for (g, n, t) in [(ic::SCISSORS, "Split", "split"), (ic::GRID_FOUR, "Per sheet", "nup"), (ic::FRAME_CORNERS, "Resize pages", "resize"), (ic::ARROWS_IN, "Compress", "compress")] { if big(ui, g, n, false, !ro) { if t == "resize" { self.open_resize(); } else { self.open_tool(t); } } }
+                    for (g, n, t) in [(ic::SCISSORS, "Split", "split"), (ic::GRID_FOUR, "Per Sheet", "nup"), (ic::FRAME_CORNERS, "Resize Pages", "resize"), (ic::ARROWS_IN, "Compress", "compress")] { if big(ui, g, n, false, !ro) { if t == "resize" { self.open_resize(); } else { self.open_tool(t); } } }
                 }
                 Tab::Protect => {
                     m(ui, &[(ic::CURSOR, "Select", Mode::Select), (ic::DETECTIVE, "Redact", Mode::Redact)]);
@@ -1728,18 +1728,18 @@ impl App {
                     if big(ui, ic::PERSON_ARMS_SPREAD, "Accessibility", false, !ro) { self.open_access(); }
                 }
                 Tab::View => {
-                    if big(ui, ic::ARROWS_OUT_LINE_HORIZONTAL, "Fit width", fit == Fit::Width, true) { self.doc().unwrap().fit = Fit::Width; }
-                    if big(ui, ic::FRAME_CORNERS, "Fit page", fit == Fit::Page, true) { let d = self.doc().unwrap(); d.fit = Fit::Page; let p = d.page; d.go(p); }
+                    if big(ui, ic::ARROWS_OUT_LINE_HORIZONTAL, "Fit Width", fit == Fit::Width, true) { self.doc().unwrap().fit = Fit::Width; }
+                    if big(ui, ic::FRAME_CORNERS, "Fit Page", fit == Fit::Page, true) { let d = self.doc().unwrap(); d.fit = Fit::Page; let p = d.page; d.go(p); }
                     let on = self.split.is_some();
-                    if big(ui, ic::COLUMNS, "Side by side", on, true) { self.toggle_split(None); }
-                    if big(ui, ic::BOOK_OPEN, "Two pages", two, true) { let d = self.doc().unwrap(); d.two_up = !two; let p = d.page; d.go(p); }
+                    if big(ui, ic::COLUMNS, "Side by Side", on, true) { self.toggle_split(None); }
+                    if big(ui, ic::BOOK_OPEN, "Two Pages", two, true) { let d = self.doc().unwrap(); d.two_up = !two; let p = d.page; d.go(p); }
                     ui.separator();
                     if big(ui, ic::PALETTE, "Sepia", paper == Paper::Sepia, true) { self.doc().unwrap().set_paper(if paper == Paper::Sepia { Paper::White } else { Paper::Sepia }); }
                     if big(ui, ic::MOON, "Night", paper == Paper::Night, true) { self.doc().unwrap().set_paper(if paper == Paper::Night { Paper::White } else { Paper::Night }); }
                     if big(ui, ic::MONITOR_PLAY, "Present", false, true) { self.present(true); }
                     ui.separator();
                     if big(ui, ic::BOOKMARK_SIMPLE, "Bookmarks", side == Side::Outline, true) { let d = self.doc().unwrap(); d.side = if side == Side::Outline { Side::None } else { Side::Outline }; }
-                    if big(ui, if self.voice.is_some() { ic::STOP } else { ic::SPEAKER_HIGH }, if self.voice.is_some() { "Stop" } else { "Read aloud" }, self.voice.is_some(), true) { self.read_aloud(); }
+                    if big(ui, if self.voice.is_some() { ic::STOP } else { ic::SPEAKER_HIGH }, if self.voice.is_some() { "Stop" } else { "Read Aloud" }, self.voice.is_some(), true) { self.read_aloud(); }
                     m(ui, &[(ic::CAMERA, "Snapshot", Mode::Snapshot)]);
                     if big(ui, ic::STACK, "Layers", false, !ro) { self.open_layers(); }
                 }
@@ -1772,11 +1772,11 @@ impl App {
                 if b(ui, ic::ARROW_COUNTER_CLOCKWISE, "Left") { msg = Some(d.op(None, |p| p.rotate(&t, -1))); }
                 if b(ui, ic::ARROW_CLOCKWISE, "Right") { msg = Some(d.op(None, |p| p.rotate(&t, 1))); }
                 if b(ui, ic::TRASH, "Delete") { msg = Some(d.delete_pages(&t)); }
-                if b(ui, ic::EXPORT, "Save as new PDF") { want = Some(Pick::Extract(d.id)); }
+                if b(ui, ic::EXPORT, "Save as New PDF") { want = Some(Pick::Extract(d.id)); }
                 if b(ui, ic::COPY, "Copy") { acts.push(Act::Pages(PageJob::Copy)); }
                 if d.pasteable > 0 && b(ui, ic::CLIPBOARD, "Paste") { acts.push(Act::Pages(PageJob::Paste(t[n - 1] + 1))); }
-                if b(ui, ic::PLUS, "Blank page") { let s = d.sizes[t[n - 1]]; let at = t[n - 1] + 1; msg = Some(d.pages_op(|p| p.insert_blank(at, s.0, s.1))); }
-                if b(ui, ic::FILE_PLUS, "Insert file") { want = Some(Pick::InsertPdf); }
+                if b(ui, ic::PLUS, "Blank Page") { let s = d.sizes[t[n - 1]]; let at = t[n - 1] + 1; msg = Some(d.pages_op(|p| p.insert_blank(at, s.0, s.1))); }
+                if b(ui, ic::FILE_PLUS, "Insert File") { want = Some(Pick::InsertPdf); }
                 hint(ui, &format!("{n} selected. Drag to reorder, or onto another PDF’s tab to copy there."));
                 return;
             }
@@ -1795,7 +1795,7 @@ impl App {
                         if ui.selectable_label(t.align == Some(a), g).on_hover_text(tip).clicked() { t.align = if t.align == Some(a) { None } else { Some(a) }; }
                     }
                     ui.add(egui::DragValue::new(&mut t.spacing).range(0.6..=4.0).speed(0.02).max_decimals(2).prefix("Spacing ×")).on_hover_text("Line spacing compared with now");
-                    ui.checkbox(&mut d.push_down, "Move text below").on_hover_text("When a paragraph gets longer, push down what is under it");
+                    ui.checkbox(&mut d.push_down, "Move Text Below").on_hover_text("When a paragraph gets longer, push down what is under it");
                 }
                 // Turn each line into a list item, or back.
                 for (g, num, tip) in [(ic::LIST_BULLETS, false, "Bullets"), (ic::LIST_NUMBERS, true, "Numbers")] {
@@ -1811,7 +1811,7 @@ impl App {
                 return;
             }
             if d.sel.is_some() {
-                let what = match d.sel.as_ref().unwrap() { Sel::Shape(..) => "Shape selected", Sel::Item(_, i) if i.kind == ItemKind::Image => "Picture selected", Sel::Item(..) => "Text selected", Sel::Annot(_, a) if a.subtype == AN_WIDGET => "Field selected", Sel::Annot(..) => "Markup selected" };
+                let what = match d.sel.as_ref().unwrap() { Sel::Shape(..) => "Shape Selected", Sel::Item(_, i) if i.kind == ItemKind::Image => "Picture Selected", Sel::Item(..) => "Text Selected", Sel::Annot(_, a) if a.subtype == AN_WIDGET => "Field Selected", Sel::Annot(..) => "Markup Selected" };
                 ui.label(what);
                 if matches!(d.sel, Some(Sel::Shape(..))) {
                     for c in [[0xC6, 0x28, 0x28], [0x1E, 0x55, 0xB3], [0x2E, 0x7D, 0x32], [0xE0, 0x7B, 0x00], [0x11, 0x11, 0x11], [0xFF, 0xFF, 0xFF]] {
@@ -1820,13 +1820,13 @@ impl App {
                         if resp.clicked() { msg = d.paint_selected(c, None); }
                     }
                     ui.color_edit_button_srgb(&mut self.pens.ink);
-                    if ui.button("Use color").clicked() { msg = d.paint_selected(self.pens.ink, None); }
+                    if ui.button("Use Color").clicked() { msg = d.paint_selected(self.pens.ink, None); }
                     ui.add(egui::DragValue::new(&mut self.pens.width).range(0.25..=30.0).speed(0.1).suffix(" pt"));
-                    if ui.button("Use color and thickness").clicked() { msg = d.paint_selected(self.pens.ink, Some(self.pens.width)); }
+                    if ui.button("Use Color and Thickness").clicked() { msg = d.paint_selected(self.pens.ink, Some(self.pens.width)); }
                 }
                 if let Some(Sel::Item(p, i)) = d.sel.clone().filter(|s| matches!(s, Sel::Item(_, i) if i.kind == ItemKind::Image)) {
-                    if ui.button(ic::ARROW_COUNTER_CLOCKWISE).on_hover_text("Turn left").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, -1)); }
-                    if ui.button(ic::ARROW_CLOCKWISE).on_hover_text("Turn right").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, 1)); }
+                    if ui.button(ic::ARROW_COUNTER_CLOCKWISE).on_hover_text("Turn Left").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, -1)); }
+                    if ui.button(ic::ARROW_CLOCKWISE).on_hover_text("Turn Right").clicked() { msg = d.change_picture(|x, p, i| x.turn_item(p, i, 1)); }
                     if ui.button(format!("{}  Crop", ic::CROP)).clicked() { d.pic = Some((p, i)); d.sel = None; new_mode = Some(Mode::PicCrop); }
                     if ui.button(format!("{}  Replace", ic::IMAGE)).clicked() { want = Some(Pick::ReplacePicture); }
                 }
@@ -1852,12 +1852,12 @@ impl App {
                 Mode::Select => hint(ui, "Select text to copy, fill in form fields, or click a mark-up to move it. Double-click a note to read it."),
                 Mode::Edit => {
                     if ui.selectable_label(self.pens.paragraphs, "Paragraphs").clicked() { self.pens.paragraphs = true; }
-                    if ui.selectable_label(!self.pens.paragraphs, "Single lines").clicked() { self.pens.paragraphs = false; }
+                    if ui.selectable_label(!self.pens.paragraphs, "Single Lines").clicked() { self.pens.paragraphs = false; }
                     hint(ui, "Click text to change it. Drag text or pictures to move them.");
                 }
                 Mode::Link => hint(ui, "Drag a box over what should be clickable."),
                 Mode::Shapes => hint(ui, "Click a line or shape to select it. Drag to move, pull a corner to resize."),
-                Mode::Certify => hint(ui, "Drag a box where your digital signature should go, or click a “Sign here” field in Fill in mode."),
+                Mode::Certify => hint(ui, "Drag a box where your digital signature should go, or click a “Sign here” field in Fill In mode."),
                 Mode::TextBox => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Click the page, or drag out a box."); }
                 Mode::Callout => { swatches(ui, &mut self.pens.ink, &INK); hint(ui, "Drag from the thing you mean to where the words should go."); }
                 Mode::PicCrop => hint(ui, "Drag a box around the part of the picture to keep. The rest is removed from the file."),
@@ -1872,10 +1872,10 @@ impl App {
                 }
                 Mode::Snapshot => hint(ui, "Drag a box to copy that part as a picture."),
                 Mode::Field(Field::Radio) => hint(ui, "Drag a small box for each choice. Choices with the same group name belong together."),
-                Mode::Field(_) => hint(ui, "Drag a box where the field should go. Click a field to move or delete it. Choose Fill in to try it."),
+                Mode::Field(_) => hint(ui, "Drag a box where the field should go. Click a field to move or delete it. Choose Fill In to try it."),
                 Mode::AddText => { text_style(ui, &mut self.pens.text); hint(ui, "Click the page where the text should start."); }
-                Mode::Image => { if ui.button("Choose picture").clicked() { want = Some(Pick::Image); } hint(ui, "Click the page to place it."); }
-                Mode::Sign => { if ui.button("New signature").clicked() { sign = true; } hint(ui, "Click the page to place your signature. This adds a picture of it, not a certificate."); }
+                Mode::Image => { if ui.button("Choose Picture").clicked() { want = Some(Pick::Image); } hint(ui, "Click the page to place it."); }
+                Mode::Sign => { if ui.button("New Signature").clicked() { sign = true; } hint(ui, "Click the page to place your signature. This adds a picture of it, not a certificate."); }
                 Mode::Highlight | Mode::Underline | Mode::Strike => {
                     for (g, m) in [(ic::HIGHLIGHTER, Mode::Highlight), (ic::TEXT_UNDERLINE, Mode::Underline), (ic::TEXT_STRIKETHROUGH, Mode::Strike)] { if ui.selectable_label(mode == m, g).clicked() { new_mode = Some(m); } }
                     if mode == Mode::Highlight { swatches(ui, &mut self.pens.light, &LIGHT) } else { swatches(ui, &mut self.pens.ink, &INK) }
@@ -1895,7 +1895,7 @@ impl App {
                 }
                 Mode::Note => hint(ui, "Click the page where the note should go."),
                 Mode::Stamp => {
-                    if self.pens.stamp_pic.is_some() { ui.label("Picture stamp"); }
+                    if self.pens.stamp_pic.is_some() { ui.label("Picture Stamp"); }
                     for s in ["APPROVED", "REJECTED", "DRAFT", "PAID", "RECEIVED", "COPY"] { if ui.selectable_label(self.pens.stamp == s && self.pens.stamp_pic.is_none(), s).clicked() { self.pens.stamp = s.into(); self.pens.stamp_pic = None; } }
                     let mut rm = None;
                     for (n, s) in self.cfg.stamps.iter().enumerate() {
@@ -1905,17 +1905,17 @@ impl App {
                         r.context_menu(|ui| if ui.button("Delete").clicked() { rm = Some(n); ui.close_menu(); });
                     }
                     if let Some(n) = rm { if let Some(p) = self.cfg.stamps.remove(n).picture { let _ = std::fs::remove_file(cfg_dir().join(p)); } self.cfg.save(); }
-                    if ui.button(format!("{}  New stamp", ic::PLUS)).clicked() { reply = Some(Modal::Stamp { text: "REVIEWED\n{name} {date} {time}".into(), color: self.pens.ink }); }
+                    if ui.button(format!("{}  New Stamp", ic::PLUS)).clicked() { reply = Some(Modal::Stamp { text: "REVIEWED\n{name} {date} {time}".into(), color: self.pens.ink }); }
                     swatches(ui, &mut self.pens.ink, &INK);
                 }
                 Mode::Redact => {
                     let n: usize = d.redactions.values().map(|r| r.len()).sum();
                     if ui.add_enabled(n > 0, theme::primary(format!("Apply {n} redaction{}", if n == 1 { "" } else { "s" }))).clicked() { redact = true; }
-                    if ui.button("Find private info").on_hover_text("Marks emails, phone numbers, Social Security numbers and card numbers").clicked() {
+                    if ui.button("Find Private Info").on_hover_text("Marks emails, phone numbers, Social Security numbers and card numbers").clicked() {
                         let k = d.redact_private();
                         self.toasts.push(Toast { text: if k == 0 { "Nothing found. Scanned pages need OCR first.".into() } else { format!("Marked {k}. Check every page yourself: automatic search can miss things.") }, bad: false, until: ui.input(|i| i.time) + 8. });
                     }
-                    if ui.add_enabled(n > 0, egui::Button::new("Clear marks")).clicked() { d.redactions.clear(); }
+                    if ui.add_enabled(n > 0, egui::Button::new("Clear Marks")).clicked() { d.redactions.clear(); }
                     hint(ui, "Drag a box over anything to remove. It is taken out of the file, not just covered.");
                 }
                 _ => {}
@@ -1948,8 +1948,8 @@ impl App {
             ui.label(format!("of {n}"));
             if d.password.is_some() { ui.label(RichText::new(ic::LOCK)).on_hover_text("Password protected. Saving keeps the password."); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.selectable_label(d.fit == Fit::Page, ic::FRAME_CORNERS).on_hover_text("Fit page").clicked() { d.fit = Fit::Page; let p = d.page; d.go(p); }
-                if ui.selectable_label(d.fit == Fit::Width, ic::ARROWS_OUT_LINE_HORIZONTAL).on_hover_text("Fit width").clicked() { d.fit = Fit::Width; }
+                if ui.selectable_label(d.fit == Fit::Page, ic::FRAME_CORNERS).on_hover_text("Fit Page").clicked() { d.fit = Fit::Page; let p = d.page; d.go(p); }
+                if ui.selectable_label(d.fit == Fit::Width, ic::ARROWS_OUT_LINE_HORIZONTAL).on_hover_text("Fit Width").clicked() { d.fit = Fit::Width; }
                 if ui.button(ic::MAGNIFYING_GLASS_PLUS).clicked() { d.set_zoom(d.zoom * 1.2, t); }
                 ui.label(format!("{:.0}%", d.zoom * 100.));
                 if ui.button(ic::MAGNIFYING_GLASS_MINUS).clicked() { d.set_zoom(d.zoom / 1.2, t); }
@@ -1975,9 +1975,9 @@ impl App {
             if !d.read_only {
                 ui.separator();
                 ui.add(egui::TextEdit::singleline(&mut d.search.with).hint_text("Replace with").desired_width(180.).margin(vec2(8., 6.)));
-                all = ui.add_enabled(n > 0 && !d.searching(), egui::Button::new("Replace all")).clicked();
-                ui.checkbox(&mut case, "Match case");
-                mark = ui.add_enabled(n > 0 && !d.searching(), egui::Button::new("Mark to redact")).clicked();
+                all = ui.add_enabled(n > 0 && !d.searching(), egui::Button::new("Replace All")).clicked();
+                ui.checkbox(&mut case, "Match Case");
+                mark = ui.add_enabled(n > 0 && !d.searching(), egui::Button::new("Mark to Redact")).clicked();
             }
         });
         if all || mark {
@@ -2013,7 +2013,7 @@ impl App {
             ui.set_width(match &m { Modal::Sign { .. } => 520., #[cfg(not(windows))] Modal::Print(_) => 590., _ => 400. });
             match &mut m {
                 Modal::Password { path, buf, wrong, lost } => {
-                    ui.heading("Password needed");
+                    ui.heading("Password Needed");
                     ui.label(format!("{} is locked.", path.file_name().unwrap_or_default().to_string_lossy()));
                     let r = ui.add(egui::TextEdit::singleline(buf).password(true).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
@@ -2026,7 +2026,7 @@ impl App {
                 }
                 Modal::Resize(z) => {
                     ui.set_width(720.);
-                    ui.heading("Resize pages");
+                    ui.heading("Resize Pages");
                     let n = self.doc().map_or(1, |d| d.sizes.len());
                     let u = ["in", "mm", "pt"][z.unit];
                     let per = [72., 72. / 25.4, 1.][z.unit];
@@ -2050,7 +2050,7 @@ impl App {
                             ui.set_width(390.);
                             ui.label(RichText::new("Size").font(theme::semibold(14.)));
                             ui.horizontal(|ui| {
-                                ui.radio_value(&mut z.custom, false, "Fixed size");
+                                ui.radio_value(&mut z.custom, false, "Fixed Size");
                                 egui::ComboBox::from_id_salt("paper").selected_text(tools::PAPER[z.paper].1).width(230.).height(400.).show_ui(ui, |ui| for (k, p) in tools::PAPER.iter().enumerate() { if ui.selectable_value(&mut z.paper, k, p.1).clicked() { z.custom = false; } });
                             });
                             ui.horizontal(|ui| {
@@ -2064,24 +2064,24 @@ impl App {
                             });
                             ui.add_enabled_ui(!z.custom, |ui| ui.horizontal(|ui| {
                                 ui.label("Orientation");
-                                for (k, t) in [(0, "As each page is"), (1, "Portrait"), (2, "Landscape")] { ui.radio_value(&mut z.way, k, t); }
+                                for (k, t) in [(0, "As Each Page Is"), (1, "Portrait"), (2, "Landscape")] { ui.radio_value(&mut z.way, k, t); }
                             }));
                             ui.horizontal(|ui| {
                                 ui.label("Contents");
-                                ui.radio_value(&mut z.keep, false, "Scale to fit");
-                                ui.radio_value(&mut z.keep, true, "Keep their size").on_hover_text("On smaller paper, the edges are cut off");
+                                ui.radio_value(&mut z.keep, false, "Scale to Fit");
+                                ui.radio_value(&mut z.keep, true, "Keep Their Size").on_hover_text("On smaller paper, the edges are cut off");
                             });
                             ui.add_space(8.);
                             ui.label(RichText::new("Pages").font(theme::semibold(14.)));
-                            ui.radio_value(&mut z.which, 0, "All pages");
+                            ui.radio_value(&mut z.which, 0, "All Pages");
                             ui.radio_value(&mut z.which, 1, format!("Current page (page {})", z.here + 1));
                             ui.horizontal(|ui| {
-                                ui.radio_value(&mut z.which, 2, "These pages");
+                                ui.radio_value(&mut z.which, 2, "These Pages");
                                 if ui.add(egui::TextEdit::singleline(&mut z.list).hint_text("1, 8, 9-12").desired_width(190.).margin(vec2(8., 6.))).gained_focus() { z.which = 2; }
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Subset");
-                                let names = ["All pages", "Odd pages only", "Even pages only"];
+                                let names = ["All Pages", "Odd Pages Only", "Even Pages Only"];
                                 egui::ComboBox::from_id_salt("half").selected_text(names[z.half]).width(170.).show_ui(ui, |ui| for (k, t) in names.iter().enumerate() { ui.selectable_value(&mut z.half, k, *t); });
                             });
                             list = z.pages(n);
@@ -2129,7 +2129,7 @@ impl App {
                     ui.label(format!("{t} has changes that aren’t saved."));
                     ui.horizontal(|ui| {
                         if ui.add(theme::primary("Save")).clicked() { keep = false; self.after_save = Some(*id); self.save(*id, false); }
-                        if ui.button("Don’t save").clicked() { keep = false; self.drop_doc(*id); }
+                        if ui.button("Don’t Save").clicked() { keep = false; self.drop_doc(*id); }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
@@ -2138,19 +2138,19 @@ impl App {
                     ui.heading("Quit without saving?");
                     ui.label(format!("Not saved: {}", v.join(", ")));
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Go back")).clicked() { keep = false; }
-                        if ui.button("Quit anyway").clicked() { keep = false; self.note_places(true); self.leaving = true; self.docs.clear(); self.active = None; self.recovery.sync(&[], 0.); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                        if ui.add(theme::primary("Go Back")).clicked() { keep = false; }
+                        if ui.button("Quit Anyway").clicked() { keep = false; self.note_places(true); self.leaving = true; self.docs.clear(); self.active = None; self.recovery.sync(&[], 0.); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     });
                 }
                 Modal::Redact { id, save_as } => {
-                    ui.heading("Redactions aren’t applied yet");
+                    ui.heading("Redactions Aren’t Applied Yet");
                     ui.label("The marked areas are still readable in the file until you apply them.");
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Apply and save")).clicked() {
+                        if ui.add(theme::primary("Apply and Save")).clicked() {
                             keep = false;
                             if let Some(r) = self.by_id(*id).map(|d| d.apply_redactions()) { if self.check(r).is_some() { self.save(*id, *save_as); } }
                         }
-                        if ui.button("Save without redacting").clicked() { keep = false; if let Some(d) = self.by_id(*id) { d.redactions.clear(); } self.save(*id, *save_as); }
+                        if ui.button("Save Without Redacting").clicked() { keep = false; if let Some(d) = self.by_id(*id) { d.redactions.clear(); } self.save(*id, *save_as); }
                         if ui.button("Cancel").clicked() { keep = false; self.after_save = None; }
                     });
                 }
@@ -2159,7 +2159,7 @@ impl App {
                     let r = ui.add(egui::TextEdit::multiline(text).desired_rows(5).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Save note")).clicked() {
+                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Save Note")).clicked() {
                             keep = false;
                             let c = self.pens.light;
                             let (p, i, a, t) = (*page, *index, *at, text.clone());
@@ -2171,11 +2171,11 @@ impl App {
                     });
                 }
                 Modal::Sign { tab: t, strokes, name, photo, blue } => {
-                    ui.heading("Your signature");
+                    ui.heading("Your Signature");
                     ui.horizontal(|ui| {
                         ui.selectable_value(t, SignTab::Draw, "Draw");
                         ui.selectable_value(t, SignTab::Type, "Type");
-                        ui.selectable_value(t, SignTab::Photo, "Use a photo");
+                        ui.selectable_value(t, SignTab::Photo, "Use a Photo");
                         if *t != SignTab::Photo { ui.separator(); ui.selectable_value(blue, true, "Blue"); ui.selectable_value(blue, false, "Black"); }
                     });
                     let ink: Rgb = if *blue { [0x14, 0x2F, 0x8C] } else { [0x11, 0x11, 0x11] };
@@ -2192,7 +2192,7 @@ impl App {
                             ready = strokes.iter().any(|s| s.len() > 1);
                         }
                         SignTab::Type => {
-                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, if name.is_empty() { "Your name" } else { name.as_str() }, egui::FontId::new(54., egui::FontFamily::Name("script".into())), if name.is_empty() { Color32::from_gray(200) } else { c });
+                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, if name.is_empty() { "Your Name" } else { name.as_str() }, egui::FontId::new(54., egui::FontFamily::Name("script".into())), if name.is_empty() { Color32::from_gray(200) } else { c });
                             ui.add(egui::TextEdit::singleline(name).hint_text("Type your name").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                             ready = !name.trim().is_empty();
                         }
@@ -2203,11 +2203,11 @@ impl App {
                                 ui.painter().image(p.tex.id(), egui::Rect::from_center_size(r.center(), s * z), egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
                                 ready = true;
                             }
-                            if ui.button("Choose picture of your signature").clicked() { self.pick(Pick::SignImage); }
+                            if ui.button("Choose Picture of Your Signature").clicked() { self.pick(Pick::SignImage); }
                         }
                     }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(ready, theme::primary("Use signature")).clicked() {
+                        if ui.add_enabled(ready, theme::primary("Use Signature")).clicked() {
                             keep = false;
                             let img = match t { SignTab::Draw => sign::from_strokes(strokes, 520, 180, ink), SignTab::Type => sign::from_text(name.trim(), ink), SignTab::Photo => photo.as_ref().unwrap().img.clone() };
                             let _ = std::fs::create_dir_all(cfg_dir());
@@ -2237,14 +2237,14 @@ impl App {
                                 let cur = c.values.iter().find(|v| v.0 == c.now).map(|v| v.1.clone()).unwrap_or_default();
                                 egui::ComboBox::from_label(c.label).selected_text(short(&cur, 32)).width(200.).show_ui(ui, |ui| for (v, t) in &c.values { ui.selectable_value(&mut c.now, v.clone(), t); });
                             }
-                            ui.horizontal(|ui| { ui.radio_value(&mut b.fit, true, "Fit to paper"); ui.radio_value(&mut b.fit, false, "Actual size"); });
+                            ui.horizontal(|ui| { ui.radio_value(&mut b.fit, true, "Fit to Paper"); ui.radio_value(&mut b.fit, false, "Actual Size"); });
                         });
                         ui.vertical(|ui| {
                             let Ok(list) = &list else { return };
                             b.at = b.at.min(list.len().saturating_sub(1));
                             let Some(p) = list.get(b.at).copied() else { return };
                             let get = |l: &str| b.choices.iter().find(|c| c.label == l);
-                            let gray = get("Color").is_some_and(|c| c.values.iter().any(|v| v.0 == c.now && v.1 == "Black and white"));
+                            let gray = get("Color").is_some_and(|c| c.values.iter().any(|v| v.0 == c.now && v.1 == "Black and White"));
                             let key = format!("{p}{gray}");
                             let size = self.doc().map(|d| d.sizes[p]).unwrap_or((612., 792.));
                             if b.look.as_ref().is_none_or(|l| l.0 != key) {
@@ -2303,7 +2303,7 @@ impl App {
                     if let Some(g) = go { keep = false; run = Some(g); }
                 }
                 Modal::Review { doc, version, words, doubt, at, look } => {
-                    ui.heading("Check the text");
+                    ui.heading("Check the Text");
                     let same = self.active == Some(*doc) && self.doc().is_some_and(|d| d.version() == *version);
                     if doubt.is_empty() { ui.label(format!("All {} words look right.", words.len())); } else {
                         let k = doubt[*at];
@@ -2336,7 +2336,7 @@ impl App {
                     }
                     if !same { ui.label(RichText::new("The PDF was changed meanwhile. Close this and start again.").color(theme::GROUP[0])); }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(same, theme::primary("Add the text")).clicked() {
+                        if ui.add_enabled(same, theme::primary("Add the Text")).clicked() {
                             keep = false;
                             let r = self.doc().map(|d| d.op(None, |p| p.add_words(words)));
                             if r.and_then(|r| self.check(r)).is_some() { self.say("The scan is searchable now. Ctrl+Z undoes it."); }
@@ -2354,36 +2354,36 @@ impl App {
                     ui.label(RichText::new("Changes the open PDF. Ctrl+Z undoes it, and your file changes only when you save.").color(theme::muted(ui)));
                     ui.horizontal(|ui| {
                         if ui.add_enabled(gone.is_none(), theme::primary("Apply")).clicked() { keep = false; self.run_here(t); }
-                        if t.tool.id == "ocr" && ui.add_enabled(gone.is_none(), egui::Button::new("Check doubtful words first")).clicked() { keep = false; self.read_words(t.opts.get("lang").cloned().unwrap_or_default()); }
+                        if t.tool.id == "ocr" && ui.add_enabled(gone.is_none(), egui::Button::new("Check Doubtful Words First")).clicked() { keep = false; self.read_words(t.opts.get("lang").cloned().unwrap_or_default()); }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
                 Modal::Lock { new, again: twice } => {
                     let has = self.doc().is_some_and(|d| d.password.is_some());
-                    ui.heading(if has { "Change the password" } else { "Add a password" });
+                    ui.heading(if has { "Change the Password" } else { "Add a Password" });
                     ui.label(RichText::new("Needed to open the PDF from the next save on. There is no way to recover a forgotten password.").color(theme::muted(ui)));
-                    let r = ui.add(egui::TextEdit::singleline(new).password(true).hint_text("New password").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    let r = ui.add(egui::TextEdit::singleline(new).password(true).hint_text("New Password").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
-                    ui.add(egui::TextEdit::singleline(twice).password(true).hint_text("Type it again").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
+                    ui.add(egui::TextEdit::singleline(twice).password(true).hint_text("Type It Again").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     let same = new == twice;
                     if !twice.is_empty() && !same { ui.label(RichText::new("They don’t match.").color(theme::GROUP[0])); }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(same && !new.is_empty(), theme::primary("Set password")).clicked() { keep = false; let p = new.clone(); if let Some(d) = self.doc() { d.password = Some(p); d.dirty = true; } self.say("Save to lock the file with the new password."); }
-                        if has && ui.button("Remove password").clicked() { keep = false; if let Some(d) = self.doc() { d.password = None; d.dirty = true; } self.say("Save to remove the password."); }
+                        if ui.add_enabled(same && !new.is_empty(), theme::primary("Set Password")).clicked() { keep = false; let p = new.clone(); if let Some(d) = self.doc() { d.password = Some(p); d.dirty = true; } self.say("Save to lock the file with the new password."); }
+                        if has && ui.button("Remove Password").clicked() { keep = false; if let Some(d) = self.doc() { d.password = None; d.dirty = true; } self.say("Save to remove the password."); }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Limit what others can do…").clicked() { keep = false; more = true; }
-                        if ui.button("Lock to people…").clicked() { keep = false; people = true; }
+                        if ui.button("Limit What Others Can Do…").clicked() { keep = false; more = true; }
+                        if ui.button("Lock to People…").clicked() { keep = false; people = true; }
                     });
                 }
                 Modal::People { list, password } => {
-                    ui.heading("Lock to certain people");
+                    ui.heading("Lock to Certain People");
                     ui.label(RichText::new("Only the people listed can open the copy, using their digital ID. Ask each for their certificate file, and add your own if you want to open it too.").color(theme::muted(ui)));
                     let mut rm = None;
                     for (n, p) in list.iter().enumerate() { ui.horizontal(|ui| { ui.label(format!("{}  {}", ic::USER, p.0)); if ui.add(egui::Button::new(ic::X).frame(false)).clicked() { rm = Some(n); } }); }
                     if let Some(n) = rm { list.remove(n); }
-                    if ui.button(format!("{}  Add certificates", ic::PLUS)).clicked() { self.pick(Pick::People); }
+                    if ui.button(format!("{}  Add Certificates", ic::PLUS)).clicked() { self.pick(Pick::People); }
                     ui.separator();
                     let f = self.cfg.cert_id.clone();
                     ui.horizontal(|ui| {
@@ -2392,7 +2392,7 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         let ready = !f.is_empty() && !password.is_empty();
-                        let (add, save) = (ui.add_enabled(ready, egui::Button::new("Add me")).clicked(), ui.add_enabled(ready, egui::Button::new("Save my certificate to share")).clicked());
+                        let (add, save) = (ui.add_enabled(ready, egui::Button::new("Add Me")).clicked(), ui.add_enabled(ready, egui::Button::new("Save My Certificate to Share")).clicked());
                         if add || save {
                             let r = std::fs::read(&f).map_err(anyhow::Error::from).and_then(|d| crate::cert::public_part(&d, password));
                             if let Some(p) = self.check(r) { if save { self.pick(Pick::SavePublic(p.1)); } else if list.iter().all(|l| l.1 != p.1) { list.push(p); } }
@@ -2400,7 +2400,7 @@ impl App {
                     });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!list.is_empty(), theme::primary("Save locked copy")).clicked() {
+                        if ui.add_enabled(!list.is_empty(), theme::primary("Save Locked Copy")).clicked() {
                             let to: Vec<Vec<u8>> = list.iter().map(|p| p.1.clone()).collect();
                             let r = self.doc().map(|d| { d.settle(); if d.purges() { anyhow::bail!("Save first, so that deleted pages are really gone.") } crate::cert::lock_to(d.data(), &to) });
                             if let Some(v) = r.and_then(|r| self.check(r)) { keep = false; self.signed_bytes = v; self.pick(Pick::SaveLocked); }
@@ -2409,7 +2409,7 @@ impl App {
                     });
                 }
                 Modal::UseId { path, password } => {
-                    ui.heading("Locked to certain people");
+                    ui.heading("Locked to Certain People");
                     ui.label(format!("{} opens with a digital ID.", path.file_name().unwrap_or_default().to_string_lossy()));
                     let f = self.cfg.cert_id.clone();
                     if ui.button(format!("{}  {}", ic::FOLDER_OPEN, if f.is_empty() { "Choose your digital ID".to_string() } else { short(&Path::new(&f).file_name().unwrap_or_default().to_string_lossy(), 34) })).clicked() { self.pick(Pick::CertId); }
@@ -2432,7 +2432,7 @@ impl App {
                     });
                 }
                 Modal::Certify { spot, password, reason, place } => {
-                    ui.heading("Sign with a digital ID");
+                    ui.heading("Sign with a Digital ID");
                     let f = self.cfg.cert_id.clone();
                     ui.horizontal(|ui| {
                         if ui.button(format!("{}  {}", ic::FOLDER_OPEN, if f.is_empty() { "Choose your digital ID".to_string() } else { short(&Path::new(&f).file_name().unwrap_or_default().to_string_lossy(), 34) })).clicked() { self.pick(Pick::CertId); }
@@ -2444,7 +2444,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(reason).hint_text("Reason (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     ui.add(egui::TextEdit::singleline(place).hint_text("Location (optional)").desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!f.is_empty(), theme::primary("Sign and save as")).clicked() || (enter && !f.is_empty()) {
+                        if ui.add_enabled(!f.is_empty(), theme::primary("Sign and Save As")).clicked() || (enter && !f.is_empty()) {
                             let (s, p, r, l) = (spot.clone(), password.clone(), reason.clone(), place.clone());
                             let r = self.doc().map(|d| -> Result<Vec<u8>> { let id = std::fs::read(&f)?; Ok(crate::cert::sign(&d.bytes()?, &id, &p, &r, &l, s)?.0) });
                             if let Some(v) = r.and_then(|r| self.check(r)) { keep = false; self.signed_bytes = v; self.mode = Mode::Select; self.pick(Pick::SaveSigned); }
@@ -2453,22 +2453,22 @@ impl App {
                     });
                 }
                 Modal::Stamp { text, color } => {
-                    ui.heading("New stamp");
+                    ui.heading("New Stamp");
                     ui.label(RichText::new("The first line is large, the rest is small. {name}, {date} and {time} are filled in when you use it.").color(theme::muted(ui)));
                     ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     ui.horizontal(|ui| { ui.label("Color"); ui.color_edit_button_srgb(color); });
                     ui.horizontal(|ui| {
-                        ui.label("Your name");
+                        ui.label("Your Name");
                         if ui.add(egui::TextEdit::singleline(&mut self.cfg.author).desired_width(200.)).changed() { *crate::engine::AUTHOR.lock().unwrap() = self.cfg.author.clone(); self.cfg.save(); }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Save stamp")).clicked() {
+                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Save Stamp")).clicked() {
                             keep = false;
                             self.cfg.stamps.push(MyStamp { text: text.trim().into(), color: *color, picture: None });
                             self.cfg.save();
                             self.use_stamp(self.cfg.stamps.len() - 1);
                         }
-                        if ui.button(format!("{}  Use a picture", ic::IMAGE)).clicked() { self.pick(Pick::StampPicture); }
+                        if ui.button(format!("{}  Use a Picture", ic::IMAGE)).clicked() { self.pick(Pick::StampPicture); }
                         if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
@@ -2480,7 +2480,7 @@ impl App {
                         let r = this_app().map_err(Into::into).and_then(|a| crate::shell::menu(&a, has));
                         if self.check(r).is_some() { self.has_menu = Some(has); }
                     }
-                    if ui.checkbox(&mut back, "Bring back last session’s tabs").changed() { self.cfg.no_reopen = !back; self.cfg.save(); }
+                    if ui.checkbox(&mut back, "Bring Back Last Session’s Tabs").changed() { self.cfg.no_reopen = !back; self.cfg.save(); }
                     ui.separator();
                     ui.label(RichText::new("Shortcuts: click one, then press the new keys. Backspace clears it.").color(theme::muted(ui)));
                     if let Some(id) = *wait {
@@ -2506,16 +2506,16 @@ impl App {
                     }));
                     ui.horizontal(|ui| {
                         if ui.button("Close").clicked() { keep = false; }
-                        if ui.button("Reset shortcuts").clicked() { self.cfg.keys.clear(); self.cfg.save(); }
+                        if ui.button("Reset Shortcuts").clicked() { self.cfg.keys.clear(); self.cfg.save(); }
                     });
                 }
                 Modal::Link { page, rect, url, to, web } => {
-                    ui.heading("Add a link");
-                    ui.horizontal(|ui| { ui.selectable_value(web, true, "Web address"); ui.selectable_value(web, false, "Page in this PDF"); });
+                    ui.heading("Add a Link");
+                    ui.horizontal(|ui| { ui.selectable_value(web, true, "Web Address"); ui.selectable_value(web, false, "Page in This PDF"); });
                     let n = self.doc().map(|d| d.sizes.len()).unwrap_or(1);
                     if *web { ui.add(egui::TextEdit::singleline(url).hint_text("https://").desired_width(f32::INFINITY).margin(vec2(8., 8.))); } else { ui.add(egui::DragValue::new(to).range(1..=n)); }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!*web || !url.trim().is_empty(), theme::primary("Add link")).clicked() {
+                        if ui.add_enabled(!*web || !url.trim().is_empty(), theme::primary("Add Link")).clicked() {
                             keep = false;
                             let u = url.trim();
                             let u = if u.contains("://") || u.starts_with("mailto:") { u.to_string() } else if u.contains('@') { format!("mailto:{u}") } else { format!("https://{u}") };
@@ -2530,8 +2530,8 @@ impl App {
                     ui.heading("Crop to this box?");
                     ui.label("Cropping hides what’s outside, but it stays in the file. Use Redact to remove something for good.");
                     ui.horizontal(|ui| {
-                        let one = ui.add(theme::primary("This page")).clicked();
-                        let all = ui.button("All pages").clicked();
+                        let one = ui.add(theme::primary("This Page")).clicked();
+                        let all = ui.button("All Pages").clicked();
                         if one || all {
                             keep = false;
                             let (p, r) = (*page, *rect);
@@ -2542,7 +2542,7 @@ impl App {
                     });
                 }
                 Modal::Field { page, rect, kind, name, options, required, date, calc, of } => {
-                    ui.heading(if *kind == Field::Radio { "New choice" } else { "New field" });
+                    ui.heading(if *kind == Field::Radio { "New Choice" } else { "New Field" });
                     let radio = *kind == Field::Radio;
                     let r = ui.add(egui::TextEdit::singleline(name).hint_text(if radio { "Group name, e.g. Payment" } else { "Name (optional)" }).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
@@ -2554,7 +2554,7 @@ impl App {
                             egui::ComboBox::from_id_salt("calc").selected_text(SUMS[*calc].1).width(160.).show_ui(ui, |ui| for (n, s) in SUMS.iter().enumerate() { ui.selectable_value(calc, n, s.1); });
                         });
                         if *calc > 0 {
-                            ui.label(RichText::new("Of these fields:").color(theme::muted(ui)));
+                            ui.label(RichText::new("Of These Fields:").color(theme::muted(ui)));
                             egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| for (n, on) in of.iter_mut() { ui.checkbox(on, short(n, 44)); });
                         }
                     }
@@ -2564,7 +2564,7 @@ impl App {
                     let sum: Vec<String> = of.iter().filter(|o| o.1).map(|o| o.0.clone()).collect();
                     let ready = match kind { Field::Choice => !list.is_empty(), Field::Radio => !name.trim().is_empty(), _ => *calc == 0 || !sum.is_empty() };
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(ready, theme::primary(if radio { "Add choice" } else { "Add field" })).clicked() {
+                        if ui.add_enabled(ready, theme::primary(if radio { "Add Choice" } else { "Add Field" })).clicked() {
                             keep = false;
                             if radio { self.radio = name.trim().into(); }
                             let (p, r, k, n) = (*page, *rect, *kind, name.clone());
@@ -2575,7 +2575,7 @@ impl App {
                     });
                 }
                 Modal::Words { page, index, b } => {
-                    ui.heading(if b.tip.is_some() { "Callout" } else { "Text box" });
+                    ui.heading(if b.tip.is_some() { "Callout" } else { "Text Box" });
                     let r = ui.add(egui::TextEdit::multiline(&mut b.text).desired_rows(4).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
                     ui.horizontal(|ui| {
@@ -2600,7 +2600,7 @@ impl App {
                     let r = ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Add reply")).clicked() {
+                        if ui.add_enabled(!text.trim().is_empty(), theme::primary("Add Reply")).clicked() {
                             keep = false;
                             let (p, i, t) = (*page, *index, text.trim().to_string());
                             let r = self.doc().map(|d| { d.side = Side::Comments; d.op(Some(p), |x| x.add_reply(p, i, &t)) });
@@ -2610,7 +2610,7 @@ impl App {
                     });
                 }
                 Modal::Signs(list, note) => {
-                    ui.heading("Digital signatures");
+                    ui.heading("Digital Signatures");
                     egui::ScrollArea::vertical().max_height(380.).show(ui, |ui| for s in list.iter() {
                         let (head, more) = s.explain();
                         use crate::cert::Verdict::*;
@@ -2620,7 +2620,7 @@ impl App {
                             let known = !s.print.is_empty() && self.cfg.trusted.contains(&s.print);
                             ui.vertical(|ui| {
                                 if known { ui.label(RichText::new("You trust this signer’s certificate.").color(theme::GROUP[1])); }
-                                if !s.print.is_empty() && s.verdict == Good && !s.vouched && ui.button(if known { "Stop trusting" } else { "Trust this signer" }).on_hover_text("Do this only if you know this certificate is really theirs").clicked() {
+                                if !s.print.is_empty() && s.verdict == Good && !s.vouched && ui.button(if known { "Stop Trusting" } else { "Trust This Signer" }).on_hover_text("Do this only if you know this certificate is really theirs").clicked() {
                                     if known { self.cfg.trusted.retain(|t| *t != s.print); } else { self.cfg.trusted.push(s.print.clone()); }
                                     self.cfg.save();
                                 }
@@ -2632,7 +2632,7 @@ impl App {
                     if ui.button("Close").clicked() { keep = false; }
                 }
                 Modal::Scan(t) => {
-                    ui.heading("Insert from scanner");
+                    ui.heading("Insert from Scanner");
                     if let Some(m) = tools::missing("scan") { ui.add(egui::Label::new(m).selectable(true).wrap()); } else if cfg!(windows) { ui.label("Windows will show its scanning window."); } else {
                         t.options(ui, true, &mut None, |_, _, _| {});
                     }
@@ -2648,7 +2648,7 @@ impl App {
                     });
                 }
                 Modal::Spell { list, at, ideas, fix } => {
-                    ui.heading("Check spelling");
+                    ui.heading("Check Spelling");
                     let (page, word) = list[*at].clone();
                     ui.label(RichText::new(format!("Word {} of {}, page {}", *at + 1, list.len(), page + 1)).color(theme::muted(ui)));
                     ui.label(RichText::new(&word).font(theme::semibold(20.)).color(theme::GROUP[0]));
@@ -2661,7 +2661,7 @@ impl App {
                             next = r.and_then(|r| self.check(r)).is_some();
                         }
                         if ui.button("Skip").clicked() { next = true; }
-                        for (t, keep) in [("Ignore all", false), ("Add to dictionary", true)] {
+                        for (t, keep) in [("Ignore All", false), ("Add to Dictionary", true)] {
                             if ui.button(t).clicked() {
                                 crate::spell::learn(&word, keep);
                                 let low = word.to_lowercase();
@@ -2701,11 +2701,11 @@ impl App {
                     if ui.button("Close").clicked() { keep = false; }
                 }
                 Modal::Labels { look, prefix, start, pages } => {
-                    ui.heading("Page labels");
+                    ui.heading("Page Labels");
                     ui.label(RichText::new(format!("For {}. This changes what PDF apps call the pages, not what is printed on them.", if pages.len() == 1 { format!("page {} and the rest of its section", pages[0] + 1) } else { format!("{} selected pages", pages.len()) })).color(theme::muted(ui)));
-                    let looks = [(Some('D'), "1, 2, 3"), (Some('r'), "i, ii, iii"), (Some('R'), "I, II, III"), (Some('a'), "a, b, c"), (Some('A'), "A, B, C"), (None, "No number")];
+                    let looks = [(Some('D'), "1, 2, 3"), (Some('r'), "i, ii, iii"), (Some('R'), "I, II, III"), (Some('a'), "a, b, c"), (Some('A'), "A, B, C"), (None, "No Number")];
                     egui::ComboBox::from_label("Numbers").selected_text(looks.iter().find(|l| l.0 == *look).map(|l| l.1).unwrap_or("")).show_ui(ui, |ui| for (l, t) in looks { ui.selectable_value(look, l, t); });
-                    ui.horizontal(|ui| { ui.label("In front"); ui.add(egui::TextEdit::singleline(prefix).hint_text("e.g. A-").desired_width(120.)); ui.label("Start at"); ui.add(egui::DragValue::new(start).range(1..=99999)); });
+                    ui.horizontal(|ui| { ui.label("In Front"); ui.add(egui::TextEdit::singleline(prefix).hint_text("e.g. A-").desired_width(120.)); ui.label("Start At"); ui.add(egui::DragValue::new(start).range(1..=99999)); });
                     ui.label(format!("Looks like: {}, {}", structure::spell_label(&(*look, prefix.clone(), *start)), structure::spell_label(&(*look, prefix.clone(), *start + 1))));
                     ui.horizontal(|ui| {
                         if ui.add(theme::primary("Apply")).clicked() {
@@ -2743,7 +2743,7 @@ impl App {
                         if let (Some(p), Some(d)) = (go, self.doc()) { d.go(p); }
                     }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!f.title.trim().is_empty() && !f.lang.trim().is_empty(), theme::primary(if f.tagged { "Rebuild tags" } else { "Add tags" })).on_disabled_hover_text("Fill in the title and language first").clicked() {
+                        if ui.add_enabled(!f.title.trim().is_empty() && !f.lang.trim().is_empty(), theme::primary(if f.tagged { "Rebuild Tags" } else { "Add Tags" })).on_disabled_hover_text("Fill in the title and language first").clicked() {
                             keep = false;
                             let alts = f.pictures.iter().map(|(p, n, t)| ((*p, *n), t.trim().to_string())).collect();
                             let r = self.doc().map(|d| d.op(None, |x| crate::access::tag(x, &f.title, &f.lang, &alts)));
@@ -2759,7 +2759,7 @@ impl App {
                     ui.label(format!("{} to type in, {} to tick, on {} page{}.", n(&|k| k != Field::Check), n(&|k| k == Field::Check), pages.len(), if pages.len() == 1 { "" } else { "s" }));
                     ui.label(RichText::new("Check the result afterwards. Click any field with a field tool active to move or delete it.").color(theme::muted(ui)));
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Make them fillable")).clicked() {
+                        if ui.add(theme::primary("Make Them Fillable")).clicked() {
                             keep = false;
                             let r = self.doc().map(|d| d.op(None, |x| {
                                 let m: Vec<Mat> = v.iter().map(|b| x.view_matrix(b.0).map(|m| m.inv())).collect::<Result<_>>()?;
@@ -2795,7 +2795,7 @@ impl App {
                         }
                     });
                     if let Some(x) = pick { keep = false; let t = format!("{y:04}-{m:02}-{x:02}"); if let Some(d) = self.doc() { d.type_answer(&t); } }
-                    if ui.button("Type it instead").clicked() { keep = false; }
+                    if ui.button("Type It Instead").clicked() { keep = false; }
                 }
                 Modal::Recover(list) => {
                     ui.heading("Recover unsaved work?");
@@ -2809,7 +2809,7 @@ impl App {
                     });
                 }
                 Modal::Bookmark { index, title } => {
-                    ui.heading(if index.is_some() { "Rename bookmark" } else { "Bookmark this page" });
+                    ui.heading(if index.is_some() { "Rename Bookmark" } else { "Bookmark This Page" });
                     let r = ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).margin(vec2(8., 8.)));
                     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
@@ -2840,12 +2840,12 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(short(name, 30));
                             ui.label(RichText::new(tools::human(*size)).color(theme::muted(ui)));
-                            if ui.button("Save a copy").clicked() { self.pick(Pick::SaveAttachment(id, n)); }
+                            if ui.button("Save a Copy").clicked() { self.pick(Pick::SaveAttachment(id, n)); }
                             if ui.add_enabled(!ro, egui::Button::new(ic::TRASH)).clicked() { keep = false; if let Some(r) = self.doc().map(|d| d.op(None, |x| x.restructure(|y| structure::detach(y, n)))) { self.check(r); } }
                         });
                     }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!ro, theme::primary("Attach a file")).clicked() { keep = false; self.pick(Pick::Attach); }
+                        if ui.add_enabled(!ro, theme::primary("Attach a File")).clicked() { keep = false; self.pick(Pick::Attach); }
                         if ui.button("Close").clicked() { keep = false; }
                     });
                 }
@@ -2858,7 +2858,7 @@ impl App {
                     }
                     ui.add_space(8.);
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Update now")).clicked() { keep = false; update = Some(Some(r.clone())); }
+                        if ui.add(theme::primary("Update Now")).clicked() { keep = false; update = Some(Some(r.clone())); }
                         if ui.button("Later").clicked() { keep = false; }
                     });
                 }
@@ -2867,7 +2867,7 @@ impl App {
                     ui.label("Restart to start using it. You'll be asked to save anything unsaved first.");
                     ui.add_space(8.);
                     ui.horizontal(|ui| {
-                        if ui.add(theme::primary("Restart now")).clicked() { keep = false; restart = Some(exe.clone()); }
+                        if ui.add(theme::primary("Restart Now")).clicked() { keep = false; restart = Some(exe.clone()); }
                         if ui.button("Later").clicked() { keep = false; }
                     });
                 }
@@ -2878,8 +2878,8 @@ impl App {
 ui.label(RichText::new("Esc goes back to Select, Delete removes what’s selected, Ctrl+wheel zooms.").color(theme::muted(ui)));
                     ui.horizontal(|ui| {
                         if ui.button("Close").clicked() { keep = false; }
-                        if ui.button("Settings and shortcuts").clicked() { keep = false; settings = true; }
-                        if ui.button("Check for updates").clicked() { keep = false; update = Some(None); }
+                        if ui.button("Settings and Shortcuts").clicked() { keep = false; settings = true; }
+                        if ui.button("Check for Updates").clicked() { keep = false; update = Some(None); }
                         if ui.button("Licenses").clicked() {
                             let p = cfg_dir().join("THIRD-PARTY.txt");
                             let _ = std::fs::create_dir_all(cfg_dir());
@@ -3093,15 +3093,15 @@ impl App {
                             }
                             Side::Comments => {
                                 d.comments_step(ctx);
-                                ui.label(RichText::new("Comments and markups").font(theme::semibold(14.)));
-                                ui.horizontal(|ui| { ui.label("Your name"); ui.add(egui::TextEdit::singleline(&mut name).hint_text("On new comments").desired_width(f32::INFINITY)); });
+                                ui.label(RichText::new("Comments and Markups").font(theme::semibold(14.)));
+                                ui.horizontal(|ui| { ui.label("Your Name"); ui.add(egui::TextEdit::singleline(&mut name).hint_text("On new comments").desired_width(f32::INFINITY)); });
                                 ui.add_space(4.);
                                 let f = &mut self.filter;
                                 ui.horizontal(|ui| {
                                     ui.add(egui::TextEdit::singleline(&mut f.0).hint_text("Search comments").desired_width(118.));
-                                    egui::ComboBox::from_id_salt("kinds").selected_text(if f.1.is_empty() { "All" } else { f.1 }).width(70.).show_ui(ui, |ui| for k in ["", "Note", "Text box", "Highlight", "Underline", "Strikeout", "Drawing or stamp"] { ui.selectable_value(&mut f.1, k, if k.is_empty() { "All" } else { k }); });
+                                    egui::ComboBox::from_id_salt("kinds").selected_text(if f.1.is_empty() { "All" } else { f.1 }).width(70.).show_ui(ui, |ui| for k in ["", "Note", "Text Box", "Highlight", "Underline", "Strikeout", "Drawing or Stamp"] { ui.selectable_value(&mut f.1, k, if k.is_empty() { "All" } else { k }); });
                                 });
-                                ui.checkbox(&mut f.2, "Hide resolved");
+                                ui.checkbox(&mut f.2, "Hide Resolved");
                                 let mut go = None;
                                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                                     if d.comments.is_empty() { ui.label(RichText::new("None yet.").color(theme::muted(ui))); }
@@ -3127,7 +3127,7 @@ impl App {
                                     }
                                     for (n, depth) in order.into_iter().zip(show).filter(|x| x.1).map(|x| x.0) {
                                         let (p, a) = &d.comments[n];
-                                        let kind = match a.subtype { _ if depth > 0 => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or stamp", _ => "Markup" };
+                                        let kind = match a.subtype { _ if depth > 0 => "Reply", AN_TEXT => "Note", AN_FREETEXT => "Text Box", AN_HIGHLIGHT => "Highlight", AN_UNDERLINE => "Underline", AN_STRIKE => "Strikeout", AN_STAMP => "Drawing or Stamp", _ => "Markup" };
                                         let first = if depth > 0 { kind.to_string() } else { format!("Page {}  ·  {kind}", p + 1) };
                                         let who: Vec<&str> = [if a.resolved { "✓ Resolved" } else { "" }, a.author.as_str(), a.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
                                         let t = format!("{first}{}{}{}", if a.contents.is_empty() { "" } else { "\n" }, short(a.contents.trim(), 300), if who.is_empty() { String::new() } else { format!("\n{}", who.join(", ")) });
@@ -3137,7 +3137,7 @@ impl App {
                                             if b.clicked() { go = Some((*p, a.rect.y0)); }
                                             if !d.read_only { b.on_hover_text("Right-click to reply, resolve or delete").context_menu(|ui| {
                                                 if ui.button("Reply").clicked() { mark = Some(Modal::Reply { page: *p, index: a.index, to: a.contents.clone(), text: String::new() }); ui.close_menu(); }
-                                                if depth == 0 && ui.button(if a.resolved { "Open again" } else { "Mark resolved" }).clicked() { settle = Some((*p, a.index, !a.resolved)); ui.close_menu(); }
+                                                if depth == 0 && ui.button(if a.resolved { "Open Again" } else { "Mark Resolved" }).clicked() { settle = Some((*p, a.index, !a.resolved)); ui.close_menu(); }
                                                 if ui.button("Delete").clicked() { drop = Some((*p, a.index)); ui.close_menu(); }
                                             }); }
                                         });
@@ -3148,7 +3148,7 @@ impl App {
                                 if let Some((p, y)) = go { d.show(p, y); }
                             }
                             _ => {
-                                if ui.add_enabled(!d.read_only, egui::Button::new(format!("{}  Bookmark this page", ic::PLUS))).clicked() { mark = Some(Modal::Bookmark { index: None, title: format!("Page {}", d.page + 1) }); }
+                                if ui.add_enabled(!d.read_only, egui::Button::new(format!("{}  Bookmark This Page", ic::PLUS))).clicked() { mark = Some(Modal::Bookmark { index: None, title: format!("Page {}", d.page + 1) }); }
                                 let (mut go, mut del) = (None, None);
                                 if d.outline.len() > 5 { ui.add(egui::TextEdit::singleline(&mut self.find_mark).hint_text("Search bookmarks").desired_width(f32::INFINITY)); } else { self.find_mark.clear(); }
                                 let low = self.find_mark.trim().to_lowercase();

@@ -1002,7 +1002,7 @@ pub fn add_media(doc: &mut Document, i: usize, r: &Rect, view: &Mat, name: &str,
     let (kind, word) = match end.as_str() {
         "mp4" | "m4v" => ("video/mp4", "Video"), "mov" => ("video/quicktime", "Video"), "webm" => ("video/webm", "Video"), "avi" => ("video/avi", "Video"), "mpg" | "mpeg" => ("video/mpeg", "Video"), "wmv" => ("video/x-ms-wmv", "Video"),
         "mp3" => ("audio/mpeg", "Sound"), "wav" => ("audio/wav", "Sound"), "m4a" | "aac" => ("audio/mp4", "Sound"),
-        _ if k < 11 => ("video/x-matroska", "Video"), _ if k < 21 => ("audio/ogg", "Sound"), _ => ("model/octet-stream", "3D model"),
+        _ if k < 11 => ("video/x-matroska", "Video"), _ if k < 21 => ("audio/ogg", "Sound"), _ => ("model/octet-stream", "3D Model"),
     };
     let n = data.len() as i64;
     let file = doc.add_object(Stream::new(dictionary! { "Type" => "EmbeddedFile", "Subtype" => Object::Name(kind.as_bytes().to_vec()), "Params" => dictionary! { "Size" => n } }, data));

@@ -127,7 +127,7 @@ pub fn main() -> i32 {
         show(tool.name, tools::missing(tool.id).is_some(), r);
     }
     println!("\nFiles that can become a PDF:");
-    for (n, f) in [("Word", "letter.docx"), ("Excel", "made.xlsx"), ("PowerPoint", "made.pptx"), ("Text", "words.txt"), ("CSV table", "table.csv"), ("Web page", "page.html"), ("Markdown", "notes.md"), ("JSON", "data.json"), ("RTF", "rich.rtf"), ("Email", "mail.eml")] {
+    for (n, f) in [("Word", "letter.docx"), ("Excel", "made.xlsx"), ("PowerPoint", "made.pptx"), ("Text", "words.txt"), ("CSV Table", "table.csv"), ("Web page", "page.html"), ("Markdown", "notes.md"), ("JSON", "data.json"), ("RTF", "rich.rtf"), ("Email", "mail.eml")] {
         show(n, false, run("office2pdf", vec![at(f)], &at("out"), &[]).map(|_| ()));
     }
     println!("\n{good} work, {} need another program, {} failed.", need.len(), bad.len());

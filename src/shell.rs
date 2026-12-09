@@ -2,7 +2,7 @@
 use std::path::Path;
 
 const ITEMS: [(&str, &str); 7] = [
-    ("compress", "Compress"), ("merge", "Merge"), ("pdf2word", "Convert to Word"), ("pdf2img", "Convert to pictures"), ("split", "Split"), ("ocr", "Make searchable (OCR)"), ("protect", "Add a password"),
+    ("compress", "Compress"), ("merge", "Merge"), ("pdf2word", "Convert to Word"), ("pdf2img", "Convert to Pictures"), ("split", "Split"), ("ocr", "Make Searchable (OCR)"), ("protect", "Add a Password"),
 ];
 #[cfg(not(windows))]
 fn place() -> std::path::PathBuf {

@@ -264,7 +264,7 @@ fn nbits(v: u64) -> u32 {
 pub fn linearize(data: &[u8]) -> Result<Vec<u8>> {
     let mut doc = Document::load_mem(data)?;
     if doc.trailer.get(b"Encrypt").is_ok() {
-        bail!("This PDF has a password. Remove it first (Protect, then Remove password), then try again.");
+        bail!("This PDF has a password. Remove it first (Protect, then Remove Password), then try again.");
     }
     crate::busy::at(0.1);
     let root_id = doc.trailer.get(b"Root").and_then(|o| o.as_reference()).map_err(|_| anyhow!("This PDF has no catalog."))?;

@@ -297,7 +297,7 @@ pub fn sanitize(data: &[u8], comments: bool) -> Result<(Vec<u8>, Vec<String>)> {
     for i in 0..a.page_count() {
         let (x, y) = (a.render(i, 0.6, false, false)?, b.render(i, 0.6, false, false)?);
         if x.dimensions() != y.dimensions() || x.pixels().zip(y.pixels()).filter(|(a, b)| a.0.iter().zip(b.0).any(|(a, b)| a.abs_diff(b) > 40)).count() > 12 {
-            bail!("Page {} would look different without its hidden parts, so nothing was saved. Try Pages to pictures instead.", i + 1);
+            bail!("Page {} would look different without its hidden parts, so nothing was saved. Try Pages to Pictures instead.", i + 1);
         }
         a.trim_pages(4);
         b.trim_pages(4);
